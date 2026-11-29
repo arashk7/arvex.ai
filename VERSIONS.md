@@ -1,0 +1,15 @@
+# Versions
+
+## 0.1.0
+
+- Add `setup()` and `load_credentials()` for shared configuration and OpenAI
+  credentials. Setup defaults to `~/.config/arvex/ai/config.json` and accepts a
+  custom directory. [Setup demo](demo/2_setup.py)
+- Add `create_agent()` and `load_agent()` for local agent directories with
+  settings, memory, and a place to store skill files. For example,
+  `create_agent("aras")` creates `.aras/` in the current directory.
+  [Agent creation demo](demo/3_create_agent.py)
+- Add Python and CLI chat with up to three model steps per turn, persistent
+  history, and an offline demo mode. Live chat uses the OpenAI Responses API.
+  [Chat demo](demo/1_chat.py) · [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
+- Build and install the `arvex.ai` package with uv.
