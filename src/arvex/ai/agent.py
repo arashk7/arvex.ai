@@ -58,10 +58,15 @@ class Agent:
         message = message.strip()
         if demo:
             provider = DemoProvider()
+        elif account := shared_settings(self.config_dir).get("chatgpt_account"):
+            from .chatgpt import credentials
+
+            token, model = credentials(self.config_dir, account)
+            provider = OpenAIProvider(model, token, chatgpt=True)
         else:
             key = load_credentials(self.config_dir).get("openai_api_key", "").strip()
             if not key:
-                raise ArvexError("Set OPENAI_API_KEY or record a key with arvex setup --prompt-key.")
+                raise ArvexError("Run arvex setup --chatgpt, run arvex setup --prompt-key, or set OPENAI_API_KEY.")
             provider = OpenAIProvider(self.model, key)
 
         with self._connect() as db, db:

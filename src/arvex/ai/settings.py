@@ -51,14 +51,26 @@ def shared_settings(directory):
 
 
 def setup(directory: str | Path | None = None, *, api_key: str | None = None,
-          model: str | None = None) -> Path:
+          model: str | None = None, chatgpt: bool | None = None, account: str = "default") -> Path:
     """Prepare the shared config directory and record any credentials supplied."""
     for name, value in (("API key", api_key), ("Model name", model)):
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise ArvexError(f"{name} must be a nonempty string.")
+    if chatgpt and api_key is not None:
+        raise ArvexError("Choose either ChatGPT sign-in or an OpenAI API key.")
     root = config_directory(directory)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     data = shared_settings(root)
+    if chatgpt:
+        from .chatgpt import connect
+
+        connect(root, account, model.strip() if model is not None else None)
+        data = shared_settings(root)
+        data["chatgpt_account"] = account
+        write_json(root / "config.json", data)
+        return root
+    if api_key is not None or chatgpt is False:
+        data.pop("chatgpt_account", None)
     if api_key is not None:
         data["credentials"]["openai_api_key"] = api_key.strip()
     if model is not None:

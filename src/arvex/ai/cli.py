@@ -16,7 +16,11 @@ def main(argv=None):
     configure = commands.add_parser("setup", help="Prepare shared settings and credentials")
     configure.add_argument("--config-dir")
     configure.add_argument("--model")
-    configure.add_argument("--prompt-key", action="store_true", help="Record an OpenAI API key using a hidden prompt")
+    auth = configure.add_mutually_exclusive_group()
+    auth.add_argument("--prompt-key", action="store_true", help="Record an OpenAI API key using a hidden prompt")
+    auth.add_argument("--chatgpt", nargs="?", const="default", metavar="ACCOUNT",
+                      help="Continue with ChatGPT and select its plan for inference")
+    auth.add_argument("--use-api-key", action="store_true", help="Use the configured or environment API key")
     create = commands.add_parser("create-agent", help="Create an agent in the current directory")
     create.add_argument("name")
     create.add_argument("--config-dir")
@@ -31,7 +35,9 @@ def main(argv=None):
     try:
         if args.command == "setup":
             key = getpass.getpass("OpenAI API key: ") if args.prompt_key else None
-            print(setup(args.config_dir, api_key=key, model=args.model))
+            chatgpt = False if args.use_api_key else (True if args.chatgpt else None)
+            print(setup(args.config_dir, api_key=key, model=args.model, chatgpt=chatgpt,
+                        account=args.chatgpt or "default"))
         elif args.command == "create-agent":
             agent = create_agent(args.name, config_dir=args.config_dir, model=args.model, instructions=args.instructions)
             print(agent.path)

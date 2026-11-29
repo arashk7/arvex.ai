@@ -13,3 +13,6 @@
   history, and an offline demo mode. Live chat uses the OpenAI Responses API.
   [Chat demo](demo/1_chat.py) · [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
 - Build and install the `arvex.ai` package with uv.
+- Add `arvex setup --chatgpt` and `setup(chatgpt=True)` for browser sign-in,
+  selectable ChatGPT accounts, and chat using the connected plan.
+  [Live sign-in demo](demo/4_chatgpt.py)

@@ -44,7 +44,26 @@ uv run arvex chat aras --demo
 ```
 
 Use `/exit` to leave interactive chat or `-m "Hello"` to send one message.
-For live chat, set `OPENAI_API_KEY` or record it with
-`uv run arvex setup --prompt-key`, then omit `--demo`. Setup uses
-`gpt-4.1-mini` by default. Select a different model with `--model` when
-creating an agent.
+
+## Connect your ChatGPT account
+
+```sh
+uv run arvex setup --chatgpt
+uv run arvex chat aras -m "Hello"
+```
+
+Complete the browser sign-in and approve use of your ChatGPT plan. Eligible
+requests use that plan. Arvex picks an available model for the connected
+account. Use `arvex setup --chatgpt --model MODEL` to choose another available
+model or `arvex setup --chatgpt work` to connect under a separate account label.
+Existing agents use the selected account and its model the next time you chat.
+[OpenAI sign-in and plan usage](https://developers.openai.com/siwc/token-sharing-open-source)
+
+In Python, use `setup(chatgpt=True)`. The
+[live sign-in demo](demo/4_chatgpt.py) opens the browser and sends one request
+using the connected plan.
+
+To use API-key billing, set `OPENAI_API_KEY` and run
+`uv run arvex setup --use-api-key`, or record a key with
+`uv run arvex setup --prompt-key`. Agents use their own configured model in
+API-key mode. The default for newly created agents is `gpt-4.1-mini`.
