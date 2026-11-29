@@ -1,5 +1,10 @@
 # Versions
 
+## 0.1.2
+
+- Derive the package version during `uv build` from the latest reachable Git
+  version tag.
+
 ## 0.1.1
 - Add `arvex setup --chatgpt` and `setup(chatgpt=True)` for browser sign-in,
   selectable ChatGPT accounts, and chat using the connected plan.

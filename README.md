@@ -14,9 +14,15 @@ uv run python demo/2_setup.py
 uv run python demo/3_create_agent.py
 ```
 
-`uv build` creates a source distribution and wheel in `dist/`. Install the
-wheel into a virtual environment with
-`uv pip install dist/arvex_ai-0.1.0-py3-none-any.whl`.
+`uv build` creates a source distribution and wheel in `dist/`. The version
+comes from the latest version tag reachable from the checked-out commit. Tags
+such as `0.1.1` and `v0.1.1` both produce version `0.1.1`. Later commits and
+local edits use that same version until a new tag is reachable. A checkout
+needs a version tag to build. The source distribution carries its resolved
+version so it can be built without Git.
+
+Install the resulting wheel into a virtual environment with
+`uv pip install PATH_TO_WHEEL`, using the path printed by `uv build`.
 
 ## Chat from Python
 
