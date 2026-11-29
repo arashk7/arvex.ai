@@ -43,13 +43,63 @@ Pass `api_key=` to record an OpenAI credential from Python.
 
 ## Chat from the terminal
 
+Run agent commands from the project directory containing `.aras/`. Name the
+agent in each command so it applies to the intended directory.
+
 ```sh
 uv run arvex setup
 uv run arvex create-agent aras --instructions "Be concise."
-uv run arvex chat aras --demo
+uv run arvex start aras --demo
 ```
 
-Use `/exit` to leave interactive chat or `-m "Hello"` to send one message.
+`arvex start` uses the agent's active channel, which defaults to the terminal.
+Use `/exit` to leave interactive chat. To use the terminal directly for any
+agent, run `arvex chat aras` or send one message with `arvex chat aras -m "Hello"`.
+
+## Chat from Telegram
+
+Create a bot with BotFather, then run setup from the agent's project
+directory. Arvex asks for the bot token in a hidden prompt and verifies the bot.
+[Telegram bot setup](https://core.telegram.org/bots/tutorial)
+
+```sh
+uv run arvex channel add telegram --agent aras
+```
+
+While setup is waiting, send the printed `/pair CODE` to the bot in a private
+chat within ten minutes. Setup finishes and makes Telegram active once the bot
+receives the code. Then start the agent and send a message in Telegram.
+
+```sh
+uv run arvex start aras
+```
+
+Telegram uses the same agent and chat history as the terminal. Keep the start
+command running to receive messages and press Ctrl+C to stop. Repeat
+`arvex channel add telegram --agent aras` to pair again. Set `active_channel`
+to `"terminal"` in `.aras/agent.json` to make `arvex start aras` use the
+terminal again.
+
+Pass `--bot-id ID` to verify an expected numeric bot ID, or let Arvex read it
+from Telegram. The channel settings, including the bot ID and pairing, are recorded under
+`channels.telegram` in `.aras/agent.json`. The token is saved separately in the
+agent's shared configuration directory. For scripts, supply the token through
+`ARVEX_TELEGRAM_BOT_TOKEN`.
+
+Run `arvex start aras --demo` to test Telegram without using a model provider.
+The [offline channel demo](demo/5_telegram.py) simulates Telegram and verifies
+setup, pairing, removal, and shared history. If a delivery is interrupted, resend the
+message to request another reply.
+
+To remove Telegram, stop the worker with Ctrl+C and run the following command.
+
+```sh
+uv run arvex channel rm telegram --agent aras
+```
+
+This clears the agent's Telegram pairing and returns an active Telegram
+channel to the terminal. The agent keeps its chat history, and the shared bot
+token remains available to other agents.
 
 ## Connect your ChatGPT account
 

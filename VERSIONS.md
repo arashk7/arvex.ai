@@ -1,5 +1,17 @@
 # Versions
 
+## 0.2.0
+
+- Add Telegram as an opt-in channel plugin. `arvex channel add telegram --agent NAME`
+  waits for private pairing, saves bot settings, and activates the channel.
+  `arvex start` opens the active channel, with the terminal as the default.
+  Telegram shares the agent's terminal history.
+  [Telegram channel demo](demo/5_telegram.py)
+- Add `arvex channel rm telegram --agent NAME` to remove an agent's Telegram pairing and
+  return to the terminal when Telegram was active.
+- Require an explicit agent name for chat, startup, and channel changes
+  from the project directory.
+
 ## 0.1.2
 
 - Derive the package version during `uv build` from the latest reachable Git

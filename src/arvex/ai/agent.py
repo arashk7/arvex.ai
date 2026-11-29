@@ -51,27 +51,27 @@ class Agent:
             turns = db.execute("SELECT message, answer FROM turns ORDER BY id").fetchall()
         return conversation(turns)
 
-    def chat(self, message: str, *, demo: bool = False) -> str:
+    def chat(self, message: str, *, demo: bool = False, message_id: str | None = None) -> str:
         """Run one turn and store the user message and final answer together."""
         if not isinstance(message, str) or not message.strip() or len(message) > _MESSAGE_LIMIT:
             raise ArvexError(f"Enter a message of 1–{_MESSAGE_LIMIT:,} characters.")
+        if message_id is not None and (not isinstance(message_id, str) or not 1 <= len(message_id) <= 200):
+            raise ArvexError("The message ID must contain 1–200 characters.")
         message = message.strip()
-        if demo:
-            provider = DemoProvider()
-        elif account := shared_settings(self.config_dir).get("chatgpt_account"):
-            from .chatgpt import credentials
-
-            token, model = credentials(self.config_dir, account)
-            provider = OpenAIProvider(model, token, chatgpt=True)
-        else:
-            key = load_credentials(self.config_dir).get("openai_api_key", "").strip()
-            if not key:
-                raise ArvexError("Run arvex setup --chatgpt, run arvex setup --prompt-key, or set OPENAI_API_KEY.")
-            provider = OpenAIProvider(self.model, key)
 
         with self._connect() as db, db:
             # Serialize writers so CLI and Python turns see the same ordered history.
             db.execute("BEGIN IMMEDIATE")
+            if message_id is not None:
+                db.execute("CREATE TABLE IF NOT EXISTS message_receipts "
+                           "(message_id TEXT PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id))")
+                receipt = db.execute("SELECT message, answer FROM message_receipts JOIN turns ON turns.id = turn_id "
+                                     "WHERE message_id = ?", (message_id,)).fetchone()
+                if receipt is not None:
+                    if receipt[0] != message:
+                        raise ArvexError("The message ID is already bound to another message.")
+                    return receipt[1]
+            provider = self._provider(demo)
             newest = db.execute("SELECT message, answer FROM turns ORDER BY id DESC LIMIT 10").fetchall()
             recent = []
             remaining = 20_000
@@ -82,8 +82,23 @@ class Agent:
                 recent.append((previous, answer))
             messages = [*conversation(reversed(recent)), {"role": "user", "content": message}]
             answer = run_turn(provider, f"You are {self.name}.\n{self.instructions}\n{_INSTRUCTIONS}", messages)
-            db.execute("INSERT INTO turns(message, answer) VALUES (?, ?)", (message, answer))
+            turn = db.execute("INSERT INTO turns(message, answer) VALUES (?, ?)", (message, answer))
+            if message_id is not None:
+                db.execute("INSERT INTO message_receipts VALUES (?, ?)", (message_id, turn.lastrowid))
         return answer
+
+    def _provider(self, demo):
+        if demo:
+            return DemoProvider()
+        if account := shared_settings(self.config_dir).get("chatgpt_account"):
+            from .chatgpt import credentials
+
+            token, model = credentials(self.config_dir, account)
+            return OpenAIProvider(model, token, chatgpt=True)
+        key = load_credentials(self.config_dir).get("openai_api_key", "").strip()
+        if not key:
+            raise ArvexError("Run arvex setup --chatgpt, run arvex setup --prompt-key, or set OPENAI_API_KEY.")
+        return OpenAIProvider(self.model, key)
 
 
 def conversation(turns):
@@ -120,7 +135,7 @@ def create_agent(name: str, directory: str | Path | None = None, *,
         if not isinstance(setting, str) or not setting.strip():
             raise ArvexError("The agent's model and instructions must be nonempty strings.")
     data = {"name": name, "model": model.strip(), "instructions": instructions,
-            "config_dir": str(root)}
+            "config_dir": str(root), "active_channel": "terminal"}
 
     try:
         destination.mkdir(mode=0o700)
@@ -142,12 +157,15 @@ def create_agent(name: str, directory: str | Path | None = None, *,
     return load_agent(name, project)
 
 
+def is_agent_directory(path):
+    return path.name.startswith(".") and not path.is_symlink() and (path / "agent.json").is_file()
+
+
 def load_agent(name: str | None = None, directory: str | Path | None = None) -> Agent:
     """Load a project agent by name, or select it when the project has exactly one."""
     project = project_directory(directory)
     if name is None:
-        choices = sorted(path.name[1:] for path in project.glob(".*")
-                         if not path.is_symlink() and (path / "agent.json").is_file())
+        choices = sorted(path.name[1:] for path in project.glob(".*") if is_agent_directory(path))
         if not choices:
             raise ArvexError(f"No agents exist in {project}. Create one with create_agent().")
         if len(choices) != 1:
