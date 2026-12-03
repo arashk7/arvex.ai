@@ -1,5 +1,11 @@
 # Versions
 
+## 0.3.0
+
+- Add Claude Console account sign-in through Anthropic's `ant` CLI with
+  `arvex setup --claude` and `setup(claude=True)`. Chat uses the selected
+  workspace and Claude model across channels. [Claude demo](demo/6_claude.py)
+
 ## 0.2.0
 
 - Add Telegram as an opt-in channel plugin. `arvex channel add telegram --agent NAME`

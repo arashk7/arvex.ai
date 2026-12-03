@@ -90,14 +90,19 @@ class Agent:
     def _provider(self, demo):
         if demo:
             return DemoProvider()
-        if account := shared_settings(self.config_dir).get("chatgpt_account"):
+        settings = shared_settings(self.config_dir)
+        if profile := settings.get("claude_profile"):
+            from .claude import ClaudeProvider, DEFAULT_MODEL
+
+            return ClaudeProvider(settings.get("claude_model", DEFAULT_MODEL), profile)
+        if account := settings.get("chatgpt_account"):
             from .chatgpt import credentials
 
             token, model = credentials(self.config_dir, account)
             return OpenAIProvider(model, token, chatgpt=True)
         key = load_credentials(self.config_dir).get("openai_api_key", "").strip()
         if not key:
-            raise ArvexError("Run arvex setup --chatgpt, run arvex setup --prompt-key, or set OPENAI_API_KEY.")
+            raise ArvexError("Run arvex setup --chatgpt, arvex setup --claude, or configure an OpenAI API key.")
         return OpenAIProvider(self.model, key)
 
 

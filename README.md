@@ -123,3 +123,27 @@ To use API-key billing, set `OPENAI_API_KEY` and run
 `uv run arvex setup --use-api-key`, or record a key with
 `uv run arvex setup --prompt-key`. Agents use their own configured model in
 API-key mode. The default for newly created agents is `gpt-4.1-mini`.
+
+## Connect your Claude Console account
+
+Install Anthropic's `ant` CLI and put it on your PATH. From your project
+directory, sign in and choose a Claude Console workspace in the browser.
+[Anthropic CLI installation and sign-in](https://platform.claude.com/docs/en/manage-claude/authentication)
+
+```sh
+uv run arvex setup --claude
+uv run arvex chat aras -m "Hello"
+```
+
+Arvex uses the selected workspace for Claude API billing. Anthropic limits
+Claude.ai subscription sign-in to its own apps.
+[Anthropic credential rules](https://code.claude.com/docs/en/legal-and-compliance)
+
+Use `arvex setup --claude work --model MODEL` to choose a named `ant` profile
+and model. The default model is `claude-haiku-5-5`. Anthropic's CLI manages
+token renewal. Existing agents use the selected Claude profile for both
+terminal and Telegram chat.
+
+In Python, call `setup(claude=True)`. The [live Claude demo](demo/6_claude.py)
+opens the browser and sends one API request sequence. To switch back to
+OpenAI, use `arvex setup --chatgpt` or `arvex setup --use-api-key`.

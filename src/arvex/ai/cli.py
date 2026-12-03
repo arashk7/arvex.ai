@@ -33,7 +33,9 @@ def main(argv=None):
     auth.add_argument("--prompt-key", action="store_true", help="Record an OpenAI API key using a hidden prompt")
     auth.add_argument("--chatgpt", nargs="?", const="default", metavar="ACCOUNT",
                       help="Continue with ChatGPT and select its plan for inference")
-    auth.add_argument("--use-api-key", action="store_true", help="Use the configured or environment API key")
+    auth.add_argument("--claude", nargs="?", const="default", metavar="PROFILE",
+                      help="Sign in to Claude Console with Anthropic's ant CLI")
+    auth.add_argument("--use-api-key", action="store_true", help="Use the configured or environment OpenAI API key")
     create = commands.add_parser("create-agent", help="Create an agent in the current directory")
     create.add_argument("name")
     create.add_argument("--config-dir")
@@ -56,7 +58,7 @@ def main(argv=None):
             key = getpass.getpass("OpenAI API key: ") if args.prompt_key else None
             chatgpt = False if args.use_api_key else (True if args.chatgpt else None)
             print(setup(args.config_dir, api_key=key, model=args.model, chatgpt=chatgpt,
-                        account=args.chatgpt or "default"))
+                        claude=args.claude is not None, account=args.claude or args.chatgpt or "default"))
         elif args.command == "create-agent":
             agent = create_agent(args.name, config_dir=args.config_dir, model=args.model, instructions=args.instructions)
             print(agent.path)
