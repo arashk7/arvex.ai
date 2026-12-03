@@ -1,5 +1,12 @@
 # Versions
 
+## 0.4.0
+
+- Add a file manager with per-agent permissions to list directories, read text
+  files, and create new files. Outside-project operations require explicit
+  approval through the terminal or a Python callback.
+  [File manager demo](demo/7_file_manager.py)
+
 ## 0.3.0
 
 - Add Claude Console account sign-in through Anthropic's `ant` CLI with

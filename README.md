@@ -56,6 +56,30 @@ uv run arvex start aras --demo
 Use `/exit` to leave interactive chat. To use the terminal directly for any
 agent, run `arvex chat aras` or send one message with `arvex chat aras -m "Hello"`.
 
+## File manager
+
+File access defaults to `none`. From the project directory, grant an agent
+permission and ask it to work with a file.
+
+```sh
+arvex configure aras --file-access read
+arvex chat aras -m "Read notes.txt and summarize it."
+```
+
+`read` allows directory listings and UTF-8 reads. `write` also allows
+creating new files in existing directories. Use `none` to revoke access.
+Hidden paths, symlinks, and the shared Arvex configuration are blocked.
+The configured model provider receives file results needed for the request.
+
+Arvex asks for confirmation for each operation outside the project. Type
+`yes` at the interactive terminal prompt to approve the displayed operation
+and path. Telegram and noninteractive CLI sessions deny outside requests.
+From Python, set `file_access=` when creating an agent or call
+`agent.configure_file_access("read")` on an existing agent. Pass
+`confirm_file_access` to `agent.chat()` to handle outside requests. The callback
+receives the operation and absolute path and must return `True` to approve.
+[File manager demo](demo/7_file_manager.py)
+
 ## Chat from Telegram
 
 Create a bot with BotFather, then run setup from the agent's project

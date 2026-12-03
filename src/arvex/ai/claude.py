@@ -53,7 +53,7 @@ class ClaudeProvider:
         self.model = model
         self._profile = profile
 
-    def step(self, instructions, messages, draft):
+    def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         if draft is not None:
             # Structured output cannot prefill the final assistant message.
             instructions += "\nReview the quoted draft in the last user message against the original request."
@@ -64,7 +64,7 @@ class ClaudeProvider:
             "max_tokens": 2000,
             "system": instructions,
             "messages": messages,
-            "output_config": {"format": {"type": "json_schema", "schema": STEP_SCHEMA}},
+            "output_config": {"format": {"type": "json_schema", "schema": schema}},
         }
         token = _access_token(self._profile)
         try:

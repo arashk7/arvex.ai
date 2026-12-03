@@ -3,5 +3,6 @@ __pycache__/
 *.py[cod]
 dist/
 .aras/
-tests/
+tests/*
+!tests/test_file_manager.py
 Readme

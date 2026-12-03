@@ -6,6 +6,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .settings import ArvexError
+from .tools.file_manager import FILE_OPERATIONS
 
 
 STEP_SCHEMA = {
@@ -16,6 +17,16 @@ STEP_SCHEMA = {
     },
     "required": ["status", "text"],
     "additionalProperties": False,
+}
+FILE_STEP_SCHEMA = {
+    **STEP_SCHEMA,
+    "properties": {
+        **STEP_SCHEMA["properties"],
+        "status": {"type": "string", "enum": ["continue", "final", *FILE_OPERATIONS]},
+        "path": {"type": "string"},
+        "content": {"type": "string"},
+    },
+    "required": ["status", "text", "path", "content"],
 }
 
 
@@ -30,7 +41,7 @@ class OpenAIProvider:
         self._token = token
         self._chatgpt = chatgpt
 
-    def step(self, instructions, messages, draft):
+    def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         if draft is not None:
             instructions += "\nReview the last assistant message as a draft for the latest user request."
             messages = [*messages, {"role": "assistant", "content": draft}]
@@ -40,7 +51,7 @@ class OpenAIProvider:
             "input": messages,
             "store": False,
             "text": {"format": {"type": "json_schema", "name": "arvex_step",
-                                "strict": True, "schema": STEP_SCHEMA}},
+                                "strict": True, "schema": schema}},
         }
         if self._chatgpt:
             payload["stream"] = True

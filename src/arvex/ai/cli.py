@@ -10,6 +10,15 @@ import sys
 from . import ArvexError, create_agent, load_agent, setup
 from .agent import is_agent_directory
 from .channels import register_commands, start as start_channel
+from .tools.file_manager import FILE_ACCESS
+
+
+def confirm_file_access(operation, path):
+    if not sys.stdin.isatty():
+        return False
+    print(f"Allow {operation} outside the project at {str(path)!r}? Type yes to allow: ",
+          end="", file=sys.stderr, flush=True)
+    return sys.stdin.readline().strip().lower() == "yes"
 
 
 def terminal_chat(agent, *, demo=False):
@@ -19,7 +28,7 @@ def terminal_chat(agent, *, demo=False):
         if message == "/exit":
             break
         if message:
-            print(agent.chat(message, demo=demo))
+            print(agent.chat(message, demo=demo, confirm_file_access=confirm_file_access))
 
 
 def main(argv=None):
@@ -41,6 +50,11 @@ def main(argv=None):
     create.add_argument("--config-dir")
     create.add_argument("--model")
     create.add_argument("--instructions", default="Be helpful and clear.")
+    create.add_argument("--file-access", choices=FILE_ACCESS, default="none")
+    permissions = commands.add_parser("configure", help="Change an existing agent's permissions")
+    permissions.add_argument("name")
+    permissions.add_argument("--file-access", choices=FILE_ACCESS, required=True,
+                             help="List and read files, or also create new files")
     chat = commands.add_parser("chat", help="Chat with an existing agent")
     chat.add_argument("name")
     chat.add_argument("--message", "-m", help="Send one message and exit")
@@ -60,8 +74,12 @@ def main(argv=None):
             print(setup(args.config_dir, api_key=key, model=args.model, chatgpt=chatgpt,
                         claude=args.claude is not None, account=args.claude or args.chatgpt or "default"))
         elif args.command == "create-agent":
-            agent = create_agent(args.name, config_dir=args.config_dir, model=args.model, instructions=args.instructions)
+            agent = create_agent(args.name, config_dir=args.config_dir, model=args.model,
+                                 instructions=args.instructions, file_access=args.file_access)
             print(agent.path)
+        elif args.command == "configure":
+            load_agent(args.name).configure_file_access(args.file_access)
+            print(f"File access for {args.name} is {args.file_access}.")
         elif args.command == "channel":
             args.channel_handler(load_agent(args.agent), args)
         elif args.command == "start":
@@ -69,7 +87,7 @@ def main(argv=None):
         else:
             agent = load_agent(args.name)
             if args.message is not None:
-                print(agent.chat(args.message, demo=args.demo))
+                print(agent.chat(args.message, demo=args.demo, confirm_file_access=confirm_file_access))
             else:
                 terminal_chat(agent, demo=args.demo)
     except (ArvexError, OSError, sqlite3.Error) as error:
