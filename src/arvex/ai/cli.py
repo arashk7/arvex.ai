@@ -23,12 +23,13 @@ def confirm_file_access(operation, path):
 
 def terminal_chat(agent, *, demo=False):
     print(f"Chat with {agent.name}. Type /exit to leave.")
-    while True:
-        message = input("you> ").strip()
-        if message == "/exit":
-            break
-        if message:
-            print(agent.chat(message, demo=demo, confirm_file_access=confirm_file_access))
+    with agent.chat_session(demo=demo, confirm_file_access=confirm_file_access) as chat:
+        while True:
+            message = input("you> ").strip()
+            if message == "/exit":
+                break
+            if message:
+                print(chat(message))
 
 
 def main(argv=None):
@@ -62,6 +63,10 @@ def main(argv=None):
     start = commands.add_parser("start", help="Start an agent on its active channel")
     start.add_argument("name")
     start.add_argument("--demo", action="store_true", help="Use the offline demo instead of a model API")
+    mcp = commands.add_parser("mcp", help="Serve local Model Context Protocol tools")
+    servers = mcp.add_subparsers(dest="server", required=True)
+    filesystem = servers.add_parser("filesystem", help="Serve the agent's file tools over stdio")
+    filesystem.add_argument("--agent", required=True)
     register_commands(commands)
     args = parser.parse_args(argv)
 
@@ -84,6 +89,10 @@ def main(argv=None):
             args.channel_handler(load_agent(args.agent), args)
         elif args.command == "start":
             start_channel(load_agent(args.name), terminal_chat, demo=args.demo)
+        elif args.command == "mcp":
+            from .tools.filesystem_mcp import serve
+
+            serve(load_agent(args.agent))
         else:
             agent = load_agent(args.name)
             if args.message is not None:
@@ -94,10 +103,13 @@ def main(argv=None):
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
+        if args.command == "mcp":
+            return 130
         if args.command == "channel":
             print("\nChannel setup cancelled.", file=sys.stderr)
             return 130
         print()
     except EOFError:
-        print()
+        if args.command != "mcp":
+            print()
     return 0

@@ -11,7 +11,8 @@ from ..settings import ArvexError
 
 
 FILE_ACCESS = ("none", "read", "write")
-FILE_OPERATIONS = ("list", "read", "create")
+FILE_TOOLS = {"list": "list_directory", "read": "read_file", "create": "write_file"}
+FILE_OPERATIONS = tuple(FILE_TOOLS)
 _TEXT_LIMIT = 12_000
 _LIST_LIMIT = 80
 
@@ -19,6 +20,17 @@ _LIST_LIMIT = 80
 def validate_file_access(value):
     if value not in FILE_ACCESS:
         raise ArvexError("File access must be none, read, or write.")
+
+
+def absolute_file_path(project, path):
+    absolute = Path(os.path.abspath(project / path))
+    return Path("/", *absolute.parts[1:])
+
+
+class OutsideFileAccess(ArvexError):
+    def __init__(self, path):
+        super().__init__("Access outside the project requires explicit confirmation.")
+        self.path = path
 
 
 @contextmanager
@@ -54,14 +66,13 @@ class FileManager:
         if (not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY")
                 or os.open not in os.supports_dir_fd or os.scandir not in os.supports_fd):
             raise ArvexError("Secure file operations are unavailable on this platform.")
-        absolute = Path(os.path.abspath(self.project / path))
-        target = Path("/", *absolute.parts[1:])
+        target = absolute_file_path(self.project, path)
         inside = target.is_relative_to(self.project)
         components = target.relative_to(self.project).parts if inside else target.parts[1:]
         if target.is_relative_to(self.config_dir) or any(part.startswith(".") for part in components):
             raise ArvexError("The file manager cannot access hidden paths or shared Arvex configuration.")
         if not inside and (self.confirm is None or self.confirm(operation, target) is not True):
-            raise ArvexError("Access outside the project requires explicit confirmation.")
+            raise OutsideFileAccess(target)
         if operation != "list" and target in (self.project, target.parent):
             raise ArvexError("Provide a file path for this operation.")
 

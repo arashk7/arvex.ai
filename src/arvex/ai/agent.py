@@ -1,8 +1,9 @@
 """Project-local agents, memory, and the shared chat loop."""
 
-from contextlib import closing, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 import json
+from functools import partial
 from pathlib import Path
 import re
 from shutil import rmtree
@@ -12,7 +13,8 @@ from filelock import FileLock, Timeout
 
 from .provider import DemoProvider, FILE_STEP_SCHEMA, OpenAIProvider, STEP_SCHEMA
 from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json
-from .tools.file_manager import FILE_OPERATIONS, FileManager, validate_file_access
+from .tools.file_manager import FILE_OPERATIONS, validate_file_access
+from .tools.mcp_client import FileMCPClient
 
 
 _TURN_LIMIT = 3
@@ -67,6 +69,16 @@ class Agent:
     def chat(self, message: str, *, demo: bool = False, message_id: str | None = None,
              confirm_file_access=None) -> str:
         """Store a chat turn. The optional callback approves one outside operation and absolute path."""
+        with self.chat_session(demo=demo, confirm_file_access=confirm_file_access) as chat:
+            return chat(message, message_id=message_id)
+
+    @contextmanager
+    def chat_session(self, *, demo: bool = False, confirm_file_access=None):
+        """Yield a chat function that reuses its filesystem MCP connection across turns."""
+        with closing(FileMCPClient(self, confirm_file_access)) as files:
+            yield partial(self._chat, demo=demo, files=files)
+
+    def _chat(self, message: str, *, demo: bool, files, message_id: str | None = None) -> str:
         if not isinstance(message, str) or not message.strip() or len(message) > _MESSAGE_LIMIT:
             raise ArvexError(f"Enter a message of 1–{_MESSAGE_LIMIT:,} characters.")
         if message_id is not None and (not isinstance(message_id, str) or not 1 <= len(message_id) <= 200):
@@ -95,20 +107,18 @@ class Agent:
                     break
                 recent.append((previous, answer))
             messages = [*conversation(reversed(recent)), {"role": "user", "content": message}]
-            manager = None
-            if not demo:
-                config = read_json(self.path / "agent.json")
-                access = config.get("file_access", "none")
-                validate_file_access(access)
-                if access != "none":
-                    manager = FileManager(self.path.parent, access, config_dir=self.config_dir,
-                                          confirm=confirm_file_access)
+            access = "none" if demo else self._file_access()
             answer = run_turn(provider, f"You are {self.name}.\n{self.instructions}\n{_INSTRUCTIONS}",
-                              messages, file_manager=manager)
+                              messages, file_access=access, files=files)
             turn = db.execute("INSERT INTO turns(message, answer) VALUES (?, ?)", (message, answer))
             if message_id is not None:
                 db.execute("INSERT INTO message_receipts VALUES (?, ?)", (message_id, turn.lastrowid))
         return answer
+
+    def _file_access(self):
+        access = read_json(self.path / "agent.json").get("file_access", "none")
+        validate_file_access(access)
+        return access
 
     def configure_file_access(self, access: str) -> None:
         """Save the agent's file permission for subsequent turns."""
@@ -148,16 +158,16 @@ def conversation(turns):
     )]
 
 
-def run_turn(provider, instructions, messages, *, file_manager=None):
+def run_turn(provider, instructions, messages, *, file_access, files):
     draft = None
-    schema = STEP_SCHEMA if file_manager is None else FILE_STEP_SCHEMA
+    schema = STEP_SCHEMA if file_access == "none" else FILE_STEP_SCHEMA
     statuses = schema["properties"]["status"]["enum"]
-    limit = _TURN_LIMIT if file_manager is None else _FILE_TURN_LIMIT
+    limit = _TURN_LIMIT if file_access == "none" else _FILE_TURN_LIMIT
     options = {}
-    if file_manager is None:
+    if file_access == "none":
         instructions += "\nYou have no tools."
     else:
-        instructions += "\n" + _FILE_INSTRUCTIONS + f" Current file access: {file_manager.access}."
+        instructions += "\n" + _FILE_INSTRUCTIONS + f" Current file access: {file_access}."
         options["schema"] = schema
     for index in range(limit):
         step = provider.step(instructions, messages, draft, **options)
@@ -174,7 +184,7 @@ def run_turn(provider, instructions, messages, *, file_manager=None):
         elif index + 1 < limit:
             operation, path = step["status"], step["path"]
             try:
-                result = {"result": file_manager.execute(operation, path, step["content"])}
+                result = {"result": files.execute(operation, path, step["content"])}
             except ArvexError as error:
                 result = {"error": str(error)}
             result.update(operation=operation, path=path[:4096])

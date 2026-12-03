@@ -71,6 +71,11 @@ creating new files in existing directories. Use `none` to revoke access.
 Hidden paths, symlinks, and the shared Arvex configuration are blocked.
 The configured model provider receives file results needed for the request.
 
+Arvex launches the filesystem MCP server over stdio on the first file
+operation. Interactive terminal and Telegram sessions reuse the connection
+until they exit. A one-shot chat closes it when the turn ends. From Python,
+use `with agent.chat_session() as chat:` to reuse it across calls.
+
 Arvex asks for confirmation for each operation outside the project. Type
 `yes` at the interactive terminal prompt to approve the displayed operation
 and path. Telegram and noninteractive CLI sessions deny outside requests.
@@ -79,6 +84,13 @@ From Python, set `file_access=` when creating an agent or call
 `confirm_file_access` to `agent.chat()` to handle outside requests. The callback
 receives the operation and absolute path and must return `True` to approve.
 [File manager demo](demo/7_file_manager.py)
+
+To connect a separate MCP client, configure it to run
+`arvex mcp filesystem --agent aras` from the agent's project directory.
+The server reads the agent's permissions on each call and requires MCP form
+elicitation to approve outside requests.
+Run `uv run python demo/8_filesystem_mcp.py` for an offline model fixture
+that exercises the real MCP connection.
 
 ## Chat from Telegram
 

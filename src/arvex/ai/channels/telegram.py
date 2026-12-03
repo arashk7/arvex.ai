@@ -151,9 +151,10 @@ def remove(agent):
 
 
 class TelegramWorker:
-    def __init__(self, agent, api, settings, *, demo=False, show=print):
+    def __init__(self, agent, api, settings, *, demo=False, show=print, chat=None):
         self.agent, self.api, self.settings = agent, api, settings
         self.demo, self.show = demo, show
+        self.chat = chat or self._chat_once
         self.cursor_path = agent.path / "memory" / "telegram.json"
         try:
             cursor = read_json(self.cursor_path)
@@ -243,10 +244,13 @@ class TelegramWorker:
             return chat_id, f"Send {self.agent.name} a text message to chat."
         key = f"telegram:{self.settings['bot_id']}:{chat_id}:{message['message_id']}"
         try:
-            return chat_id, self.agent.chat(text, demo=self.demo, message_id=key)
+            return chat_id, self.chat(text, message_id=key)
         except (ArvexError, OSError, sqlite3.Error) as error:
             self.show(f"Arvex could not answer a Telegram message ({type(error).__name__}).")
             return chat_id, "Arvex could not answer. Check the terminal and try again."
+
+    def _chat_once(self, text, *, message_id):
+        return self.agent.chat(text, demo=self.demo, message_id=message_id)
 
 
 def run(agent, *, demo=False, show=print):
@@ -262,14 +266,15 @@ def run(agent, *, demo=False, show=print):
             missing_token = f"The Telegram bot token is missing. Run {_setup_command(agent)} again."
             if not directory.is_dir():
                 raise ArvexError(missing_token)
-            with FileLock(directory / f"{bot_id}.lock", timeout=0, mode=0o600):
+            with FileLock(directory / f"{bot_id}.lock", timeout=0, mode=0o600), \
+                    agent.chat_session(demo=demo) as chat:
                 try:
                     api = TelegramAPI(read_json(directory / f"{bot_id}.json").get("token"))
                 except FileNotFoundError:
                     raise ArvexError(missing_token) from None
                 _, username = _bot_details(api, bot_id)
                 _require_polling(api)
-                worker = TelegramWorker(agent, api, settings, demo=demo, show=show)
+                worker = TelegramWorker(agent, api, settings, demo=demo, show=show, chat=chat)
                 show(f"Telegram @{username} is listening for {agent.name}. Press Ctrl+C to stop.")
                 while True:
                     try:

@@ -1,6 +1,11 @@
 # Versions
 
+## 0.4.1
 
+- Route agent file operations through an MCP tool map. Start the local stdio
+  server on the first file operation and reuse it across the chat session.
+  Keep per-agent permissions and request approval through MCP for outside paths.
+  [MCP file manager demo](demo/8_filesystem_mcp.py)
 
 ## 0.4.0
 
