@@ -1,5 +1,7 @@
 # Versions
 
+
+
 ## 0.4.0
 
 - Add a file manager with per-agent permissions to list directories, read text
