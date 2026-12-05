@@ -1,15 +1,27 @@
 # Versions
 
+## 0.5.1
+
+- Keep recent turns in a bounded context window and compact older turns into
+  a running recap. Recall relevant passages with SQLite FTS5 and sqlite-vec
+  while preserving the full chat history.
+
 ## 0.5.0
-- Make config terminal command to edit and see the configuration set to an agent
-- Tools connected to agent should be also being shown and edited in the config.
-- An new mcp tool for terminal access is added.
-- Arvex can be run as a server with start, stop and status commands.
-- Using FastAPI in all API provided in arvex
-- Convert the project to two python package one arvex another is arvexclient
-- Make packages as independent build projects with separate lockfiles
-  and bundled tools, without a workspace or runtime dependency between them.
-- Adding RAG memory for agents that it uses SQlite, sqlite vec and FTS5
+
+- Use `arvex config` to view and edit agent settings, including the model,
+  instructions, enabled skills, channel, and connected MCP tools.
+- Add an opt-in terminal MCP tool for running shell commands. Run the filesystem
+  and terminal tools as standalone MCP servers, or reuse their connections across
+  turns in an Arvex chat session.
+- Run a project’s agents as a background service with `arvex server start`,
+  `arvex server status`, and `arvex server stop`. The FastAPI server offers
+  token-authenticated access to agent listings, settings, history, and chat.
+- Use `arvexclient` from Python or the command line to chat with remote agents.
+  With permission, file and terminal tools run on the client machine while
+  conversation history stays on the server.
+- Split the project into `arvex` and `arvexclient`. Each package builds and
+  installs independently, with its own lockfile and bundled tools.
+- Move the local ChatGPT sign-in callback to FastAPI.
 
 ## 0.4.1
 

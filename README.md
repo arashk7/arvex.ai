@@ -79,6 +79,18 @@ Pass `api_key=` to record an OpenAI credential from Python.
 The original `arvex.ai` imports remain supported. `python -m arvex` also runs
 the full CLI.
 
+### Agent memory
+
+Each agent keeps its full transcript in its own SQLite database. Chat uses a
+bounded window of recent turns and compacts older turns into a running recap.
+It also retrieves relevant excerpts from older turns using FTS5 keyword search
+and sqlite-vec similarity search over locally computed word and character
+vectors. The configured chat model updates the recap during live chat, with a
+local excerpt-based fallback for demo mode or failed recap requests.
+
+Existing transcripts are indexed as turns leave the recent context window.
+Python's SQLite build must support FTS5 and loadable extensions.
+
 ## Work from a client machine
 
 Create agents, connect models, and grant tool permissions on the server:

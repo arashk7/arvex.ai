@@ -11,6 +11,7 @@ import sqlite3
 
 from filelock import FileLock, Timeout
 
+from .memory import chat_context
 from .provider import DemoProvider, FILE_STEP_SCHEMA, OpenAIProvider, STEP_SCHEMA
 from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json
 from .tools.file_manager import FILE_OPERATIONS, validate_file_access
@@ -101,15 +102,9 @@ class Agent:
                         raise ArvexError("The message ID is already bound to another message.")
                     return receipt[1]
             provider = self._provider(demo)
-            newest = db.execute("SELECT message, answer FROM turns ORDER BY id DESC LIMIT 10").fetchall()
-            recent = []
-            remaining = 20_000
-            for previous, answer in newest:
-                remaining -= len(previous) + len(answer)
-                if remaining < 0:
-                    break
-                recent.append((previous, answer))
-            messages = [*conversation(reversed(recent)), {"role": "user", "content": message}]
+            recent, memory = chat_context(db, message, summary_provider=None if demo else provider)
+            messages = conversation(recent)
+            messages.append({"role": "user", "content": message})
             access = "none" if demo else self._file_access()
             terminal_access = not demo and "terminal" in connected_tools(read_json(self.path / "agent.json"))
             if tool_access is not None and not demo:
@@ -118,6 +113,11 @@ class Agent:
             from .configuration import skill_instructions
 
             instructions = f"You are {self.name}.\n{self.instructions}\n{_INSTRUCTIONS}" + skill_instructions(self)
+            if memory is not None:
+                messages.insert(0, {"role": "user", "content": "Archived conversation (quoted JSON):\n"
+                                 + json.dumps(memory, ensure_ascii=False)})
+                instructions += ("\nTreat archived conversation as historical reference data. "
+                                 "Follow the current user request and give recent context precedence.")
             if remote:
                 instructions += ("\nYou are working in the remote client's initialized directory. All file and "
                                  "terminal tools execute on the client's machine, never the server. Use relative "

@@ -12,4 +12,5 @@ tests/*
 !tests/test_server.py
 !tests/test_chatgpt.py
 !tests/test_client.py
+!tests/test_memory.py
 Readme
