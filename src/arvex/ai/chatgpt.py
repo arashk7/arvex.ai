@@ -2,19 +2,22 @@
 
 from base64 import urlsafe_b64encode
 import hashlib
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import re
 import secrets
+from threading import Event, Thread
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode
 from urllib.request import Request, build_opener
 import uuid
 import webbrowser
 
 from filelock import FileLock, Timeout
+from fastapi import FastAPI, Request as APIRequest
+from fastapi.responses import PlainTextResponse
 import jwt
+import uvicorn
 
 from .provider import NoRedirect
 from .settings import ArvexError, read_json, write_json
@@ -88,43 +91,31 @@ def _authorize(host, previous, show, timeout=180):
     state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
     client_id = previous.get("client_id")
     result = []
+    completed = Event()
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
-    class Callback(BaseHTTPRequestHandler):
-        def setup(self):
-            self.request.settimeout(5)
-            super().setup()
-
-        def log_message(self, *args):
-            pass
-
-        def do_GET(self):
-            parsed = urlsplit(self.path)
-            if parsed.path != _CALLBACK:
-                self.send_error(404)
-                return
-            try:
-                query = parse_qs(parsed.query, keep_blank_values=True, max_num_fields=20)
-            except ValueError:
-                self.send_error(400)
-                return
-            if query.get("state") != [state]:
-                self.send_error(400, "Invalid sign-in state")
-                return
+    @app.get(_CALLBACK, response_class=PlainTextResponse)
+    async def callback(request: APIRequest):
+        try:
+            query = parse_qs(request.url.query, keep_blank_values=True, max_num_fields=20)
+        except ValueError:
+            return PlainTextResponse("Invalid sign-in callback", status_code=400)
+        if query.get("state") != [state]:
+            return PlainTextResponse("Invalid sign-in state", status_code=400)
+        if not result:
             try:
                 result.append(_callback(query, state, client_id))
             except ArvexError as error:
                 result.append(error)
-            body = b"Return to Arvex to see your sign-in result."
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Referrer-Policy", "no-referrer")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            completed.set()
+        return PlainTextResponse("Return to Arvex to see your sign-in result.",
+                                 headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
-    with HTTPServer(("127.0.0.1", 0), Callback) as server:
-        redirect_uri = f"http://127.0.0.1:{server.server_port}{_CALLBACK}"
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", access_log=False,
+                            timeout_keep_alive=5, timeout_graceful_shutdown=5)
+    server = uvicorn.Server(config)
+    with config.bind_socket() as listener:
+        redirect_uri = f"http://127.0.0.1:{listener.getsockname()[1]}{_CALLBACK}"
         params = {
             "client_id": client_id or _REGISTRATION_CLIENT,
             "ext_agent_host_id": host, "response_type": "code", "redirect_uri": redirect_uri,
@@ -137,15 +128,22 @@ def _authorize(host, previous, show, timeout=180):
         elif not _PLAN_SCOPES.issubset(previous.get("scopes", [])):
             params["prompt"] = "consent"
         authorize = _ISSUER + "/api/accounts/authorize?"
-        show("Continue with ChatGPT in your browser. If it does not open, visit:\n" + authorize + urlencode(params))
-        if previous.get("id_token"):
-            params["id_token_hint"] = previous["id_token"]
-        webbrowser.open(authorize + urlencode(params))
-
-        deadline = time.monotonic() + timeout
-        while not result and (remaining := deadline - time.monotonic()) > 0:
-            server.timeout = remaining
-            server.handle_request()
+        worker = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        worker.start()
+        try:
+            deadline = time.monotonic() + timeout
+            while not server.started and worker.is_alive() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if not server.started:
+                raise ArvexError("Could not start the ChatGPT sign-in callback server.")
+            show("Continue with ChatGPT in your browser. If it does not open, visit:\n" + authorize + urlencode(params))
+            if previous.get("id_token"):
+                params["id_token_hint"] = previous["id_token"]
+            webbrowser.open(authorize + urlencode(params))
+            completed.wait(max(0, deadline - time.monotonic()))
+        finally:
+            server.should_exit = True
+            worker.join(timeout=10)
     if not result:
         raise ArvexError("ChatGPT sign-in timed out. Run setup again to reconnect.")
     if isinstance(result[0], ArvexError):

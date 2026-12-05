@@ -3,6 +3,13 @@ __pycache__/
 *.py[cod]
 dist/
 .aras/
+.arvex-server/
+.arvexclient/
 tests/*
 !tests/test_file_manager.py
+!tests/test_config.py
+!tests/test_mcp_tools.py
+!tests/test_server.py
+!tests/test_chatgpt.py
+!tests/test_client.py
 Readme

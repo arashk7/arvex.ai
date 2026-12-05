@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-
 DEFAULT_MODEL = "gpt-4.1-mini"
 
 

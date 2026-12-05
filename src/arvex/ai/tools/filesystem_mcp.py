@@ -1,5 +1,7 @@
 """Stdio tools adapted from kujirahand's MIT-licensed filesystem-mcp 1.0.2."""
 
+import argparse
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -7,8 +9,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ClientCapabilities, ElicitationCapability, FormElicitationCapability, ToolAnnotations
 from pydantic import BaseModel
 
-from ..settings import ArvexError
-from .file_manager import FILE_TOOLS, FileManager, OutsideFileAccess
+from ..settings import ArvexError, config_directory
+from .file_manager import FILE_ACCESS, FILE_TOOLS, FileManager, OutsideFileAccess, validate_file_access
 
 
 _DESCRIPTIONS = {
@@ -23,12 +25,15 @@ class FileApproval(BaseModel):
     approved: bool
 
 
-def serve(agent):
+def serve(agent=None, *, project=None, access="read", config_dir=None):
+    root = agent.path.parent if agent is not None else Path(project).expanduser().resolve(strict=True)
+    validate_file_access(access)
     server = MCPServer(name="arvex-filesystem", version="1", log_level="WARNING")
 
     async def execute(operation, path, content, ctx):
         def manager(confirm=None):
-            return FileManager(agent.path.parent, agent._file_access(), config_dir=agent.config_dir,
+            return FileManager(root, agent._file_access() if agent is not None else access,
+                               config_dir=agent.config_dir if agent is not None else config_directory(config_dir),
                                confirm=confirm)
 
         try:
@@ -62,3 +67,16 @@ def serve(agent):
     for operation, name in FILE_TOOLS.items():
         register(operation, name)
     server.run(transport="stdio")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Standalone filesystem MCP server.")
+    parser.add_argument("--project", default=".")
+    parser.add_argument("--file-access", choices=FILE_ACCESS, default="read")
+    parser.add_argument("--config-dir", help="Shared Arvex directory to exclude from access")
+    args = parser.parse_args(argv)
+    serve(project=args.project, access=args.file_access, config_dir=args.config_dir)
+
+
+if __name__ == "__main__":
+    main()

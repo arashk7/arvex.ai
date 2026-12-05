@@ -1,5 +1,16 @@
 # Versions
 
+## 0.5.0
+- Make config terminal command to edit and see the configuration set to an agent
+- Tools connected to agent should be also being shown and edited in the config.
+- An new mcp tool for terminal access is added.
+- Arvex can be run as a server with start, stop and status commands.
+- Using FastAPI in all API provided in arvex
+- Convert the project to two python package one arvex another is arvexclient
+- Make packages as independent build projects with separate lockfiles
+  and bundled tools, without a workspace or runtime dependency between them.
+- Adding RAG memory for agents that it uses SQlite, sqlite vec and FTS5
+
 ## 0.4.1
 
 - Route agent file operations through an MCP tool map. Start the local stdio

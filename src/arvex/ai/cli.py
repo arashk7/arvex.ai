@@ -34,7 +34,7 @@ def terminal_chat(agent, *, demo=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="arvex", description="Create and chat with a project-local agent.")
-    parser.add_argument("--version", action="version", version=version("arvex.ai"))
+    parser.add_argument("--version", action="version", version=version("arvex"))
     commands = parser.add_subparsers(dest="command", required=True)
     configure = commands.add_parser("setup", help="Prepare shared settings and credentials")
     configure.add_argument("--config-dir")
@@ -56,6 +56,19 @@ def main(argv=None):
     permissions.add_argument("name")
     permissions.add_argument("--file-access", choices=FILE_ACCESS, required=True,
                              help="List and read files, or also create new files")
+    config = commands.add_parser("config", help="View and edit an agent in the current project")
+    config.add_argument("name", nargs="?", help="Agent name; optional when exactly one exists here")
+    config.add_argument("--show", action="store_true", help="Display settings without interactive editing")
+    config.add_argument("--json", action="store_true", help="Display settings as JSON without prompting")
+    config.add_argument("--rename", help="Rename the agent and its directory, keeping its memory")
+    config.add_argument("--model", help="Select this agent's model for the configured provider")
+    config.add_argument("--instructions")
+    config.add_argument("--config-dir", help="Shared settings and credentials directory")
+    config.add_argument("--file-access", choices=FILE_ACCESS, help="Configure filesystem tools: none/read/write")
+    config.add_argument("--tools", nargs="*", choices=("filesystem", "terminal"),
+                        help="Connect these MCP servers; no names disconnects all. Terminal runs host shell commands")
+    config.add_argument("--skills", nargs="*", help="Enable local skill names; pass no names to disable all")
+    config.add_argument("--active-channel", choices=("terminal", "telegram"))
     chat = commands.add_parser("chat", help="Chat with an existing agent")
     chat.add_argument("name")
     chat.add_argument("--message", "-m", help="Send one message and exit")
@@ -67,6 +80,16 @@ def main(argv=None):
     servers = mcp.add_subparsers(dest="server", required=True)
     filesystem = servers.add_parser("filesystem", help="Serve the agent's file tools over stdio")
     filesystem.add_argument("--agent", required=True)
+    terminal = servers.add_parser("terminal", help="Serve the agent's terminal tool over stdio")
+    terminal.add_argument("--agent", required=True)
+    server = commands.add_parser("server", help="Run this project's agents as a network API")
+    server_actions = server.add_subparsers(dest="server_action", required=True)
+    server_start = server_actions.add_parser("start", help="Start the project's API server in the background")
+    server_start.add_argument("--host", default="0.0.0.0", help="Bind address (default: all network interfaces)")
+    server_start.add_argument("--port", type=int, default=8000)
+    server_start.add_argument("--demo", action="store_true", help="Use the offline demo instead of a model API")
+    server_actions.add_parser("stop", help="Stop the API server for the current project")
+    server_actions.add_parser("status", help="Show the current project's API server address and status")
     register_commands(commands)
     args = parser.parse_args(argv)
 
@@ -85,12 +108,23 @@ def main(argv=None):
         elif args.command == "configure":
             load_agent(args.name).configure_file_access(args.file_access)
             print(f"File access for {args.name} is {args.file_access}.")
+        elif args.command == "config":
+            from .configuration import configure_command
+
+            configure_command(load_agent(args.name), args)
         elif args.command == "channel":
             args.channel_handler(load_agent(args.agent), args)
+        elif args.command == "server":
+            from .server import server_command
+
+            server_command(args)
         elif args.command == "start":
             start_channel(load_agent(args.name), terminal_chat, demo=args.demo)
         elif args.command == "mcp":
-            from .tools.filesystem_mcp import serve
+            if args.server == "terminal":
+                from .tools.terminal_mcp import serve
+            else:
+                from .tools.filesystem_mcp import serve
 
             serve(load_agent(args.agent))
         else:

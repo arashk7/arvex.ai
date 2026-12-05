@@ -1,4 +1,4 @@
-"""A lazy stdio MCP connection for a synchronous agent chat session."""
+"""Managed stdio MCP connections for a synchronous agent chat session."""
 
 import asyncio
 from concurrent.futures import Future
@@ -12,11 +12,14 @@ from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 from mcp.types import ElicitResult
 
-from ..settings import ArvexError
+from ..settings import ArvexError, read_json
 from .file_manager import FILE_TOOLS, absolute_file_path
 
 
 class FileMCPClient:
+    server = "filesystem"
+    operations = FILE_TOOLS
+
     def __init__(self, agent, confirm=None):
         self._agent = agent.name
         self._project = agent.path.parent
@@ -37,7 +40,7 @@ class FileMCPClient:
     async def _connect(self, *, task_status):
         server = StdioServerParameters(
             command=sys.executable,
-            args=["-P", "-m", "arvex.ai", "mcp", "filesystem", "--agent", self._agent],
+            args=["-P", "-m", "arvex.ai", "mcp", self.server, "--agent", self._agent],
             cwd=self._project,
         )
         async with Client(server, mode="legacy", read_timeout_seconds=90,
@@ -54,6 +57,15 @@ class FileMCPClient:
             stack.callback(portal.call, stop.set)
             self._connection = stack.pop_all()
         self._portal, self._client = portal, client
+
+    def start(self):
+        if self._client is None:
+            try:
+                self._start()
+                self._portal.call(self._client.list_tools)
+            except Exception as error:
+                self.close()
+                raise ArvexError(f"Could not initialize the {self.server} MCP server.") from error
 
     async def _approval(self, context, params):
         requests = self._requests
@@ -75,15 +87,19 @@ class FileMCPClient:
             raise
         except Exception as error:
             self.close()
-            raise ArvexError("Could not communicate with the filesystem MCP server.") from error
+            raise ArvexError(f"Could not communicate with the {self.server} MCP server.") from error
 
-    def _call(self, operation, path, content):
+    def _arguments(self, operation, path, content):
         arguments = {"path": path}
         if operation == "create":
             arguments["content"] = content
+        return arguments
+
+    def _call(self, operation, path, content):
+        arguments = self._arguments(operation, path, content)
         requests = Queue()
         self._requests = requests
-        call = self._portal.start_task_soon(self._client.call_tool, FILE_TOOLS[operation], arguments)
+        call = self._portal.start_task_soon(self._client.call_tool, self.operations[operation], arguments)
         call.add_done_callback(lambda _: requests.put(None))
         try:
             while (response := requests.get()) is not None:
@@ -100,8 +116,52 @@ class FileMCPClient:
 
         if reply.is_error:
             message = next((block.text for block in reply.content if block.type == "text"),
-                           "The filesystem MCP tool failed.")
+                           f"The {self.server} MCP tool failed.")
             raise ArvexError(message)
         if reply.structured_content is None or "result" not in reply.structured_content:
-            raise ArvexError("The filesystem MCP tool returned an invalid result.")
+            raise ArvexError(f"The {self.server} MCP tool returned an invalid result.")
         return reply.structured_content["result"]
+
+
+class TerminalMCPClient(FileMCPClient):
+    server = "terminal"
+    operations = {"execute": "run_command"}
+
+    def _arguments(self, operation, path, content):
+        return {"command": content, "cwd": path or "."}
+
+
+def connected_tools(data):
+    """Resolve legacy file permissions and explicit terminal access to MCP servers."""
+    from .file_manager import validate_file_access
+
+    access = data.get("file_access", "none")
+    validate_file_access(access)
+    terminal = data.get("terminal_access", False)
+    if not isinstance(terminal, bool):
+        raise ArvexError("terminal_access must be a boolean.")
+    return (["filesystem"] if access != "none" else []) + (["terminal"] if terminal else [])
+
+
+class ToolConnections:
+    def __init__(self, agent, confirm=None):
+        self.agent = agent
+        self.clients = {"filesystem": FileMCPClient(agent, confirm), "terminal": TerminalMCPClient(agent)}
+
+    def start(self):
+        try:
+            for name in connected_tools(read_json(self.agent.path / "agent.json")):
+                self.clients[name].start()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        for client in reversed(list(self.clients.values())):
+            client.close()
+
+    def execute(self, operation, path, content):
+        name = "terminal" if operation == "execute" else "filesystem"
+        if name not in connected_tools(read_json(self.agent.path / "agent.json")):
+            raise ArvexError(f"The {name} tool is disabled for this agent.")
+        return self.clients[name].execute(operation, path, content)
