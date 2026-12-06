@@ -4,8 +4,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import ProxyHandler, build_opener
 
-from arvex.ai import ArvexError
-from arvex.ai.chatgpt import _authorize
+from arvex_server import ArvexError
+from arvex_server.chatgpt import _authorize
 
 
 class ChatGPTCallbackTests(unittest.TestCase):
@@ -30,8 +30,8 @@ class ChatGPTCallbackTests(unittest.TestCase):
                 self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
             return True
 
-        with patch("arvex.ai.chatgpt.webbrowser.open", side_effect=browser), \
-                patch("arvex.ai.chatgpt._exchange", return_value={"access_token": "fixture-token"}) as exchange:
+        with patch("arvex_server.chatgpt.webbrowser.open", side_effect=browser), \
+                patch("arvex_server.chatgpt._exchange", return_value={"access_token": "fixture-token"}) as exchange:
             issued, nonce, tokens = _authorize("host", {"client_id": "fixture-client"}, Mock(), timeout=3)
         self.assertEqual(issued, "fixture-client")
         self.assertTrue(nonce)
@@ -48,14 +48,14 @@ class ChatGPTCallbackTests(unittest.TestCase):
             with self.opener.open(params["redirect_uri"][0] + "?" + query, timeout=3) as response:
                 self.assertEqual(response.status, 200)
 
-        with patch("arvex.ai.chatgpt.webbrowser.open", side_effect=browser), \
-                patch("arvex.ai.chatgpt._exchange") as exchange:
+        with patch("arvex_server.chatgpt.webbrowser.open", side_effect=browser), \
+                patch("arvex_server.chatgpt._exchange") as exchange:
             with self.assertRaisesRegex(ArvexError, "declined"):
                 _authorize("host", {"client_id": "fixture-client"}, Mock(), timeout=3)
             exchange.assert_not_called()
 
     def test_timeout_stops_callback_server(self):
-        with patch("arvex.ai.chatgpt.webbrowser.open"), patch("arvex.ai.chatgpt._exchange") as exchange:
+        with patch("arvex_server.chatgpt.webbrowser.open"), patch("arvex_server.chatgpt._exchange") as exchange:
             with self.assertRaisesRegex(ArvexError, "timed out"):
                 _authorize("host", {"client_id": "fixture-client"}, Mock(), timeout=1)
             exchange.assert_not_called()

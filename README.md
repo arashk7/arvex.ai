@@ -3,81 +3,88 @@
 Arvex is a Python foundation for agents that live in your project.
 It requires Python 3.11 or later. [Feature history](VERSIONS.md)
 
-## Python packages
+## Start in a project directory
 
-The repository builds two independent distributions:
+Create or enter a directory, then run Arvex there. The current directory
+determines which agents you see.
 
-| Package | Includes |
-| --- | --- |
-| `arvex` | Full Python API, agent creation/configuration, CLI, FastAPI server, and MCP tools |
-| `arvexclient` | HTTP client, client CLI, and direct local filesystem/terminal tools; no MCP, model, or server dependencies |
+```sh
+mkdir my-project
+cd my-project
+arvex create-agent aras --instructions "Be concise."
+arvex agents
+arvex --demo
+arvex history aras
+arvex config aras
+```
 
-`arvex` is the project at the repository root. `arvexclient` is a separate
-project in `packages/arvexclient/`, with its own `pyproject.toml`, version,
-lockfile, source, and README. Neither package depends on the other. Each
-ships the tools it needs and can be built and installed independently.
+Run `arvex` to choose an agent. When the project has one agent, Arvex opens it
+directly. Use `arvex --agent NAME` to select one by name. In chat, use
+`/history` to read the transcript and `/exit` or Ctrl+C to leave. Pass
+`-m "Hello"` to send a single message. Demo mode works offline.
+For live chat, set `OPENAI_API_KEY` or connect an account using `arvex setup`.
 
-Install the full runtime from this checkout with `pip install .` or
-`uv sync`. Install only the client with `pip install ./packages/arvexclient`,
-or run `pip install .` from inside its project directory.
+Each agent lives under `agents/NAME/` with `agent.json`, `instruction.md`,
+`skill.md`, `memory/chat.sqlite3`, and `.cache/`. Edit the instructions in
+the file, browser, or terminal. Edit `skill.md` and enable it with
+`arvex config NAME --skills skill.md`. Use the agent's `.cache/` for temporary
+files and test runs. Project settings and credentials default to `.arvex/`.
+If an agent's saved settings directory has moved, Arvex can use the setup
+already saved in the current project's `.arvex/`.
 
-## Install with uv
+```sh
+arvex config aras --instructions "Cite your sources."
+arvex config aras --rename assistant
+arvex history assistant
+```
 
-From the checkout, install the package and run the demos.
+Renaming moves the whole agent directory, including its history. Arvex can
+still load old `.NAME/` agents. Renaming one moves it into `agents/` and
+adds any missing templates and cache directory.
+
+## Open the browser workbench
+
+```sh
+arvex gui --demo
+```
+
+The workbench lists the project's agents, displays their chat history, and
+lets you chat, create agents, and edit configuration and instructions. It
+opens in your browser on `127.0.0.1`, starting at port 9000. Use
+`--port 9100` to choose a port or `--no-browser` to print the address
+without opening it. To share the workbench and enable remote clients, use
+`arvex gui --server`. From another computer on a trusted network, open
+the printed network address and enter the workbench token. Press Ctrl+C
+in the launching terminal to stop the workbench.
+
+## Build and install
+
+| Package | Command | Includes |
+| --- | --- | --- |
+| `arvex` | `arvex` | Local agents, terminal chat, browser workbench, project API, and MCP tools |
+| `arvex-clt` | `arvex-clt` | Standalone HTTP client with no third-party runtime dependencies |
+
+From the repository root:
 
 ```sh
 uv sync
-uv run python demo/1_chat.py
-uv run python demo/2_setup.py
-uv run python demo/3_create_agent.py
+uv build --all-packages
+uv run python -m unittest discover -s tests -v
 ```
 
-Build the packages separately when ready:
+Both wheels and source distributions are written to `dist/`. Install the
+local wheels together on the host. A remote machine only needs the client.
 
 ```sh
-# From the repository root: builds arvex into dist/
-uv build
-
-# From the client project: builds arvexclient into its own dist/
-cd packages/arvexclient
-uv build
+pip install dist/arvex-0.6.0-py3-none-any.whl dist/arvex_clt-0.6.0-py3-none-any.whl
 ```
 
-The `arvex` version
-comes from the latest version tag reachable from the checked-out commit. Tags
-such as `0.1.1` and `v0.1.1` both produce version `0.1.1`. Later commits and
-local edits use that same version until a new tag is reachable. A checkout
-needs a version tag to build. The source distribution carries its resolved
-version so it can be built without Git.
+The workbench bundles React and Tailwind CSS assets and runs from the wheel.
+To rebuild the browser assets after a frontend change, run
+`npm ci --prefix web && npm run build --prefix web`.
 
-The client version is set independently in `packages/arvexclient/pyproject.toml`.
-Install either resulting wheel on its own with `pip install PATH_TO_WHEEL`.
-The client has no third-party runtime dependencies. The full runtime installs
-its server/model/MCP dependencies without installing `arvexclient`.
-
-For cross-package integration tests, install both projects into a development
-environment with `pip install . ./packages/arvexclient`, then run
-`python -m unittest discover -s tests -v`. Without the client installed,
-the full-runtime suite skips the cross-package integration tests.
-
-## Chat from Python
-
-```python
-from arvex import create_agent, load_agent, setup
-
-setup()
-agent = create_agent("aras", instructions="Be concise.")
-print(agent.chat("Hello, Aras.", demo=True))
-
-# In a later process in the same directory
-agent = load_agent("aras")
-print(agent.history())
-```
-
-Pass a directory to `setup()` to use a custom location for shared settings.
-Pass `api_key=` to record an OpenAI credential from Python.
-The original `arvex.ai` imports remain supported. `python -m arvex` also runs
-the full CLI.
+For Python administration, import `create_agent`, `load_agent`, or `setup`
+from `arvex`. For remote chat, import `Client` from `arvex_clt`.
 
 ### Agent memory
 
@@ -98,28 +105,28 @@ Create agents, connect models, and grant tool permissions on the server:
 ```sh
 arvex create-agent aras
 arvex config aras --tools filesystem terminal --file-access write
-arvex server start
+arvex --server
 ```
 
-Start prints separate admin and **Client API token** credentials. Give client
-users the client token. It only permits listing agents, reading history, and
+Both `arvex --server` and `arvex gui --server` print the address and a **Client API token**.
+Give client users that token. It permits listing agents, reading history, and
 client chat/tool-result exchanges. It cannot change or create agents, read
 server configuration, stop the server, or invoke server-side tools.
 
-Install `arvexclient` on the other computer, change into the directory where
+Install `arvex-clt` on the other computer, change into the directory where
 the agent should work, and initialize it:
 
 ```sh
 cd /path/to/local/work
 export ARVEX_CLIENT_TOKEN=CLIENT_TOKEN
-arvexclient init http://SERVER_IP:8000 --file-access write --terminal
-arvexclient agents
-arvexclient chat aras -m "Read notes.txt and run the project's tests"
-arvexclient history aras
+arvex-clt init http://SERVER_IP:8000 --file-access write --terminal
+arvex-clt agents
+arvex-clt chat aras -m "Read notes.txt and run the project's tests"
+arvex-clt history aras
 ```
 
-Without `-m`, `arvexclient chat aras` opens an interactive chat. Initialization
-records the connection and local permissions in `.arvexclient/config.json`.
+Initialization records the connection and local permissions in
+`.arvexclient/config.json`. Existing client connections use the same file.
 Each directory is initialized separately; commands do not search parent
 directories. The defaults are read-only files and no terminal. Use
 `--file-access none` to disable files. Tool access requires permission from
@@ -133,7 +140,7 @@ are restricted to visible files inside the directory. Terminal commands
 start there and run with the local user's permissions, without an OS sandbox.
 
 ```python
-from arvexclient import initialize, Client
+from arvex_clt import Client, initialize
 
 client = initialize("http://SERVER_IP:8000", "CLIENT_TOKEN", "/path/to/local/work",
                     file_access="read", terminal_access=False)
@@ -149,26 +156,11 @@ Client chat requests have message IDs, and tool results are bound to their
 turn and call IDs. Retried requests reuse recorded results. An abandoned
 tool request expires after two minutes and releases its agent transaction.
 Server restarts discard unfinished client turns; completed chat history
-persists. [Independent client documentation](packages/arvexclient/README.md)
-
-## Chat from the terminal
-
-Run agent commands from the project directory containing `.aras/`. Name the
-agent in each command so it applies to the intended directory.
-
-```sh
-uv run arvex setup
-uv run arvex create-agent aras --instructions "Be concise."
-uv run arvex start aras --demo
-```
-
-`arvex start` uses the agent's active channel, which defaults to the terminal.
-Use `/exit` to leave interactive chat. To use the terminal directly for any
-agent, run `arvex chat aras` or send one message with `arvex chat aras -m "Hello"`.
+persists. [Standalone client documentation](packages/arvex-clt/README.md)
 
 ## Configure an agent
 
-Run `arvex config aras` from the directory containing `.aras/` to see its
+Run `arvex config aras` from the project containing `agents/aras/` to see its
 settings and interactively edit its name, model, instructions, filesystem
 tools, enabled skills, active channel, and shared configuration directory.
 `arvex config` selects the local agent when exactly one exists; otherwise it
@@ -199,7 +191,7 @@ filesystem defaults to `read` access and preserves existing `write` access.
 Use `--file-access none`, `read`, or `write` to change filesystem permissions.
 Terminal is disabled until explicitly connected.
 
-Install skills as Markdown files in `.assistant/skills/`, or as directories
+Install skills as Markdown files in `agents/assistant/skills/`, or as directories
 containing `SKILL.md`. The config view lists available skills. Enable them
 by their file or directory names; selected skill text is included in chat
 instructions. Skills do not grant additional tool permissions.
@@ -213,26 +205,26 @@ arvex config assistant --skills  # Disable all skills
 
 The project's HTTP APIs use FastAPI and are served by Uvicorn.
 
-From the project directory containing your agent folders, start a background
-server that other computers on your network can call:
+Use `--server` to enable the project API for network clients while terminal
+chat or the browser workbench runs. Server mode listens on all network
+interfaces by default.
 
 ```sh
-arvex server start
-arvex server status
-arvex server stop
+arvex --server --port 8000
+arvex gui --server --port 9000
 ```
 
-The server listens on `0.0.0.0:8000` by default. Start prints the local and
-network API addresses and a generated API token. Use the server computer's
-LAN IP address from another computer; `0.0.0.0` is the bind address.
-Choose a port with `arvex server start --port 9000`, or bind only locally with
-`--host 127.0.0.1`. The selected port must be reachable through the host's firewall.
-Use `arvex server start --demo` to test without model API calls.
+Omit `--port` to select the first free port from 8000 for terminal chat or
+9000 for the workbench. Use the printed LAN address from another computer,
+or pass `--host 127.0.0.1` for local-only access. Use `--demo` to test without
+model API calls. To make the API available without opening a browser, use
+`arvex gui --server --no-browser`.
 
-API requests require `Authorization: Bearer TOKEN`. The token persists in
-`.arvex-server/token`; runtime state and logs are stored alongside it. The
-admin token grants access to the project's agents, including server-side tools.
-The separately generated `.arvex-server/client-token` is for `arvexclient` users.
+API requests require `Authorization: Bearer TOKEN`. The credentials
+are stored under `.arvex-server/` for terminal chat and `.arvex-gui/` for the
+workbench, alongside runtime state and logs. The `token` file grants admin
+access, including server-side tools. The `client-token` file is for
+`arvex-clt` users.
 The HTTP listener is intended for a trusted local network.
 
 API documentation is available at `/docs` (Swagger UI) and `/redoc`; the
@@ -240,7 +232,8 @@ OpenAPI schema is at `/openapi.json`. Documentation is publicly readable and
 contains no agent configuration or history. Use **Authorize** in Swagger UI
 to supply the token before calling the API.
 
-From another computer:
+The client uses the client-scoped endpoints listed below. Use the admin token
+for direct API administration and requests that need server-side MCP tools.
 
 ```sh
 curl http://192.168.1.10:8000/v1/agents \
@@ -261,7 +254,8 @@ history with the terminal, Python, and Telegram interfaces.
 | --- | --- | --- |
 | GET | `/health` | Server readiness and project |
 | GET | `/v1/agents` | Agent names in this project |
-| GET | `/v1/agents/NAME/config` | Agent settings and connected MCP tools |
+| POST | `/v1/agents` | Create an agent |
+| GET / PATCH | `/v1/agents/NAME/config` | Read or edit agent settings |
 | GET | `/v1/agents/NAME/history` | Saved user and assistant messages |
 | POST | `/v1/agents/NAME/chat` | Send `message` and optional `message_id` |
 
@@ -271,7 +265,7 @@ Client-scoped endpoints are `GET /v1/client/agents`,
 the tool request/result loop. These routes never execute the agent's tools
 on the server machine.
 
-Only agent folders directly inside the server's project are available.
+Only agent folders belonging to the server's project are available.
 New agents appear without restarting. Live startup initializes each existing
 agent's connected MCP servers; connections are reused across API requests and
 closed on shutdown. Turns for the same agent run in order, while different
@@ -279,9 +273,8 @@ agents can work concurrently. Configuration changes are picked up on its next
 message. Outside-project filesystem requests are denied because HTTP requests
 cannot approve an interactive file-access prompt.
 
-Run `arvex server stop` from the same project directory. It stops that
-project's background server and lets active requests finish. Servers in other
-project directories are independent and need distinct listening ports.
+Press Ctrl+C in the terminal running Arvex to stop that session's API.
+Servers in other project directories use distinct listening ports.
 
 ## File manager
 
@@ -289,8 +282,8 @@ File access defaults to `none`. From the project directory, grant an agent
 permission and ask it to work with a file.
 
 ```sh
-arvex configure aras --file-access read
-arvex chat aras -m "Read notes.txt and summarize it."
+arvex config aras --file-access read
+arvex --agent aras -m "Read notes.txt and summarize it."
 ```
 
 `read` allows directory listings and UTF-8 reads. `write` also allows
@@ -298,20 +291,11 @@ creating new files in existing directories. Use `none` to revoke access.
 Hidden paths, symlinks, and the shared Arvex configuration are blocked.
 The configured model provider receives file results needed for the request.
 
-Arvex initializes all connected MCP servers over stdio when a live chat
-session opens, before the first message. Interactive terminal and Telegram
-sessions reuse the connections until they exit. A one-shot chat closes them
-when the turn ends. From Python, use `with agent.chat_session() as chat:` to
-reuse connections across calls. Offline demo mode does not start MCP servers.
-
-Arvex asks for confirmation for each operation outside the project. Type
-`yes` at the interactive terminal prompt to approve the displayed operation
-and path. Telegram and noninteractive CLI sessions deny outside requests.
-From Python, set `file_access=` when creating an agent or call
-`agent.configure_file_access("read")` on an existing agent. Pass
-`confirm_file_access` to `agent.chat()` to handle outside requests. The callback
-receives the operation and absolute path and must return `True` to approve.
-[File manager demo](demo/7_file_manager.py)
+Client chat uses files in the initialized directory. Enable file access when
+running `arvex-clt init`, or pass `file_access=` when creating a Python client.
+The server checks the agent's permissions as well. A server-side admin API
+chat uses the project's MCP filesystem tool. Both HTTP chat paths restrict
+file access to their working directories. [File manager demo](demo/7_file_manager.py)
 
 To connect a separate MCP client, configure it to run
 `arvex mcp filesystem --agent aras` from the agent's project directory.
@@ -322,11 +306,12 @@ that exercises the real MCP connection.
 
 ## Terminal tool and standalone MCP servers
 
-Connect the terminal tool from the agent's project directory:
+Enable the terminal tool for the agent, then allow it for the client directory.
 
 ```sh
 arvex config aras --tools filesystem terminal
-arvex chat aras -m "Run the project's tests and explain the result."
+arvex-clt init http://127.0.0.1:8000 --terminal
+arvex-clt chat aras -m "Run the project's tests and explain the result."
 ```
 
 The terminal server exposes `run_command(command, cwd=".", timeout=30)`.
@@ -344,8 +329,8 @@ arvex-filesystem-mcp --project /path/to/project --file-access read
 arvex-terminal-mcp --project /path/to/project
 ```
 
-Equivalent module entry points are `python -m arvex.ai.tools.filesystem_mcp`
-and `python -m arvex.ai.tools.terminal_mcp` with the same arguments. These are
+Equivalent module entry points are `python -m arvex_server.tools.filesystem_mcp`
+and `python -m arvex_server.tools.terminal_mcp` with the same arguments. These are
 stdio servers; configure an MCP client to launch the command.
 
 To use an existing agent's permissions instead, launch
@@ -363,26 +348,26 @@ uv run arvex channel add telegram --agent aras
 ```
 
 While setup is waiting, send the printed `/pair CODE` to the bot in a private
-chat within ten minutes. Setup finishes and makes Telegram active once the bot
-receives the code. Then start the agent and send a message in Telegram.
+chat within ten minutes. After pairing, keep `arvex --server` running in one terminal
+and start the Telegram worker in another terminal in the same project.
 
 ```sh
-uv run arvex start aras
+uv run arvex channel start --agent aras
 ```
 
-Telegram uses the same agent and chat history as the terminal. Keep the start
-command running to receive messages and press Ctrl+C to stop. Repeat
-`arvex channel add telegram --agent aras` to pair again. Set `active_channel`
-to `"terminal"` in `.aras/agent.json` to make `arvex start aras` use the
-terminal again, or run `arvex config aras --active-channel terminal`.
+Telegram sends messages through the `arvex-clt` client and shares the agent's
+history with terminal chat. Its tools use the server project's directory,
+with the agent's shared configuration directory excluded from file access.
+Keep the channel worker running to receive messages and press Ctrl+C to stop.
+Repeat `arvex channel add telegram --agent aras` to pair again.
 
 Pass `--bot-id ID` to verify an expected numeric bot ID, or let Arvex read it
 from Telegram. The channel settings, including the bot ID and pairing, are recorded under
-`channels.telegram` in `.aras/agent.json`. The token is saved separately in the
+`channels.telegram` in `agents/aras/agent.json`. The token is saved separately in the
 agent's shared configuration directory. For scripts, supply the token through
 `ARVEX_TELEGRAM_BOT_TOKEN`.
 
-Run `arvex start aras --demo` to test Telegram without using a model provider.
+Run `arvex --server --demo` to test Telegram without a model provider.
 The [offline channel demo](demo/5_telegram.py) simulates Telegram and verifies
 setup, pairing, removal, and shared history. If a delivery is interrupted, resend the
 message to request another reply.
@@ -393,25 +378,25 @@ To remove Telegram, stop the worker with Ctrl+C and run the following command.
 uv run arvex channel rm telegram --agent aras
 ```
 
-This clears the agent's Telegram pairing and returns an active Telegram
-channel to the terminal. The agent keeps its chat history, and the shared bot
-token remains available to other agents.
+This clears the agent's Telegram pairing. The agent keeps its chat history,
+and the shared bot token remains available to other agents.
 
 ## Connect your ChatGPT account
 
 ```sh
-uv run arvex setup --chatgpt
-uv run arvex chat aras -m "Hello"
+uv run arvex setup --openai
+uv run arvex --agent aras -m "Hello"
 ```
 
 Complete the browser sign-in and approve use of your ChatGPT plan. Eligible
 requests use that plan. Arvex picks an available model for the connected
-account. Use `arvex setup --chatgpt --model MODEL` to choose another available
-model or `arvex setup --chatgpt work` to connect under a separate account label.
+account. Use `arvex setup --openai --model MODEL` to choose another available
+model or `arvex setup --openai work` to connect under a separate account label.
 Existing agents use the selected account and its model the next time you chat.
 [OpenAI sign-in and plan usage](https://developers.openai.com/siwc/token-sharing-open-source)
 
-In Python, use `setup(chatgpt=True)`. The
+Create the agent in the project directory before starting chat. In Python, use
+`arvex.setup(openai=True)` to connect the account. The
 [live sign-in demo](demo/4_chatgpt.py) opens the browser and sends one request
 using the connected plan.
 
@@ -428,7 +413,7 @@ directory, sign in and choose a Claude Console workspace in the browser.
 
 ```sh
 uv run arvex setup --claude
-uv run arvex chat aras -m "Hello"
+uv run arvex --agent aras -m "Hello"
 ```
 
 Arvex uses the selected workspace for Claude API billing. Anthropic limits
@@ -440,6 +425,7 @@ and model. The default model is `claude-haiku-5-5`. Anthropic's CLI manages
 token renewal. Existing agents use the selected Claude profile for both
 terminal and Telegram chat.
 
-In Python, call `setup(claude=True)`. The [live Claude demo](demo/6_claude.py)
+Create the agent in the project directory before starting chat. In Python, call
+`arvex.setup(claude=True)`. The [live Claude demo](demo/6_claude.py)
 opens the browser and sends one API request sequence. To switch back to
-OpenAI, use `arvex setup --chatgpt` or `arvex setup --use-api-key`.
+OpenAI, use `arvex setup --openai` or `arvex setup --use-api-key`.

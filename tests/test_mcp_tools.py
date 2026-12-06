@@ -9,10 +9,10 @@ from unittest.mock import Mock, patch
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 
-from arvex.ai import ArvexError, create_agent
-from arvex.ai.configuration import configuration, update_configuration
-from arvex.ai.tools.mcp_client import FileMCPClient, TerminalMCPClient, ToolConnections
-from arvex.ai.tools.terminal_mcp import OUTPUT_LIMIT, run_command
+from arvex_server import ArvexError, create_agent
+from arvex_server.configuration import configuration, update_configuration
+from arvex_server.tools.mcp_client import FileMCPClient, TerminalMCPClient, ToolConnections
+from arvex_server.tools.terminal_mcp import OUTPUT_LIMIT, run_command
 
 
 class MCPToolTests(unittest.TestCase):
@@ -45,6 +45,12 @@ class MCPToolTests(unittest.TestCase):
         with closing(ToolConnections(self.agent)) as tools:
             tools.start()
             self.assertEqual(tools.execute("read", "notes.txt", ""), "hello")
+            update_configuration(self.agent, file_access="write")
+            scratch_file = "agents/aras/.cache/result.txt"
+            self.assertEqual(tools.execute("create", scratch_file, "scratch"), "File created.")
+            self.assertEqual(tools.execute("read", scratch_file, ""), "scratch")
+            with self.assertRaisesRegex(ArvexError, "private Arvex state"):
+                tools.execute("read", "agents/aras/instruction.md", "")
             result = tools.execute("execute", ".", "printf 'terminal ready'")
             self.assertEqual(result["output"], "terminal ready")
             self.assertEqual(result["exit_code"], 0)
@@ -102,7 +108,7 @@ class MCPToolTests(unittest.TestCase):
                 ("terminal", "run_command", {"command": "printf standalone"}),
             ):
                 server = StdioServerParameters(command=sys.executable,
-                    args=["-P", "-m", f"arvex.ai.tools.{name}_mcp", "--project", str(self.project)])
+                    args=["-P", "-m", f"arvex_server.tools.{name}_mcp", "--project", str(self.project)])
                 async with Client(server, mode="legacy", read_timeout_seconds=10) as client:
                     listing = await client.list_tools()
                     self.assertIn(tool, [entry.name for entry in listing.tools])

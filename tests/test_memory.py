@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from arvex.ai import ArvexError, create_agent, load_agent
+from arvex_server import ArvexError, create_agent, load_agent
 
 
 class MemoryTests(unittest.TestCase):

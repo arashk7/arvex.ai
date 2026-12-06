@@ -1,0 +1,196 @@
+"""Administer project agents and the Arvex HTTP service."""
+
+import argparse
+import getpass
+from importlib.metadata import version
+from pathlib import Path
+import sqlite3
+import sys
+
+from . import ArvexError, create_agent, load_agent, setup
+from .agent import agent_names, is_agent_directory
+from .channels import register_commands
+from .tools.file_manager import FILE_ACCESS
+
+
+def choose_agent():
+    names = agent_names()
+    if len(names) <= 1:
+        return load_agent()
+    for index, name in enumerate(names, 1):
+        print(f"  {index}. {name}")
+    while True:
+        choice = input("Choose an agent by number or name: ").strip()
+        if choice in names:
+            return load_agent(choice)
+        if choice.isdecimal() and len(choice) <= len(str(len(names))) and 1 <= int(choice) <= len(names):
+            return load_agent(names[int(choice) - 1])
+        print("Choose one of the listed agents.")
+
+
+def print_history(agent):
+    messages = agent.history()
+    if not messages:
+        print("No messages yet.")
+    for message in messages:
+        speaker = "You" if message["role"] == "user" else agent.name
+        print(f"{speaker}: {message['content']}")
+
+
+def local_chat(agent, args):
+    def confirm(operation, path):
+        return input(f"Allow {operation} outside the project at {str(path)!r}? [y/N] ").strip().lower() == "y"
+
+    with agent.chat_session(demo=args.demo, confirm_file_access=confirm if sys.stdin.isatty() else None) as chat:
+        if args.message is not None:
+            print(chat(args.message))
+            return
+        print(f"Chat with {agent.name}. Use /history to read the transcript or /exit to leave.")
+        while True:
+            message = input("you> ").strip()
+            if message == "/exit":
+                return
+            if message == "/history":
+                print_history(agent)
+            elif message:
+                try:
+                    print(f"{agent.name}> {chat(message)}")
+                except ArvexError as error:
+                    print(f"Error: {error}", file=sys.stderr)
+
+
+def add_service_options(parser, default_port, *, inherit=False):
+    parser.add_argument("--server", dest="serve_api", action="store_true",
+                        default=argparse.SUPPRESS if inherit else False,
+                        help="Enable the project API for network clients")
+    parser.add_argument("--host", default=argparse.SUPPRESS if inherit else None,
+                        help="Bind address for --server (default: all network interfaces)")
+    parser.add_argument("--port", type=int, default=argparse.SUPPRESS if inherit else None,
+                        help=f"Listener port (default: first available from {default_port})")
+    parser.add_argument("--demo", action="store_true", default=argparse.SUPPRESS if inherit else False,
+                        help="Use the offline demo instead of a model API")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="arvex", description="Chat with project agents in the terminal.")
+    parser.add_argument("--version", action="version", version=version("arvex"))
+    parser.add_argument("--agent", dest="terminal_agent", metavar="NAME",
+                        help="Choose the terminal chat agent by name")
+    parser.add_argument("--message", "-m", help="Send a single terminal chat message")
+    add_service_options(parser, 8000)
+    commands = parser.add_subparsers(dest="command")
+    setup_parser = commands.add_parser("setup", help="Prepare shared settings and credentials")
+    setup_parser.add_argument("--config-dir")
+    setup_parser.add_argument("--model")
+    auth = setup_parser.add_mutually_exclusive_group()
+    auth.add_argument("--prompt-key", action="store_true", help="Record an OpenAI API key using a hidden prompt")
+    auth.add_argument("--openai", nargs="?", const="default", metavar="ACCOUNT",
+                      help="Sign in to OpenAI with your ChatGPT account")
+    auth.add_argument("--claude", nargs="?", const="default", metavar="PROFILE",
+                      help="Sign in to Claude Console with Anthropic's ant CLI")
+    auth.add_argument("--use-api-key", action="store_true", help="Use the configured or environment OpenAI API key")
+    create = commands.add_parser("create-agent", help="Create an agent in agents/NAME")
+    create.add_argument("name")
+    create.add_argument("--config-dir")
+    create.add_argument("--model")
+    create.add_argument("--instructions", default=argparse.SUPPRESS)
+    create.add_argument("--file-access", choices=FILE_ACCESS, default="none")
+    config = commands.add_parser("config", help="View and edit an agent in the current project")
+    config.add_argument("name", nargs="?", help="Agent name; optional when exactly one exists here")
+    config.add_argument("--show", action="store_true", help="Display settings without interactive editing")
+    config.add_argument("--json", action="store_true", help="Display settings as JSON without prompting")
+    config.add_argument("--rename", help="Rename the agent and its directory, keeping its memory")
+    config.add_argument("--model", help="Select this agent's model for the configured provider")
+    config.add_argument("--instructions")
+    config.add_argument("--config-dir", help="Shared settings and credentials directory")
+    config.add_argument("--file-access", choices=FILE_ACCESS, help="Configure filesystem tools: none/read/write")
+    config.add_argument("--tools", nargs="*", choices=("filesystem", "terminal"),
+                        help="Connect these MCP servers; no names disconnects all. Terminal runs host shell commands")
+    config.add_argument("--skills", nargs="*", help="Enable local skill names; pass no names to disable all")
+    config.add_argument("--active-channel", choices=("terminal", "telegram"))
+    commands.add_parser("agents", help="List agents in the current project")
+    history = commands.add_parser("history", help="Read an agent's chat history")
+    history.add_argument("name", nargs="?")
+    mcp = commands.add_parser("mcp", help="Serve local Model Context Protocol tools")
+    servers = mcp.add_subparsers(dest="server", required=True)
+    filesystem = servers.add_parser("filesystem", help="Serve the agent's file tools over stdio")
+    filesystem.add_argument("--agent", required=True)
+    terminal = servers.add_parser("terminal", help="Serve the agent's terminal tool over stdio")
+    terminal.add_argument("--agent", required=True)
+    gui = commands.add_parser("gui", help="Open the project workbench in a browser")
+    add_service_options(gui, 9000, inherit=True)
+    gui.add_argument("--no-browser", action="store_true", help="Print the address without opening the browser")
+    register_commands(commands)
+    args = parser.parse_args(argv)
+
+    if args.command is not None and (args.terminal_agent or args.message is not None):
+        parser.error("--agent and --message are for terminal chat.")
+    if args.command in (None, "gui"):
+        launch_parser = gui if args.command == "gui" else parser
+        if args.host is not None and not args.serve_api:
+            launch_parser.error("--host requires --server.")
+        if args.command is None and args.port is not None and not args.serve_api:
+            parser.error("--port requires --server in terminal mode.")
+    elif args.serve_api or args.host is not None or args.port is not None:
+        parser.error("--server, --host, and --port are for terminal chat or gui.")
+
+    try:
+        if args.command != "setup" and is_agent_directory(Path.cwd()):
+            raise ArvexError("Run this command from the project directory containing the agent folders.")
+        if args.command == "setup":
+            key = getpass.getpass("OpenAI API key: ") if args.prompt_key else None
+            openai = False if args.use_api_key else (True if args.openai else None)
+            print(setup(args.config_dir, api_key=key, model=args.model, openai=openai,
+                        claude=args.claude is not None, account=args.claude or args.openai or "default"))
+        elif args.command == "create-agent":
+            options = {"instructions": args.instructions} if hasattr(args, "instructions") else {}
+            agent = create_agent(args.name, config_dir=args.config_dir, model=args.model,
+                                 file_access=args.file_access, **options)
+            print(agent.path)
+        elif args.command == "agents":
+            for name in agent_names():
+                print(name)
+        elif args.command == "history":
+            print_history(load_agent(args.name) if args.name else choose_agent())
+        elif args.command == "config":
+            from .configuration import configure_command
+
+            configure_command(load_agent(args.name), args)
+        elif args.command == "channel":
+            args.channel_handler(load_agent(args.agent), args)
+        elif args.command is None:
+            agent = load_agent(args.terminal_agent) if args.terminal_agent else choose_agent()
+            if args.serve_api:
+                from .server import serve_project
+
+                output = sys.stderr if args.message is not None else sys.stdout
+                with serve_project(host=args.host, port=args.port, demo=args.demo, output=output):
+                    local_chat(agent, args)
+            else:
+                local_chat(agent, args)
+        elif args.command == "gui":
+            from .server import serve_gui
+
+            serve_gui(host=args.host, port=args.port, demo=args.demo,
+                      open_browser=not args.no_browser, network=args.serve_api)
+        elif args.command == "mcp":
+            if args.server == "terminal":
+                from .tools.terminal_mcp import serve
+            else:
+                from .tools.filesystem_mcp import serve
+
+            serve(load_agent(args.agent))
+    except (ArvexError, OSError, sqlite3.Error) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        if args.command == "mcp":
+            return 130
+        if args.command == "channel" and args.channel_action != "start":
+            print("\nChannel setup cancelled.", file=sys.stderr)
+            return 130
+        print()
+    except EOFError:
+        if args.command != "mcp":
+            print()
+    return 0

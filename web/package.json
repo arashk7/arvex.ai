@@ -1,0 +1,16 @@
+{
+  "name": "arvex-ui",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs && esbuild app.jsx --bundle --minify --outfile=../src/arvex_server/gui_assets/workbench.js && tailwindcss --input=style.css --content='./*.jsx' --minify --output=../src/arvex_server/gui_assets/workbench.css"
+  },
+  "dependencies": {
+    "lucide-react": "0.294.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "tailwindcss": "3.4.19"
+  }
+}

@@ -12,16 +12,11 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import uvicorn
 
-from arvex import ArvexError as ServerError, create_agent
-from arvex.ai.configuration import update_configuration
-from arvex.ai.server import create_app
-from arvex.ai.tools.mcp_client import ToolConnections
-try:
-    from arvexclient import ArvexError, Client, ClientError, initialize
-except ModuleNotFoundError as error:
-    if error.name != "arvexclient":
-        raise
-    raise unittest.SkipTest("Install the separate arvexclient project to run cross-package integration tests.") from None
+from arvex_clt import ArvexError, Client, ClientError, initialize
+from arvex_server import ArvexError as ServerError, create_agent
+from arvex_server.configuration import update_configuration
+from arvex_server.server import create_app
+from arvex_server.tools.mcp_client import ToolConnections
 
 
 class ClientIntegrationTests(unittest.TestCase):
@@ -146,13 +141,13 @@ class ClientIntegrationTests(unittest.TestCase):
         child.mkdir()
         with self.assertRaisesRegex(ClientError, "init"):
             Client.from_directory(child)
-        result = subprocess.run([sys.executable, "-m", "arvexclient", "agents"], cwd=self.local,
+        result = subprocess.run([sys.executable, "-m", "arvex_clt", "agents"], cwd=self.local,
                                 check=True, capture_output=True, text=True, timeout=3)
         self.assertEqual(result.stdout.strip(), "aras")
-        result = subprocess.run([sys.executable, "-m", "arvexclient", "create-agent", "illegal"], cwd=self.local,
+        result = subprocess.run([sys.executable, "-m", "arvex_clt", "create-agent", "illegal"], cwd=self.local,
                                 capture_output=True, text=True, timeout=3)
         self.assertEqual(result.returncode, 2)
-        self.assertFalse((self.local / ".illegal").exists())
+        self.assertFalse((self.local / "agents" / "illegal").exists())
 
     def test_client_disconnect_releases_pending_turn_and_database(self):
         self.provider.step.return_value = {"status": "read", "text": "", "path": "notes.txt", "content": ""}
@@ -160,7 +155,7 @@ class ClientIntegrationTests(unittest.TestCase):
             "message": "Read", "message_id": "disconnect", "file_access": "read", "terminal_access": False,
         })
         self.assertEqual(response["status"], "tool")
-        runtime = self.app.state.runtime.runtime("aras")
+        runtime = self.app.state.runtime.runtime(self.agent)
         turn = runtime.client_turns["disconnect"]
         turn.cancel()
         with self.assertRaisesRegex(ServerError, "cancelled"):

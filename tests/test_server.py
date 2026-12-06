@@ -1,21 +1,23 @@
 from concurrent.futures import ThreadPoolExecutor
-import io
+import errno
 import json
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
-from arvex.ai import create_agent, load_agent
-from arvex.ai.cli import main
-from arvex.ai.configuration import update_configuration
-from arvex.ai.server import AgentRuntime
-from arvex.ai.tools.mcp_client import FileMCPClient
+from arvex_clt import ArvexError as ClientArvexError, Client
+from arvex_server import ArvexError, create_agent, load_agent
+from arvex_server.configuration import update_configuration
+from arvex_server.server import AgentRuntime, project_client
+from arvex_server.tools.mcp_client import FileMCPClient
 
 
 class ServerTests(unittest.TestCase):
@@ -25,21 +27,43 @@ class ServerTests(unittest.TestCase):
         self.project = Path(temporary.name).resolve()
         self.agent = create_agent("aras", self.project, config_dir=self.project / "config")
         self.opener = build_opener(ProxyHandler({}))
-        self.addCleanup(self.stop_if_running)
 
     def cli(self, *args, check=True):
-        return subprocess.run([sys.executable, "-m", "arvex.ai", "server", *args],
+        return subprocess.run([sys.executable, "-m", "arvex", *args],
                               cwd=self.project, capture_output=True, text=True, timeout=40, check=check)
 
-    def stop_if_running(self):
-        self.cli("stop", check=False)
+    def interrupt(self, process):
+        if process.poll() is None:
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                self.fail("Arvex did not exit after Ctrl+C.")
+        return process.communicate(timeout=1)
 
-    def start(self, *args):
-        result = self.cli("start", "--port", "0", "--demo", *args)
-        self.state = json.loads((self.project / ".arvex-server" / "server.json").read_text())
-        self.token = (self.project / ".arvex-server" / "token").read_text().strip()
-        self.base = f"http://127.0.0.1:{self.state['port']}"
-        return result
+    def start(self, *args, gui=False):
+        folder = ".arvex-gui" if gui else ".arvex-server"
+        state_path = self.project / folder / "server.json"
+        process = subprocess.Popen([sys.executable, "-m", "arvex", *args, "--demo"],
+                                   cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.interrupt, process)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and process.poll() is None:
+            if state_path.exists():
+                self.state = json.loads(state_path.read_text())
+                self.token = (state_path.parent / "token").read_text().strip()
+                self.base = f"http://127.0.0.1:{self.state['port']}"
+                try:
+                    if self.request("/health")[0] == 200:
+                        return process
+                except URLError:
+                    pass
+            time.sleep(0.05)
+        stdout, stderr = self.interrupt(process)
+        self.fail(f"Arvex did not start. {stdout}{stderr}")
 
     def request(self, path, body=None, *, auth=True, method=None, raw=None):
         headers = {"Content-Type": "application/json"}
@@ -54,19 +78,26 @@ class ServerTests(unittest.TestCase):
             with error:
                 return error.code, json.load(error)
 
-    def test_background_server_network_api_and_project_scope(self):
+    def test_terminal_session_serves_network_api_and_stops_on_interrupt(self):
         nested = self.project / "nested"
         nested.mkdir()
         create_agent("elsewhere", nested, config_dir=self.project / "config")
-        result = self.start()
-        self.assertIn("started in the background", result.stdout)
-        self.assertIn("API token:", result.stdout)
+        process = self.start("--server", "--port", "0")
         self.assertEqual(self.state["host"], "0.0.0.0")
         self.assertEqual(self.request("/health")[1]["project"], str(self.project))
         self.assertEqual(self.request("/v1/agents"), (200, {"agents": ["aras"]}))
         self.assertEqual(self.request("/v1/agents/elsewhere/config")[0], 404)
         self.assertEqual(self.request("/v1/agents/aras")[1]["name"], "aras")
         self.assertEqual(self.request("/v1/agents/aras/config")[1]["tools"], [])
+        local_client = project_client(self.project, protected_directory=self.agent.config_dir)
+        self.assertEqual(local_client.agents(), ["aras"])
+        self.agent.config_dir.mkdir(exist_ok=True)
+        secret = self.agent.config_dir / "private.txt"
+        secret.write_text("private server configuration", encoding="utf-8")
+        with self.assertRaisesRegex(ClientArvexError, "shared Arvex configuration"):
+            local_client.tools.execute("read", str(secret))
+        with self.assertRaises(ClientArvexError):
+            local_client.tools.execute("read", "agents/aras/instruction.md")
         status, schema = self.request("/openapi.json", auth=False)
         self.assertEqual(status, 200)
         self.assertIn("/v1/agents/{name}/chat", schema["paths"])
@@ -81,22 +112,24 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("/v1/agents/aras/chat", body), (status, response))
         self.assertEqual(self.request("/v1/agents/aras/history")[1]["messages"], load_agent("aras", self.project).history())
         self.assertEqual(len(self.agent.history()), 2)
-        self.assertIn("is running", self.cli("status").stdout)
-        duplicate = self.cli("start", "--demo", check=False)
+        duplicate = self.cli("--server", "--demo", check=False)
         self.assertEqual(duplicate.returncode, 1)
         self.assertIn("already running", duplicate.stderr)
-        self.assertIn("stopped", self.cli("stop").stdout)
-        self.assertIn("not running", self.cli("status").stdout)
+        stdout, stderr = self.interrupt(process)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertIn("Chat with aras", stdout)
+        self.assertIn("Client API token:", stdout)
+        self.assertFalse((self.project / ".arvex-server" / "server.json").exists())
         with self.assertRaises((URLError, OSError)):
             self.opener.open(self.base + "/health", timeout=1)
         # A stopped project can start again; its token and agent memory persist.
         previous_token = self.token
-        self.start("--host", "127.0.0.1")
+        self.start("--server", "--host", "127.0.0.1", "--port", "0")
         self.assertEqual(self.token, previous_token)
         self.assertEqual(len(self.request("/v1/agents/aras/history")[1]["messages"]), 2)
 
     def test_authentication_validation_and_no_request_control_of_demo_mode(self):
-        self.start("--host", "127.0.0.1")
+        self.start("--server", "--host", "127.0.0.1", "--port", "0")
         self.assertEqual(self.request("/health", auth=False)[0], 401)
         self.assertEqual(self.request("/v1/agents/aras/chat", {"message": "denied"}, auth=False)[0], 401)
         for body in ({}, {"message": ""}, {"message": []}, {"message": "hi", "message_id": 1},
@@ -113,7 +146,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.agent.history(), [])
 
     def test_concurrent_turns_and_new_agents_are_available_without_restart(self):
-        self.start("--host", "127.0.0.1")
+        self.start("--server", "--host", "127.0.0.1", "--port", "0")
         create_agent("second", self.project, config_dir=self.project / "config")
         self.assertEqual(self.request("/v1/agents")[1]["agents"], ["aras", "second"])
         with ThreadPoolExecutor(max_workers=3) as executor:
@@ -127,11 +160,69 @@ class ServerTests(unittest.TestCase):
         with socket.socket() as occupied:
             occupied.bind(("127.0.0.1", 0))
             occupied.listen()
-            result = self.cli("start", "--host", "127.0.0.1", "--port", str(occupied.getsockname()[1]), check=False)
+            result = self.cli("--server", "--host", "127.0.0.1", "--port", str(occupied.getsockname()[1]),
+                              check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("could not start", result.stderr)
-        self.assertIn("not running", self.cli("status").stdout)
         self.assertFalse((self.project / ".arvex-server" / "server.json").exists())
+
+    def test_api_and_workbench_use_next_port_when_default_is_busy(self):
+        for port, command in ((8000, ()), (9000, ("gui", "--no-browser"))):
+            with self.subTest(port=port), socket.socket() as occupied:
+                try:
+                    occupied.bind(("127.0.0.1", port))
+                    occupied.listen()
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                process = self.start(*command, "--server", "--host", "127.0.0.1", gui=bool(command))
+                self.assertGreater(self.state["port"], port)
+                self.assertEqual(self.request("/v1/agents"), (200, {"agents": ["aras"]}))
+                if not command:
+                    self.interrupt(process)
+        with self.opener.open(self.base) as response:
+            self.assertIn(b"Arvex Workbench", response.read())
+        self.agent.chat("Before rename", demo=True)
+        path = "/v1/agents/aras/config"
+        changes = {"name": "renamed", "instructions": "Browser guidance."}
+        self.assertEqual(self.request(path, changes, method="PATCH", auth=False)[0], 401)
+        status, config = self.request(path, changes, method="PATCH")
+        self.assertEqual(status, 200)
+        self.assertEqual(config["instructions"], "Browser guidance.")
+        self.assertEqual(self.request("/v1/agents/renamed/history")[1]["messages"][0]["content"], "Before rename")
+        client = Client(self.base, (self.project / ".arvex-gui" / "client-token").read_text(), self.project)
+        self.assertEqual(client.chat("renamed", "Remote message"), "Offline demo: Remote message")
+        self.assertEqual(project_client(self.project).history("renamed"), client.history("renamed"))
+        stdout, stderr = self.interrupt(process)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertIn("Client API token:", stdout)
+        self.assertFalse((self.project / ".arvex-gui" / "server.json").exists())
+        with self.assertRaises((URLError, OSError)):
+            self.opener.open(self.base + "/health", timeout=1)
+
+    def test_gui_is_local_by_default_and_omits_client_api(self):
+        process = self.start("gui", "--no-browser", "--port", "0", gui=True)
+        self.assertEqual(self.state["host"], "127.0.0.1")
+        self.assertFalse(self.state["network"])
+        self.assertFalse((self.project / ".arvex-gui" / "client-token").exists())
+        with self.assertRaisesRegex(ArvexError, "--server"):
+            project_client(self.project)
+        with self.opener.open(self.base) as response:
+            self.assertIn(b"Arvex Workbench", response.read())
+        status, response = self.request("/v1/agents/aras/chat", {"message": "Local GUI"})
+        self.assertEqual((status, response["answer"]), (200, "Offline demo: Local GUI"))
+        self.assertEqual(self.request("/v1/client/agents")[0], 404)
+        self.assertEqual(self.request("/openapi.json")[0], 404)
+        stdout, stderr = self.interrupt(process)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertNotIn("Client API token:", stdout)
+
+    def test_host_option_requires_server_mode(self):
+        for command in ((), ("gui",)):
+            with self.subTest(command=command):
+                result = self.cli(*command, "--host", "0.0.0.0", check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--host requires --server", result.stderr)
 
     def test_runtime_keeps_mcp_session_and_reloads_config(self):
         update_configuration(self.agent, tools=["filesystem", "terminal"])
@@ -144,7 +235,7 @@ class ServerTests(unittest.TestCase):
             {"status": "final", "text": "two", "path": "", "content": ""},
             {"status": "final", "text": "three", "path": "", "content": ""},
         ]
-        runtime = AgentRuntime(self.project, "aras", demo=False)
+        runtime = AgentRuntime(self.agent, demo=False)
         self.addCleanup(runtime.close)
         with patch.object(type(self.agent), "_provider", return_value=provider), \
                 patch.object(FileMCPClient, "_start", autospec=True, side_effect=FileMCPClient._start) as start:
@@ -160,13 +251,12 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(start.call_count, 4)
             self.assertEqual(runtime.settings["instructions"], updated.instructions)
 
-    def test_cli_wires_start_and_stop_to_current_project(self):
-        with patch("arvex.ai.server.start_server") as start, patch("arvex.ai.server.stop_server") as stop, \
-                patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(main(["server", "start", "--port", "9000", "--demo"]), 0)
-            start.assert_called_once_with(host="0.0.0.0", port=9000, demo=True)
-            self.assertEqual(main(["server", "stop"]), 0)
-            stop.assert_called_once_with()
+    def test_removed_command_names_are_rejected(self):
+        for command in ("create", "configure", "start", "stop", "gui-stop"):
+            with self.subTest(command=command):
+                result = self.cli(command, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("invalid choice", result.stderr)
 
 
 if __name__ == "__main__":

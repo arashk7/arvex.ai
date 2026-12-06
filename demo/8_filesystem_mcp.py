@@ -4,8 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from arvex.ai import create_agent
-from arvex.ai.tools.mcp_client import FileMCPClient
+from arvex_server import create_agent
+from arvex_server.tools.mcp_client import FileMCPClient
 
 
 def main():

@@ -1,5 +1,26 @@
 # Versions
 
+## 0.6.0
+
+- Store agents in the current project's `agents/NAME/` directory.
+- Give each agent `instruction.md`, `skill.md`, a `.cache/` directory, and SQLite history.
+- Rename agents with `arvex config NAME --rename NEW_NAME` and preserve their history and files.
+- Move legacy `.NAME/` agents into `agents/` when renaming them.
+- Create, list, configure, and inspect agents with `create-agent`, `agents`, `config`, and `history`.
+- Open terminal chat with `arvex`. Choose an agent when several exist or pass `--agent NAME`.
+- Use `/history` during terminal chat or `-m` to send a single message.
+- Open the local React workbench with `arvex gui` to create agents, edit settings and instructions, or chat.
+- Run terminal or browser chat offline with `--demo`.
+- Enable the authenticated network API with `arvex --server` or `arvex gui --server`.
+- Pick the first free port from 8000 for terminal server mode or 9000 for the workbench.
+- Override the port with `--port` and stop the listener with Ctrl+C.
+- Use `arvex-clt` for remote chat, history, and agent lists with a scoped client token.
+- Share chat history across the terminal, browser, remote client, and Telegram.
+- Store provider settings in the project's `.arvex/` and reuse them when an agent's saved settings path is missing.
+- Use `arvex setup --openai` or `setup(openai=True)` for ChatGPT sign-in.
+- Build wheels and source distributions for `arvex` and `arvex-clt` with `uv build --all-packages`.
+- Bundle the React and Tailwind CSS workbench in the `arvex` wheel.
+
 ## 0.5.1
 
 - Keep recent turns in a bounded context window and compact older turns into

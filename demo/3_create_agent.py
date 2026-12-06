@@ -3,7 +3,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from arvex.ai import create_agent, load_agent, setup
+from arvex_server import create_agent, load_agent, setup
 
 
 with TemporaryDirectory() as directory:

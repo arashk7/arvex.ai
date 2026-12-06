@@ -1,0 +1,686 @@
+"""Project HTTP API and session-scoped service lifecycle."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, asynccontextmanager, contextmanager
+import errno
+import hmac
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import socket
+import sqlite3
+import subprocess
+import sys
+from threading import Lock
+import time
+from typing import Annotated, Any, Literal
+from urllib.error import URLError
+from urllib.parse import quote
+from urllib.request import ProxyHandler, Request, build_opener
+import webbrowser
+
+from filelock import FileLock, Timeout
+from anyio import to_thread
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Request as APIRequest
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
+import uvicorn
+
+from arvex_clt import Client
+
+from .agent import agent_names, create_agent, load_agent, project_directory, validate_name
+from .configuration import configuration, update_configuration
+from .settings import ArvexError, read_json, write_json
+from .remote import RemoteTurn, TurnConflict
+
+
+_BODY_LIMIT = 64_000
+_OPENER = build_opener(ProxyHandler({}))
+_GUI_ASSETS = Path(__file__).with_name("gui_assets")
+
+
+class AgentRuntime:
+    """Keep a session and its MCP connections on one thread; serialize that agent's turns."""
+
+    def __init__(self, agent, demo):
+        self.agent, self.demo = agent, demo
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"arvex-{agent.name}")
+        self.context = ExitStack()
+        self.settings = None
+        self.chat = None
+        self.client_turns = {}
+        self.turn_lock = Lock()
+        self.closed = False
+
+    def _initialize(self):
+        self.agent.check_identity()
+        agent = load_agent(self.agent.name, self.agent.project)
+        settings = {**read_json(agent.path / "agent.json"), "instructions": agent.instructions}
+        if settings != self.settings:
+            self.context.close()
+            self.settings = None
+            self.chat = self.context.enter_context(agent.chat_session(demo=self.demo))
+            self.settings = settings
+
+    def initialize(self):
+        self.executor.submit(self._initialize).result()
+
+    def message(self, message, message_id):
+        def turn():
+            self._initialize()
+            return self.chat(message, message_id=message_id)
+
+        with self.turn_lock:
+            if self.closed:
+                raise TurnConflict("The agent has been renamed. Select it again.")
+            future = self.executor.submit(turn)
+        return future.result()
+
+    def cancel_client_turns(self):
+        with self.turn_lock:
+            self.closed = True
+            for turn in self.client_turns.values():
+                turn.cancel()
+
+    def close(self):
+        self.cancel_client_turns()
+        try:
+            self.executor.submit(self.context.close).result()
+        finally:
+            self.executor.shutdown(wait=True)
+
+    def client_message(self, body):
+        with self.turn_lock:
+            if self.closed:
+                raise TurnConflict("The agent has been renamed. Select it again.")
+            if body.message_id in self.client_turns:
+                turn = self.client_turns[body.message_id]
+                if (turn.message, turn.file_access, turn.terminal_access) != (
+                        body.message, body.file_access, body.terminal_access):
+                    raise TurnConflict("This message ID is already bound to another client request.")
+            else:
+                for key, old in list(self.client_turns.items()):
+                    if old.finished and (time.monotonic() - old.created > 300 or len(self.client_turns) >= 100):
+                        del self.client_turns[key]
+                if len(self.client_turns) >= 100:
+                    raise TurnConflict("Too many client turns are pending for this agent.")
+                turn = RemoteTurn(self.agent, body.message, body.message_id,
+                                  body.file_access, body.terminal_access, self.demo)
+                self.client_turns[body.message_id] = turn
+                self.executor.submit(turn.run)
+        return turn.response()
+
+    def client_result(self, turn_id, body):
+        with self.turn_lock:
+            turn = next((turn for turn in self.client_turns.values() if turn.id == turn_id), None)
+        if turn is None:
+            raise HTTPException(404, "No pending client turn with that ID exists for this agent.")
+        payload = {"error": body.error} if body.error is not None else {"result": body.result}
+        return turn.submit(body.call_id, payload)
+
+
+class ProjectRuntime:
+    def __init__(self, project, demo=False):
+        self.project, self.demo = project, demo
+        self.runtimes = {}
+        self.runtime_lock = Lock()
+        self.stopping = False
+
+    def runtime(self, agent):
+        previous = None
+        with self.runtime_lock:
+            if self.stopping:
+                raise ArvexError("The project API is shutting down.")
+            worker = self.runtimes.get(agent.identity)
+            if worker is None or worker.agent.name != agent.name:
+                previous = worker
+                worker = AgentRuntime(agent, self.demo)
+                self.runtimes[agent.identity] = worker
+        if previous is not None:
+            previous.close()
+        return worker
+
+    def initialize(self):
+        for name in agent_names(self.project):
+            self.runtime(load_agent(name, self.project)).initialize()
+
+    def cancel_client_turns(self):
+        with self.runtime_lock:
+            self.stopping = True
+            for worker in self.runtimes.values():
+                worker.cancel_client_turns()
+
+    def close(self):
+        for runtime in self.runtimes.values():
+            runtime.close()
+        self.runtimes.clear()
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    message: str = Field(min_length=1, max_length=12_000)
+    message_id: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @field_validator("message")
+    @classmethod
+    def nonblank_message(cls, value):
+        if not value.strip():
+            raise ValueError("Enter a nonempty message.")
+        return value
+
+
+class ChatResponse(BaseModel):
+    agent: str
+    answer: str
+
+
+class ClientChatRequest(ChatRequest):
+    message_id: str = Field(min_length=1, max_length=200)
+    file_access: Literal["none", "read", "write"] = "read"
+    terminal_access: bool = False
+
+
+class ClientToolResult(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    call_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    result: str | dict[str, Any] | None = None
+    error: str | None = Field(default=None, max_length=12_000)
+
+    @model_validator(mode="after")
+    def one_result(self):
+        if (self.result is None) == (self.error is None):
+            raise ValueError("Provide exactly one result or error.")
+        return self
+
+
+class ClientToolCall(BaseModel):
+    id: str
+    operation: Literal["list", "read", "create", "execute"]
+    path: str
+    content: str
+
+
+class ClientToolResponse(BaseModel):
+    turn_id: str
+    status: Literal["tool"]
+    tool_call: ClientToolCall
+
+
+class ClientFinalResponse(BaseModel):
+    turn_id: str
+    status: Literal["final"]
+    answer: str
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    instance: str
+    project: str
+    demo: bool
+
+
+class AgentsResponse(BaseModel):
+    agents: list[str]
+
+
+class HistoryResponse(BaseModel):
+    agent: str
+    messages: list[dict[str, str]]
+
+
+class ErrorResponse(BaseModel):
+    error: str
+
+
+class AgentCreate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    name: str
+
+
+class AgentUpdate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    name: str | None = None
+    model: str | None = None
+    instructions: str | None = None
+    config_dir: str | None = None
+    file_access: Literal["none", "read", "write"] | None = None
+    active_channel: Literal["terminal", "telegram"] | None = None
+    tools: list[Literal["filesystem", "terminal"]] | None = None
+    skills: list[str] | None = None
+
+
+def create_app(project, token, instance, *, demo=False, on_shutdown=None, client_token=None, gui=False):
+    """Build the project's FastAPI application; lifespan owns agent/MCP sessions."""
+    project = project_directory(project).resolve()
+    runtime = ProjectRuntime(project, demo)
+    security = HTTPBearer(auto_error=False)
+    show_api_docs = not gui or client_token is not None
+
+    def authorization_error(header, path):
+        actual = (header or "").encode()
+        if hmac.compare_digest(actual, ("Bearer " + token).encode()):
+            return None
+        if client_token and hmac.compare_digest(actual, ("Bearer " + client_token).encode()):
+            if path == "/health" or path.startswith("/v1/client/"):
+                return None
+            return 403, "Client tokens cannot access agent administration or server-side tools."
+        return 401, "A valid Bearer API token is required."
+
+    def authenticate(request: APIRequest,
+                     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security)]):
+        header = f"{credentials.scheme} {credentials.credentials}" if credentials else None
+        if error := authorization_error(header, request.url.path):
+            raise HTTPException(*error, headers={"WWW-Authenticate": "Bearer"})
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            await to_thread.run_sync(runtime.initialize)
+            yield
+        finally:
+            await to_thread.run_sync(runtime.close)
+
+    app = FastAPI(title="Arvex project API", version="1", lifespan=lifespan,
+                  openapi_url="/openapi.json" if show_api_docs else None,
+                  dependencies=[Depends(authenticate)],
+                  responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse},
+                             404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}})
+    app.state.runtime = runtime
+
+    @app.middleware("http")
+    async def guard_requests(request: APIRequest, call_next):
+        # Schema and documentation contain no project data; the API requires a token.
+        path = request.url.path
+        is_gui_asset = gui and (path == "/" or path.startswith("/assets/"))
+        is_public_doc = show_api_docs and path in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json")
+        if not is_gui_asset and not is_public_doc:
+            if error := authorization_error(request.headers.get("Authorization"), request.url.path):
+                return JSONResponse({"error": error[1]}, status_code=error[0],
+                                    headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"})
+        if (request.method == "PATCH" and path.endswith("/config")) or (
+            request.method == "POST" and path.rstrip("/").endswith(("/chat", "/results", "/agents"))
+        ):
+            error = None
+            if request.headers.get("transfer-encoding"):
+                error = "Use a JSON request with Content-Length."
+            elif request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                error = "Use Content-Type: application/json."
+            else:
+                try:
+                    size = int(request.headers.get("content-length", "0"))
+                except ValueError:
+                    size = 0
+                if not 0 < size <= _BODY_LIMIT:
+                    error = f"JSON request bodies must contain 1–{_BODY_LIMIT:,} bytes."
+            if error:
+                return JSONResponse({"error": error}, status_code=400, headers={"Cache-Control": "no-store"})
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        if is_gui_asset:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+            )
+            response.headers["Referrer-Policy"] = "no-referrer"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.exception_handler(ArvexError)
+    async def agent_error(request, error):
+        return JSONResponse({"error": str(error)}, status_code=400)
+
+    @app.exception_handler(TurnConflict)
+    async def turn_conflict(request, error):
+        return JSONResponse({"error": str(error)}, status_code=409)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, error):
+        details = "; ".join(f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in error.errors())
+        return JSONResponse({"error": "Invalid request: " + details}, status_code=400)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request, error):
+        return JSONResponse({"error": str(error.detail)}, status_code=error.status_code, headers=error.headers)
+
+    async def unavailable(request, error):
+        logging.error("Agent request failed", exc_info=error)
+        return JSONResponse({"error": "The agent is temporarily unavailable. See the server log."}, status_code=503)
+
+    app.add_exception_handler(OSError, unavailable)
+    app.add_exception_handler(sqlite3.Error, unavailable)
+
+    @app.exception_handler(Exception)
+    async def unexpected_error(request, error):
+        logging.error("Unhandled API request error", exc_info=error)
+        return JSONResponse({"error": "The request failed. See the server log."}, status_code=500)
+
+    def selected_agent(name: str):
+        validate_name(name)
+        if name not in agent_names(project):
+            raise HTTPException(404, f"No agent named {name} exists in this project.")
+        return load_agent(name, project)
+
+    @app.get("/health", response_model=HealthResponse)
+    def health():
+        return {"status": "ok", "instance": instance, "project": str(project), "demo": demo}
+
+    @app.post("/_shutdown", status_code=202, include_in_schema=False)
+    def shutdown(request: APIRequest, tasks: BackgroundTasks):
+        if request.headers.get("X-Arvex-Instance") != instance:
+            raise HTTPException(409, "The server instance changed.")
+        if on_shutdown is None:
+            raise HTTPException(503, "Shutdown is managed by the application's host.")
+        tasks.add_task(on_shutdown)
+        return {"status": "stopping"}
+
+    @app.get("/v1/agents", response_model=AgentsResponse)
+    def list_agents():
+        return {"agents": agent_names(project)}
+
+    @app.post("/v1/agents", status_code=201)
+    def new_agent(body: AgentCreate):
+        return configuration(create_agent(body.name, project))
+
+    @app.get("/v1/agents/{name}", response_model=dict[str, Any], include_in_schema=False)
+    @app.get("/v1/agents/{name}/config", response_model=dict[str, Any])
+    def agent_config(agent=Depends(selected_agent)):
+        return configuration(agent)
+
+    @app.patch("/v1/agents/{name}/config", response_model=dict[str, Any])
+    def edit_agent(body: AgentUpdate, agent=Depends(selected_agent)):
+        changes = body.model_dump(exclude_unset=True)
+        if any(value is None for value in changes.values()):
+            raise ArvexError("Provide a value for each setting you change.")
+        return configuration(update_configuration(agent, **changes))
+
+    @app.get("/v1/agents/{name}/history", response_model=HistoryResponse)
+    def history(agent=Depends(selected_agent)):
+        return {"agent": agent.name, "messages": agent.history()}
+
+    @app.post("/v1/agents/{name}/chat", response_model=ChatResponse)
+    def chat(body: ChatRequest, agent=Depends(selected_agent)):
+        answer = runtime.runtime(agent).message(body.message, body.message_id)
+        return {"agent": agent.name, "answer": answer}
+
+    client_api = APIRouter(prefix="/v1/client")
+
+    @client_api.get("/agents", response_model=AgentsResponse)
+    def client_agents():
+        return {"agents": agent_names(project)}
+
+    @client_api.get("/agents/{name}/history", response_model=HistoryResponse)
+    def client_history(agent=Depends(selected_agent)):
+        return {"agent": agent.name, "messages": agent.history()}
+
+    @client_api.post("/agents/{name}/chat", response_model=ClientToolResponse | ClientFinalResponse)
+    def client_chat(body: ClientChatRequest, agent=Depends(selected_agent)):
+        return runtime.runtime(agent).client_message(body)
+
+    @client_api.post("/agents/{name}/turns/{turn_id}/results",
+                     response_model=ClientToolResponse | ClientFinalResponse)
+    def client_result(turn_id: str, body: ClientToolResult, agent=Depends(selected_agent)):
+        return runtime.runtime(agent).client_result(turn_id, body)
+
+    if client_token is not None:
+        app.include_router(client_api)
+    if gui:
+        app.mount("/assets", StaticFiles(directory=_GUI_ASSETS), name="assets")
+        app.mount("/", StaticFiles(directory=_GUI_ASSETS, html=True), name="workbench")
+
+    return app
+
+
+def _directory(project, *, gui=False, create=True):
+    directory = project / (".arvex-gui" if gui else ".arvex-server")
+    if directory.is_symlink():
+        raise ArvexError("The server directory cannot be a symbolic link.")
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    return directory
+
+
+def _token(directory, filename="token"):
+    path = directory / filename
+    if path.is_symlink():
+        raise ArvexError("The server token cannot be a symbolic link.")
+    try:
+        with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+            stream.write(secrets.token_urlsafe(32))
+    except FileExistsError:
+        pass
+    token = path.read_text(encoding="utf-8").strip()
+    if not token:
+        raise ArvexError(f"The API token is empty in {path}.")
+    return token
+
+
+def _running(directory):
+    lock = FileLock(directory / "run.lock", timeout=0, mode=0o600)
+    try:
+        with lock:
+            return False
+    except Timeout:
+        return True
+
+
+@contextmanager
+def _control(directory):
+    try:
+        with FileLock(directory / "control.lock", timeout=30, mode=0o600):
+            yield
+    except Timeout:
+        raise ArvexError("Another server command is in progress for this project. Try again shortly.") from None
+
+
+def _local_url(state):
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(state["host"], state["host"])
+    if ":" in host:
+        host = f"[{host}]"
+    return f"http://{host}:{state['port']}"
+
+
+def project_client(project=None, *, file_access="read", terminal_access=False, protected_directory=None):
+    """Use a running project API with the local project as the client directory."""
+    project = project_directory(project)
+    for gui in (False, True):
+        directory = _directory(project, gui=gui, create=False)
+        try:
+            if directory.is_dir() and _running(directory):
+                state = read_json(directory / "server.json")
+                if state.get("network", True):
+                    return Client(_local_url(state), _token(directory, "client-token"), project,
+                                  file_access=file_access, terminal_access=terminal_access,
+                                  protected_directory=protected_directory)
+        except FileNotFoundError:
+            continue
+    raise ArvexError("Run arvex --server or arvex gui --server in this project first.")
+
+
+def _request(state, token, path="/health", method="GET"):
+    request = Request(f"{_local_url(state)}{path}", method=method,
+                      headers={"Authorization": "Bearer " + token, "X-Arvex-Instance": state["instance"]})
+    with _OPENER.open(request, timeout=1) as response:
+        return json.load(response)
+
+
+def _print_addresses(state, *, label, output):
+    print(f"Project: {state['project']}", file=output)
+    host, port = state["host"], state["port"]
+    if host == "0.0.0.0":
+        print(f"Local {label}: http://127.0.0.1:{port}", file=output)
+        try:
+            addresses = sorted({entry[4][0] for entry in socket.getaddrinfo(socket.gethostname(), port, socket.AF_INET)})
+        except OSError:
+            addresses = []
+        for address in addresses:
+            if not address.startswith("127."):
+                print(f"Network {label}: http://{address}:{port}", file=output)
+        if not any(not address.startswith("127.") for address in addresses):
+            print(f"Network {label}: http://<this-computer's-LAN-IP>:{port}", file=output)
+    else:
+        print(f"{label}: {_local_url(state)}", file=output)
+
+
+@contextmanager
+def serve_project(project=None, *, host=None, port=None, demo=False, gui=False, network=True, output=None):
+    """Keep the project listener running until the foreground session exits."""
+    project = project_directory(project).resolve()
+    if not network:
+        if not gui:
+            raise ArvexError("A local listener is only used by the browser workbench.")
+        host = "127.0.0.1"
+    elif host is None:
+        host = "0.0.0.0"
+    automatic = port is None
+    if automatic:
+        port = 9000 if gui else 8000
+    if not isinstance(port, int) or not 0 <= port <= 65535:
+        raise ArvexError("Server port must be between 0 and 65535.")
+    if gui and not (_GUI_ASSETS / "index.html").is_file():
+        raise ArvexError("Browser assets are missing. Run npm --prefix web run build from the Arvex checkout.")
+    directory = _directory(project, gui=gui)
+    service = "web workbench" if gui else "API server"
+    state_path = directory / "server.json"
+    log_path = directory / "server.log"
+    with ExitStack() as session:
+        with _control(directory):
+            if _running(directory):
+                raise ArvexError(f"This project's {service} is already running. Press Ctrl+C in its terminal to stop it.")
+            token = _token(directory)
+            client_token = _token(directory, "client-token") if network else None
+            instance = secrets.token_hex(16)
+            state_path.unlink(missing_ok=True)
+            command = [sys.executable, "-P", "-m", "arvex_server.server", "--project", str(project),
+                       "--host", host, "--port", str(port), "--instance", instance]
+            command.extend(flag for enabled, flag in ((demo, "--demo"), (gui, "--gui"), (network, "--server"),
+                                                       (automatic, "--next-port")) if enabled)
+            with open(log_path, "ab", opener=lambda p, flags: os.open(p, flags, 0o600)) as log:
+                process = subprocess.Popen(command, cwd=project, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+            session.callback(_stop_worker, process, directory, token, instance)
+            state = _wait_for_worker(process, state_path, token, instance, service, log_path)
+
+        _print_addresses(state, label="Workbench" if gui else "API", output=output)
+        print(f"{'Workbench' if gui else 'API'} token: {token}", file=output)
+        if client_token is not None:
+            print(f"Client API token: {client_token}", file=output)
+        print(f"Log: {log_path}", file=output)
+        print("Press Ctrl+C to stop the service.", file=output, flush=True)
+        yield state, process
+
+
+def _worker_state(path, instance):
+    try:
+        state = read_json(path)
+    except FileNotFoundError:
+        return None
+    return state if state.get("instance") == instance else None
+
+
+def _wait_for_worker(process, path, token, instance, service, log_path):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise ArvexError(f"The {service} could not start. See {log_path}.")
+        state = _worker_state(path, instance)
+        if state is not None:
+            try:
+                if _request(state, token).get("instance") == instance:
+                    return state
+            except (URLError, OSError, ValueError):
+                pass
+        time.sleep(0.1)
+    raise ArvexError(f"The {service} did not become ready in 30 seconds. See {log_path}.")
+
+
+def _stop_worker(process, directory, token, instance):
+    path = directory / "server.json"
+    if process.poll() is None:
+        try:
+            if (state := _worker_state(path, instance)) is not None:
+                _request(state, token, "/_shutdown", "POST")
+            else:
+                process.terminate()
+        except (ArvexError, URLError, OSError, ValueError):
+            process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    with _control(directory):
+        if _worker_state(path, instance) is not None:
+            path.unlink()
+
+
+def serve_gui(*, host, port, demo, open_browser, network):
+    with serve_project(host=host, port=port, demo=demo, gui=True, network=network) as (state, process):
+        if open_browser:
+            token = _token(_directory(Path.cwd(), gui=True))
+            webbrowser.open(_local_url(state) + "/#token=" + quote(token, safe=""))
+        if process.wait():
+            raise ArvexError("The workbench exited unexpectedly. Check its server.log.")
+
+
+def bind_listener(host, port, next_port):
+    family, kind, protocol, _, address = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
+    for candidate in range(port, 65536 if next_port else port + 1):
+        listener = socket.socket(family, kind, protocol)
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((address[0], candidate, *address[2:]))
+            listener.listen()
+            return listener
+        except OSError as error:
+            listener.close()
+            if not next_port or error.errno != errno.EADDRINUSE:
+                raise
+    raise ArvexError(f"No port is available starting at {port}.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Internal Arvex API server worker.")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--host", required=True)
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--instance", required=True)
+    parser.add_argument("--demo", action="store_true")
+    parser.add_argument("--gui", action="store_true")
+    parser.add_argument("--server", action="store_true")
+    parser.add_argument("--next-port", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.server and (not args.gui or args.host != "127.0.0.1"):
+        parser.error("A local GUI listener uses 127.0.0.1. Network access requires --server.")
+    project = project_directory(args.project).resolve()
+    directory = _directory(project, gui=args.gui)
+    with FileLock(directory / "run.lock", timeout=0, mode=0o600):
+        state_path = directory / "server.json"
+        def shutdown():
+            app.state.runtime.cancel_client_turns()
+            server.should_exit = True
+
+        app = create_app(project, _token(directory), args.instance, demo=args.demo, on_shutdown=shutdown,
+                         client_token=_token(directory, "client-token") if args.server else None, gui=args.gui)
+        config = uvicorn.Config(app, host=args.host, port=args.port, timeout_keep_alive=15)
+        server = uvicorn.Server(config)
+        with bind_listener(args.host, args.port, args.next_port) as listener:
+            write_json(state_path, {"project": str(project), "host": args.host, "port": listener.getsockname()[1],
+                                    "instance": args.instance, "pid": os.getpid(), "demo": args.demo,
+                                    "network": args.server})
+            try:
+                server.run(sockets=[listener])
+            finally:
+                state_path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

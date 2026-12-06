@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from arvex.ai import load_credentials, setup
+from arvex_server import load_credentials, setup
 
 
 with TemporaryDirectory() as directory:

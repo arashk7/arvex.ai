@@ -4,9 +4,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from arvex.ai import ArvexError, create_agent
-from arvex.ai.provider import FILE_STEP_SCHEMA
-from arvex.ai.tools.file_manager import FileManager
+from arvex_server import ArvexError, create_agent
+from arvex_server.provider import FILE_STEP_SCHEMA
+from arvex_server.tools.file_manager import FileManager
 
 
 class FileManagerTests(unittest.TestCase):
