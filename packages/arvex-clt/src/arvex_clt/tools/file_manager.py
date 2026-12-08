@@ -8,11 +8,14 @@ import secrets
 import stat
 
 from ..errors import ArvexError
+from .permissions import validate_approval_mode
 
 
 FILE_ACCESS = ("none", "read", "write")
-FILE_TOOLS = {"list": "list_directory", "read": "read_file", "create": "write_file"}
+FILE_TOOLS = {"list": "list_directory", "read": "read_file", "create": "write_file",
+              "edit": "edit_file", "delete": "delete_file", "mkdir": "create_directory"}
 FILE_OPERATIONS = tuple(FILE_TOOLS)
+WRITE_OPERATIONS = ("create", "edit", "delete", "mkdir")
 _TEXT_LIMIT = 12_000
 _LIST_LIMIT = 80
 
@@ -27,10 +30,15 @@ def absolute_file_path(project, path):
     return Path("/", *absolute.parts[1:])
 
 
-class OutsideFileAccess(ArvexError):
-    def __init__(self, path):
-        super().__init__("Access outside the project requires explicit confirmation.")
+class FileApprovalRequired(ArvexError):
+    def __init__(self, path, reason="Writing files requires explicit confirmation."):
+        super().__init__(reason)
         self.path = path
+
+
+class OutsideFileAccess(FileApprovalRequired):
+    def __init__(self, path):
+        super().__init__(path, "Access outside the project requires explicit confirmation.")
 
 
 @contextmanager
@@ -50,21 +58,31 @@ def _open_directory(path):
 
 
 class FileManager:
-    def __init__(self, project, access, *, config_dir, confirm=None):
+    def __init__(self, project, access, *, config_dir, confirm=None, scratch=None, approval_mode="ask"):
         validate_file_access(access)
-        self.project = project
+        validate_approval_mode(approval_mode)
+        self.project = Path(project).resolve(strict=True)
         self.access = access
-        self.config_dir = config_dir
+        self.config_dir = Path(config_dir).resolve()
         self.confirm = confirm
+        self.scratch = scratch
+        self.approval_mode = approval_mode
 
     def _private(self, target):
+        if target.is_relative_to(self.config_dir):
+            return True
+        if self.scratch is not None and target.is_relative_to(self.scratch):
+            return False
         agents = self.project / "agents"
-        return (target.is_relative_to(self.config_dir)
-                or (target.is_relative_to(agents) and (agents / ".lock").is_file()))
+        return (any(target.is_relative_to(self.project / name) for name in
+                       (".arvex", ".arvexclient", ".arvex-server", ".arvex-gui"))
+                or (target.is_relative_to(agents) and (self.scratch is not None or (agents / ".lock").is_file()))
+                or any(target.is_relative_to(path) for path in self.project.glob(".*")
+                       if path.is_dir() and (path / "agent.json").is_file()))
 
     def execute(self, operation, path, content=""):
         if (operation not in FILE_OPERATIONS or self.access == "none"
-                or (operation == "create" and self.access != "write")):
+                or (operation in WRITE_OPERATIONS and self.access != "write")):
             raise ArvexError("The agent lacks permission for this file operation.")
         if not path or "\x00" in path or len(path) > 4096:
             raise ArvexError("Provide a valid relative or absolute file path.")
@@ -73,11 +91,11 @@ class FileManager:
             raise ArvexError("Secure file operations are unavailable on this platform.")
         target = absolute_file_path(self.project, path)
         inside = target.is_relative_to(self.project)
-        components = target.relative_to(self.project).parts if inside else target.parts[1:]
-        if self._private(target) or any(part.startswith(".") for part in components):
-            raise ArvexError("The file manager cannot access hidden paths or shared Arvex configuration.")
-        if not inside and (self.confirm is None or self.confirm(operation, target) is not True):
-            raise OutsideFileAccess(target)
+        if self._private(target):
+            raise ArvexError("The file manager cannot access private Arvex state.")
+        if self.approval_mode != "always" and (not inside or operation in WRITE_OPERATIONS):
+            if self.confirm is None or self.confirm(operation, target) is not True:
+                raise OutsideFileAccess(target) if not inside else FileApprovalRequired(target)
         if operation != "list" and target in (self.project, target.parent):
             raise ArvexError("Provide a file path for this operation.")
 
@@ -87,8 +105,20 @@ class FileManager:
             with _open_directory(target.parent) as directory:
                 if operation == "read":
                     return self._read(directory, target.name)
-                self._create(directory, target.name, content)
-                return "File created."
+                if operation == "create":
+                    self._create(directory, target.name, content)
+                    return "File created."
+                if operation == "mkdir":
+                    os.mkdir(target.name, mode=0o700, dir_fd=directory)
+                    return "Directory created."
+                expected = os.stat(target.name, dir_fd=directory, follow_symlinks=False)
+                if not stat.S_ISREG(expected.st_mode) or expected.st_nlink != 1:
+                    raise ArvexError("Editing and deleting require a regular file with one hard link.")
+                if operation == "delete":
+                    os.unlink(target.name, dir_fd=directory)
+                    return "File deleted."
+                self._create(directory, target.name, content, replace=True, mode=stat.S_IMODE(expected.st_mode))
+                return "File edited."
         except FileExistsError:
             raise ArvexError("A file or directory already exists at that path.") from None
         except UnicodeError:
@@ -100,7 +130,7 @@ class FileManager:
         with _open_directory(target) as directory, os.scandir(directory) as entries:
             visible = (
                 entry.name + ("/" if entry.is_dir(follow_symlinks=False) else "")
-                for entry in entries if not entry.name.startswith(".") and not entry.is_symlink()
+                for entry in entries if not entry.is_symlink()
                 and not self._private(target / entry.name)
             )
             names = list(islice(visible, _LIST_LIMIT + 1))
@@ -124,7 +154,7 @@ class FileManager:
             raise ArvexError(f"File exceeds the {_TEXT_LIMIT:,}-byte read limit.")
         return data.decode("utf-8")
 
-    def _create(self, directory, name, content):
+    def _create(self, directory, name, content, *, replace=False, mode=0o600):
         data = content.encode("utf-8")
         if len(data) > _TEXT_LIMIT:
             raise ArvexError(f"File content exceeds the {_TEXT_LIMIT:,}-byte limit.")
@@ -136,7 +166,14 @@ class FileManager:
         try:
             with os.fdopen(descriptor, "wb") as file:
                 file.write(data)
+                os.fchmod(file.fileno(), mode)
+            if replace:
+                os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                return
             # Publish the complete file without replacing an existing entry.
             os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
         finally:
-            os.unlink(temporary, dir_fd=directory)
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass

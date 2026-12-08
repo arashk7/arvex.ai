@@ -9,6 +9,7 @@ from filelock import FileLock, Timeout
 from .agent import agents_directory, is_agent_directory, load_agent, prepare_agent_templates, read_instructions, validate_name
 from .settings import ArvexError, config_directory, read_json, shared_settings, write_json, write_text
 from .tools.file_manager import validate_file_access
+from arvex_clt.tools.permissions import validate_approval_mode
 from .tools.mcp_client import connected_tools
 
 
@@ -68,14 +69,15 @@ def configuration(agent):
     elif provider == "openai" and data.get("model_source") == "shared":
         model, source = shared["model"], "shared"
     access = data.get("file_access", "none")
-    return {**data, "name": agent.name, "instructions": read_instructions(agent.path, data),
+    return {**data, "approval_mode": data.get("approval_mode", "ask"),
+            "name": agent.name, "instructions": read_instructions(agent.path, data),
             "config_dir": str(agent.config_dir), "file_access": access, "skills": data.get("skills", []),
             "active_channel": data.get("active_channel", "terminal"),
             "tools": connected_tools(data),
             "mcp_servers": {
                 name: {"transport": "stdio", "command": "arvex",
                        "args": ["mcp", name, "--agent", agent.name], "cwd": str(agent.project),
-                       "tools": (["list_directory", "read_file"] + (["write_file"] if access == "write" else [])
+                       "tools": (["list_directory", "read_file"] + (["write_file", "edit_file", "delete_file", "create_directory"] if access == "write" else [])
                                  if name == "filesystem" else ["run_command"])}
                 for name in connected_tools(data)
             },
@@ -86,7 +88,7 @@ def configuration(agent):
 
 def update_configuration(agent, **changes):
     """Validate settings together, save atomically, and return a freshly loaded agent."""
-    allowed = {"name", "model", "instructions", "file_access", "skills", "active_channel", "config_dir", "tools"}
+    allowed = {"name", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools"}
     if changes.keys() - allowed:
         raise ArvexError("Unknown agent setting: " + ", ".join(sorted(changes.keys() - allowed)))
     name = changes.pop("name", agent.name)
@@ -131,6 +133,7 @@ def update_configuration(agent, **changes):
                 if not isinstance(value, str) or not value.strip():
                     raise ArvexError(f"{key} must be a nonempty string.")
             validate_file_access(data.get("file_access", "none"))
+            validate_approval_mode(data.get("approval_mode", "ask"))
             if "model" in changes:
                 data["model"] = data["model"].strip()
                 data["model_source"] = "agent"
@@ -184,7 +187,7 @@ def update_configuration(agent, **changes):
 
 def configure_command(agent, args):
     changes = {key: getattr(args, key) for key in
-               ("model", "instructions", "file_access", "skills", "active_channel", "config_dir", "tools")
+               ("model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools")
                if getattr(args, key) is not None}
     if args.rename is not None:
         changes["name"] = args.rename
@@ -193,7 +196,7 @@ def configure_command(agent, args):
     if args.show or args.json or changes or not sys.stdin.isatty():
         print(json.dumps(configuration(agent), ensure_ascii=False, indent=2))
         return
-    fields = ["name", "model", "instructions", "file_access", "skills", "active_channel", "config_dir", "tools"]
+    fields = ["name", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools"]
     while True:
         data = configuration(agent)
         print(f"\nConfiguration for {agent.name} ({agent.path})")
@@ -213,6 +216,7 @@ def configure_command(agent, args):
             print("Choose one of the listed settings.")
             continue
         hint = {"file_access": "none/read/write; controls filesystem tools",
+                "approval_mode": "ask/always; hazardous terminal commands always require approval",
                 "skills": "comma-separated local skill names; empty disables all",
                 "tools": "comma-separated filesystem, terminal; empty disables all; terminal runs host commands",
                 "active_channel": "terminal/telegram"}.get(choice, "Enter to keep current")

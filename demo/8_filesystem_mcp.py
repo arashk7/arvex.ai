@@ -29,7 +29,7 @@ def main():
             {"status": "create", "path": "summary.txt", "content": "Meeting on Thursday.", "text": ""},
             {"status": "final", "path": "", "content": "", "text": "Created summary.txt."},
         ]
-        confirm = Mock(side_effect=[False, True])
+        confirm = Mock(side_effect=[False, True, True])
         with patch.object(type(agent), "_provider", return_value=provider), \
                 patch.object(FileMCPClient, "_start", autospec=True, side_effect=FileMCPClient._start) as start:
             with agent.chat_session(confirm_file_access=confirm) as chat:
@@ -45,8 +45,9 @@ def main():
                 print(chat("Try creating summary.txt again."))
                 assert (project / "summary.txt").read_text(encoding="utf-8") == "Meeting on Thursday."
             start.assert_called_once()
-        assert confirm.call_count == 2
-        confirm.assert_called_with("read", root / "update.txt")
+        assert confirm.call_count == 3
+        confirm.assert_any_call("read", root / "update.txt")
+        confirm.assert_called_with("create", project / "summary.txt")
 
 
 if __name__ == "__main__":

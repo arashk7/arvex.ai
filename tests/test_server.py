@@ -25,7 +25,7 @@ class ServerTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.project = Path(temporary.name).resolve()
-        self.agent = create_agent("aras", self.project, config_dir=self.project / "config")
+        self.agent = create_agent("aras", self.project, config_dir=self.project / "config", file_access="none")
         self.opener = build_opener(ProxyHandler({}))
 
     def cli(self, *args, check=True):
@@ -94,7 +94,7 @@ class ServerTests(unittest.TestCase):
         self.agent.config_dir.mkdir(exist_ok=True)
         secret = self.agent.config_dir / "private.txt"
         secret.write_text("private server configuration", encoding="utf-8")
-        with self.assertRaisesRegex(ClientArvexError, "shared Arvex configuration"):
+        with self.assertRaisesRegex(ClientArvexError, "private Arvex state"):
             local_client.tools.execute("read", str(secret))
         with self.assertRaises(ClientArvexError):
             local_client.tools.execute("read", "agents/aras/instruction.md")

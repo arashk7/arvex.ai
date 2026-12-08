@@ -119,7 +119,7 @@ the agent should work, and initialize it:
 ```sh
 cd /path/to/local/work
 export ARVEX_CLIENT_TOKEN=CLIENT_TOKEN
-arvex-clt init http://SERVER_IP:8000 --file-access write --terminal
+arvex-clt init http://SERVER_IP:8000
 arvex-clt agents
 arvex-clt chat aras -m "Read notes.txt and run the project's tests"
 arvex-clt history aras
@@ -128,16 +128,35 @@ arvex-clt history aras
 Initialization records the connection and local permissions in
 `.arvexclient/config.json`. Existing client connections use the same file.
 Each directory is initialized separately; commands do not search parent
-directories. The defaults are read-only files and no terminal. Use
-`--file-access none` to disable files. Tool access requires permission from
-both the agent and the client directory.
+directories. The client automatically fetches the selected agent's tool manifest
+before each chat and enables its supported local executors. No separate MCP or
+server installation is needed on the client machine. `arvex-client` is an alias
+for `arvex-clt`.
+
+By default, reads inside the project are allowed; creating, editing, deleting,
+creating directories, reading or writing outside the project, and every terminal
+command require the client's user to approve the exact operation. Use
+`--file-access read` for a hard read-only limit, `--file-access none` to disable
+files, or `--no-terminal` to disable shell commands. Tool access requires
+permission from both the server agent and the client directory. The server
+cannot raise the client's local permissions.
 
 The model and memory remain on the server. When it needs a tool, the server
 returns a tool request over HTTP. The client executes it directly in Python
 in its initialized directory and posts the result back. There is no client
-MCP server, inbound listener, or automatic directory upload. File operations
-are restricted to visible files inside the directory. Terminal commands
-start there and run with the local user's permissions, without an OS sandbox.
+MCP server, inbound listener, or automatic directory upload. The agent uses
+the client's project root, never the server's project files. File operations
+allow project dotfiles but protect private Arvex state and refuse links.
+Terminal commands start locally and run with the local user's permissions,
+without an OS sandbox. Their full command and working directory are shown for
+approval. Arbitrary scripts and shell expressions are treated as potentially
+hazardous and always require confirmation.
+
+To explicitly allow file operations (including outside paths) and known safe
+terminal commands without a prompt, set `arvex config aras --approval-mode always`
+on the server and initialize the client with `--approval-mode always`. Either
+side retaining `ask` keeps the prompts. Potentially hazardous commands always
+show a warning and require approval, even with `always`.
 
 ```python
 from arvex_clt import Client, initialize
@@ -154,7 +173,7 @@ print(client.history("aras"))
 
 Client chat requests have message IDs, and tool results are bound to their
 turn and call IDs. Retried requests reuse recorded results. An abandoned
-tool request expires after two minutes and releases its agent transaction.
+tool request expires after ten minutes and releases its agent transaction.
 Server restarts discard unfinished client turns; completed chat history
 persists. [Standalone client documentation](packages/arvex-clt/README.md)
 
@@ -260,7 +279,8 @@ history with the terminal, Python, and Telegram interfaces.
 | POST | `/v1/agents/NAME/chat` | Send `message` and optional `message_id` |
 
 Client-scoped endpoints are `GET /v1/client/agents`,
-`GET /v1/client/agents/NAME/history`, `POST /v1/client/agents/NAME/chat`, and
+`GET /v1/client/agents/NAME/history`, `GET /v1/client/agents/NAME/tools`,
+`POST /v1/client/agents/NAME/chat`, and
 `POST /v1/client/agents/NAME/turns/TURN_ID/results`. The Python client handles
 the tool request/result loop. These routes never execute the agent's tools
 on the server machine.
@@ -270,39 +290,55 @@ New agents appear without restarting. Live startup initializes each existing
 agent's connected MCP servers; connections are reused across API requests and
 closed on shutdown. Turns for the same agent run in order, while different
 agents can work concurrently. Configuration changes are picked up on its next
-message. Outside-project filesystem requests are denied because HTTP requests
-cannot approve an interactive file-access prompt.
+message. In the browser workbench, protected operations display an approval
+dialog. Approvals are bound to one message and one tool call. Direct admin API
+requests without an approval interface fail closed in the default `ask` mode.
+The workbench uses `GET /v1/agents/NAME/approvals?message_id=ID` and
+`POST /v1/agents/NAME/approvals/ID` with `message_id` and `approved` to handle
+those dialogs; client tokens cannot access these admin routes.
 
 Press Ctrl+C in the terminal running Arvex to stop that session's API.
 Servers in other project directories use distinct listening ports.
 
 ## File manager
 
-File access defaults to `none`. From the project directory, grant an agent
-permission and ask it to work with a file.
+New agents default to `file_access=write` with `approval_mode=ask`: reads
+inside the current project and its children run automatically; all writes and
+outside reads require verification. Existing agents keep their configured tool
+limits and default to `ask` if no approval mode was saved.
 
 ```sh
-arvex config aras --file-access read
 arvex --agent aras -m "Read notes.txt and summarize it."
+arvex config aras --file-access read  # hard read-only limit
+arvex config aras --file-access write --approval-mode ask
 ```
 
-`read` allows directory listings and UTF-8 reads. `write` also allows
-creating new files in existing directories. Use `none` to revoke access.
-Hidden paths, symlinks, and the shared Arvex configuration are blocked.
+`read` allows directory listings and UTF-8 reads. `write` adds creating files,
+replacing existing file contents, deleting individual files, and creating child
+directories. Deleting directories recursively is not supported. Use `none` to
+revoke file tools. Private Arvex configuration, agent state, symbolic links, and
+files with multiple hard links are protected. Project dotfiles are supported.
 The configured model provider receives file results needed for the request.
 
-Client chat uses files in the initialized directory. Enable file access when
-running `arvex-clt init`, or pass `file_access=` when creating a Python client.
-The server checks the agent's permissions as well. A server-side admin API
-chat uses the project's MCP filesystem tool. Both HTTP chat paths restrict
-file access to their working directories. [File manager demo](demo/7_file_manager.py)
+The local terminal chat, browser workbench, and standalone client all use the
+same permission policy. Each denied operation leaves the file unchanged. Python
+callers can pass `confirm_tool_access=request_callback` to `agent.chat()`,
+`agent.chat_session()`, `Client()`, or `initialize()`. The callback receives an
+`ApprovalRequest` with the operation, absolute path, new contents or command,
+and any hazard warning, and must return exactly `True` to approve one action.
+Without a callback, protected operations are denied. In a terminal, callbacks
+can use `arvex_clt.tools.permissions.console_approval`.
+
+`arvex config aras --approval-mode always` explicitly skips file approval
+prompts, including outside paths. This never enables disabled tools and never
+skips hazardous command confirmation. Client sessions must also allow this
+mode locally. [File manager demo](demo/7_file_manager.py)
 
 To connect a separate MCP client, configure it to run
 `arvex mcp filesystem --agent aras` from the agent's project directory.
-The server reads the agent's permissions on each call and requires MCP form
-elicitation to approve outside requests.
-Run `uv run python demo/8_filesystem_mcp.py` for an offline model fixture
-that exercises the real MCP connection.
+The server reads permissions on each call and uses MCP form elicitation for
+protected operations. Run `uv run python demo/8_filesystem_mcp.py` for an
+offline model fixture that exercises the real MCP connection.
 
 ## Terminal tool and standalone MCP servers
 
@@ -317,9 +353,15 @@ arvex-clt chat aras -m "Run the project's tests and explain the result."
 The terminal server exposes `run_command(command, cwd=".", timeout=30)`.
 It returns combined stdout/stderr, the exit code, and timeout/truncation flags.
 Output is capped at 12,000 bytes; the timeout can be set up to 120 seconds.
-The working directory must be inside the project. Commands run with the host
-user's permissions: terminal access is not sandboxed and is independent of
-the filesystem tool's read/write restrictions.
+The working directory defaults to the project. In `ask` mode, every command
+needs verification, including commands in outside directories. Commands run
+with the host user's permissions, so approving a command authorizes its actual
+shell behavior, including writes or outside access. File tool restrictions do
+not sandbox the shell. Only simple literal builtins such as `pwd`, `echo`, and
+`printf` are classified as known safe. All other commands, including project
+scripts, shell substitutions, redirections, and destructive commands, show a
+hazard warning and require explicit approval even in `always` mode.
+Without an interactive approval callback or MCP form elicitation, they are denied.
 
 Both tools are MCP servers that other clients can start without running the
 Arvex agent or creating an agent directory:
@@ -358,6 +400,9 @@ uv run arvex channel start --agent aras
 Telegram sends messages through the `arvex-clt` client and shares the agent's
 history with terminal chat. Its tools use the server project's directory,
 with the agent's shared configuration directory excluded from file access.
+Telegram has no interactive tool approval prompt, so protected operations are
+denied in `ask` mode. Explicit agent `approval_mode=always` permits file
+operations; hazardous commands remain denied without interactive verification.
 Keep the channel worker running to receive messages and press Ctrl+C to stop.
 Repeat `arvex channel add telegram --agent aras` to pair again.
 

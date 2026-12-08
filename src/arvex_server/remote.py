@@ -7,6 +7,8 @@ import time
 from uuid import uuid4
 
 from .settings import ArvexError, read_json
+from .tools.file_manager import WRITE_OPERATIONS, validate_file_access
+from arvex_clt.tools.permissions import validate_approval_mode
 
 
 class TurnConflict(ArvexError):
@@ -54,25 +56,29 @@ class RemoteTurn:
     def permissions(self):
         self.agent.check_identity()
         data = read_json(self.agent.path / "agent.json")
+        validate_file_access(data.get("file_access", "none"))
+        validate_approval_mode(data.get("approval_mode", "ask"))
         levels = ("none", "read", "write")
         access = levels[min(levels.index(data.get("file_access", "none")), levels.index(self.file_access))]
-        return {"file_access": access, "terminal_access": data.get("terminal_access") is True and self.terminal_access}
+        return {"file_access": access, "terminal_access": data.get("terminal_access") is True and self.terminal_access,
+                "approval_mode": data.get("approval_mode", "ask")}
 
     def execute(self, operation, path, content):
         permissions = self.permissions()
         if operation == "execute":
             allowed = permissions["terminal_access"]
         else:
-            allowed = permissions["file_access"] != "none" and (operation != "create" or permissions["file_access"] == "write")
+            allowed = permissions["file_access"] != "none" and (operation not in WRITE_OPERATIONS or permissions["file_access"] == "write")
         if not allowed:
             raise ArvexError("This tool operation is disabled by the agent or client permissions.")
         with self.condition:
             if self.cancelled:
                 raise ClientDisconnected("The client turn was cancelled.")
-            self.pending = {"id": uuid4().hex, "operation": operation, "path": path, "content": content}
+            self.pending = {"id": uuid4().hex, "operation": operation, "path": path, "content": content,
+                            "approval_mode": permissions["approval_mode"]}
             self.reply = None
             self.condition.notify_all()
-            deadline = time.monotonic() + 120
+            deadline = time.monotonic() + 600
             while self.reply is None and not self.cancelled:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

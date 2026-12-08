@@ -14,7 +14,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
-from threading import Lock
+from threading import Condition, Lock
 import time
 from typing import Annotated, Any, Literal
 from urllib.error import URLError
@@ -34,6 +34,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import uvicorn
 
 from arvex_clt import Client
+from arvex_clt.tools.file_manager import FILE_TOOLS, WRITE_OPERATIONS
+from arvex_clt.tools.permissions import validate_approval_mode
 
 from .agent import agent_names, create_agent, load_agent, project_directory, validate_name
 from .configuration import configuration, update_configuration
@@ -49,7 +51,7 @@ _GUI_ASSETS = Path(__file__).with_name("gui_assets")
 class AgentRuntime:
     """Keep a session and its MCP connections on one thread; serialize that agent's turns."""
 
-    def __init__(self, agent, demo):
+    def __init__(self, agent, demo, *, interactive=False):
         self.agent, self.demo = agent, demo
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"arvex-{agent.name}")
         self.context = ExitStack()
@@ -58,6 +60,45 @@ class AgentRuntime:
         self.client_turns = {}
         self.turn_lock = Lock()
         self.closed = False
+        self.interactive = interactive
+        self.approval_condition = Condition()
+        self.pending_approval = None
+        self.approval_answer = None
+        self.local_message_id = None
+
+    def request_approval(self, request):
+        with self.approval_condition:
+            if self.closed or self.local_message_id is None:
+                return False
+            self.approval_answer = None
+            self.pending_approval = {"id": secrets.token_hex(16), "message_id": self.local_message_id,
+                                     "message": request.message}
+            deadline = time.monotonic() + 600
+            try:
+                while self.approval_answer is None and not self.closed:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.approval_condition.wait(remaining)
+                return self.approval_answer is True and not self.closed
+            finally:
+                self.pending_approval = None
+                self.approval_answer = None
+
+    def approvals(self, message_id):
+        with self.approval_condition:
+            request = self.pending_approval
+            return {"approvals": [dict(request)] if request and request["message_id"] == message_id else []}
+
+    def approve(self, approval_id, body):
+        with self.approval_condition:
+            request = self.pending_approval
+            if (request is None or request["id"] != approval_id or request["message_id"] != body.message_id
+                    or self.approval_answer is not None):
+                raise TurnConflict("This approval is no longer pending for this message.")
+            self.approval_answer = body.approved
+            self.approval_condition.notify_all()
+        return {"status": "recorded"}
 
     def _initialize(self):
         self.agent.check_identity()
@@ -66,7 +107,8 @@ class AgentRuntime:
         if settings != self.settings:
             self.context.close()
             self.settings = None
-            self.chat = self.context.enter_context(agent.chat_session(demo=self.demo))
+            self.chat = self.context.enter_context(agent.chat_session(
+                demo=self.demo, confirm_tool_access=self.request_approval if self.interactive else None))
             self.settings = settings
 
     def initialize(self):
@@ -75,7 +117,11 @@ class AgentRuntime:
     def message(self, message, message_id):
         def turn():
             self._initialize()
-            return self.chat(message, message_id=message_id)
+            self.local_message_id = message_id
+            try:
+                return self.chat(message, message_id=message_id)
+            finally:
+                self.local_message_id = None
 
         with self.turn_lock:
             if self.closed:
@@ -88,6 +134,8 @@ class AgentRuntime:
             self.closed = True
             for turn in self.client_turns.values():
                 turn.cancel()
+        with self.approval_condition:
+            self.approval_condition.notify_all()
 
     def close(self):
         self.cancel_client_turns()
@@ -127,11 +175,12 @@ class AgentRuntime:
 
 
 class ProjectRuntime:
-    def __init__(self, project, demo=False):
+    def __init__(self, project, demo=False, *, interactive=False):
         self.project, self.demo = project, demo
         self.runtimes = {}
         self.runtime_lock = Lock()
         self.stopping = False
+        self.interactive = interactive
 
     def runtime(self, agent):
         previous = None
@@ -141,7 +190,7 @@ class ProjectRuntime:
             worker = self.runtimes.get(agent.identity)
             if worker is None or worker.agent.name != agent.name:
                 previous = worker
-                worker = AgentRuntime(agent, self.demo)
+                worker = AgentRuntime(agent, self.demo, interactive=self.interactive)
                 self.runtimes[agent.identity] = worker
         if previous is not None:
             previous.close()
@@ -204,9 +253,10 @@ class ClientToolResult(BaseModel):
 
 class ClientToolCall(BaseModel):
     id: str
-    operation: Literal["list", "read", "create", "execute"]
+    operation: Literal["list", "read", "create", "edit", "delete", "mkdir", "execute"]
     path: str
     content: str
+    approval_mode: Literal["ask", "always"] = "ask"
 
 
 class ClientToolResponse(BaseModel):
@@ -247,6 +297,13 @@ class AgentCreate(BaseModel):
     name: str
 
 
+class ToolApproval(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    message_id: str = Field(min_length=1, max_length=200)
+    approved: bool
+
+
 class AgentUpdate(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
@@ -255,6 +312,7 @@ class AgentUpdate(BaseModel):
     instructions: str | None = None
     config_dir: str | None = None
     file_access: Literal["none", "read", "write"] | None = None
+    approval_mode: Literal["ask", "always"] | None = None
     active_channel: Literal["terminal", "telegram"] | None = None
     tools: list[Literal["filesystem", "terminal"]] | None = None
     skills: list[str] | None = None
@@ -263,7 +321,7 @@ class AgentUpdate(BaseModel):
 def create_app(project, token, instance, *, demo=False, on_shutdown=None, client_token=None, gui=False):
     """Build the project's FastAPI application; lifespan owns agent/MCP sessions."""
     project = project_directory(project).resolve()
-    runtime = ProjectRuntime(project, demo)
+    runtime = ProjectRuntime(project, demo, interactive=gui)
     security = HTTPBearer(auto_error=False)
     show_api_docs = not gui or client_token is not None
 
@@ -310,6 +368,8 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                                     headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"})
         if (request.method == "PATCH" and path.endswith("/config")) or (
             request.method == "POST" and path.rstrip("/").endswith(("/chat", "/results", "/agents"))
+        ) or (
+            request.method == "POST" and "/approvals/" in path
         ):
             error = None
             if request.headers.get("transfer-encoding"):
@@ -412,6 +472,14 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         answer = runtime.runtime(agent).message(body.message, body.message_id)
         return {"agent": agent.name, "answer": answer}
 
+    @app.get("/v1/agents/{name}/approvals")
+    def approvals(message_id: str, agent=Depends(selected_agent)):
+        return runtime.runtime(agent).approvals(message_id)
+
+    @app.post("/v1/agents/{name}/approvals/{approval_id}")
+    def approve(approval_id: str, body: ToolApproval, agent=Depends(selected_agent)):
+        return runtime.runtime(agent).approve(approval_id, body)
+
     client_api = APIRouter(prefix="/v1/client")
 
     @client_api.get("/agents", response_model=AgentsResponse)
@@ -421,6 +489,24 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     @client_api.get("/agents/{name}/history", response_model=HistoryResponse)
     def client_history(agent=Depends(selected_agent)):
         return {"agent": agent.name, "messages": agent.history()}
+
+    @client_api.get("/agents/{name}/tools")
+    def client_tools(agent=Depends(selected_agent)):
+        # Only portable tool definitions cross this boundary, never server paths,
+        # MCP launch commands, instructions, or credentials.
+        data = read_json(agent.path / "agent.json")
+        access = agent._file_access()
+        mode = data.get("approval_mode", "ask")
+        validate_approval_mode(mode)
+        tools = []
+        if access != "none":
+            tools.append({"name": "filesystem", "executor": "builtin", "version": 1,
+                          "operations": [op for op in FILE_TOOLS if op not in WRITE_OPERATIONS or access == "write"]})
+        if data.get("terminal_access") is True:
+            tools.append({"name": "terminal", "executor": "builtin", "version": 1, "operations": ["execute"]})
+        return {"protocol_version": 1, "execution": "client", "tools": tools,
+                "file_access": access, "terminal_access": data.get("terminal_access") is True,
+                "approval_mode": mode}
 
     @client_api.post("/agents/{name}/chat", response_model=ClientToolResponse | ClientFinalResponse)
     def client_chat(body: ClientChatRequest, agent=Depends(selected_agent)):
@@ -489,7 +575,8 @@ def _local_url(state):
     return f"http://{host}:{state['port']}"
 
 
-def project_client(project=None, *, file_access="read", terminal_access=False, protected_directory=None):
+def project_client(project=None, *, file_access="read", terminal_access=False, protected_directory=None,
+                   approval_mode="ask", confirm_tool_access=None):
     """Use a running project API with the local project as the client directory."""
     project = project_directory(project)
     for gui in (False, True):
@@ -500,7 +587,8 @@ def project_client(project=None, *, file_access="read", terminal_access=False, p
                 if state.get("network", True):
                     return Client(_local_url(state), _token(directory, "client-token"), project,
                                   file_access=file_access, terminal_access=terminal_access,
-                                  protected_directory=protected_directory)
+                                  protected_directory=protected_directory, approval_mode=approval_mode,
+                                  confirm_tool_access=confirm_tool_access)
         except FileNotFoundError:
             continue
     raise ArvexError("Run arvex --server or arvex gui --server in this project first.")

@@ -54,17 +54,17 @@ class FileManagerTests(unittest.TestCase):
     def test_write_only_creates_new_files(self):
         with self.assertRaisesRegex(ArvexError, "lacks permission"):
             self.manager("read").execute("create", "output.txt", "test")
-        manager = self.manager("write")
+        manager = self.manager("write", Mock(return_value=True))
         with self.assertRaisesRegex(ArvexError, "already exists"):
             manager.execute("create", "notes.txt", "replace")
         with self.assertRaisesRegex(ArvexError, "explicit confirmation"):
-            manager.execute("create", "../output.txt", "test")
+            self.manager("write").execute("create", "../output.txt", "test")
         self.assertEqual(self.notes.read_text(encoding="utf-8"), "local fixture")
         manager.execute("create", "output.txt", "test")
         self.assertEqual(manager.execute("read", "output.txt"), "test")
 
     def test_agent_chat_routes_tool_output_and_reloads_permissions(self):
-        agent = create_agent("aras", self.project)
+        agent = create_agent("aras", self.project, file_access="none")
         provider = Mock()
         provider.step.side_effect = [
             {"status": "final", "text": "No file access."},
@@ -79,3 +79,46 @@ class FileManagerTests(unittest.TestCase):
         self.assertEqual(provider.step.call_args.kwargs["schema"], FILE_STEP_SCHEMA)
         self.assertIn("local fixture", provider.step.call_args.args[1][-1]["content"])
         self.assertNotIn("local fixture", str(agent.history()))
+
+    def test_all_writes_require_approval_and_denial_preserves_files(self):
+        confirm = Mock(return_value=False)
+        manager = self.manager("write", confirm)
+        for operation, path in (("create", "new.txt"), ("edit", "notes.txt"),
+                                ("delete", "notes.txt"), ("mkdir", "child")):
+            with self.subTest(operation=operation), self.assertRaisesRegex(ArvexError, "explicit confirmation"):
+                manager.execute(operation, path, "replacement")
+        self.assertEqual(self.notes.read_text(), "local fixture")
+        self.assertFalse((self.project / "new.txt").exists())
+        self.assertFalse((self.project / "child").exists())
+        self.assertEqual(confirm.call_count, 4)
+        self.assertEqual(manager.execute("read", "notes.txt"), "local fixture")
+        manager.execute("list", ".")
+        self.assertEqual(confirm.call_count, 4)
+
+    def test_approved_edit_delete_and_directory_creation(self):
+        manager = self.manager("write", Mock(return_value=True))
+        manager.execute("edit", "notes.txt", "updated")
+        self.assertEqual(self.notes.read_text(), "updated")
+        manager.execute("mkdir", "child")
+        manager.execute("create", "child/.gitignore", "cache/")
+        self.assertEqual(manager.execute("read", "child/.gitignore"), "cache/")
+        manager.execute("delete", "child/.gitignore")
+        self.assertFalse((self.project / "child" / ".gitignore").exists())
+        with self.assertRaisesRegex(ArvexError, "regular file"):
+            manager.execute("delete", "child")
+        (self.project / "link").symlink_to(self.outside)
+        for operation in ("edit", "delete"):
+            with self.assertRaisesRegex(ArvexError, "regular file"):
+                manager.execute(operation, "link", "bad")
+        self.assertEqual(self.outside.read_text(), "outside fixture")
+
+    def test_always_allow_is_explicit_and_never_grants_disabled_tools(self):
+        manager = FileManager(self.project, "write", config_dir=self.config, approval_mode="always")
+        manager.execute("edit", "../outside.txt", "allowed")
+        self.assertEqual(self.outside.read_text(), "allowed")
+        for access in ("none", "read"):
+            manager = FileManager(self.project, access, config_dir=self.config, approval_mode="always")
+            with self.assertRaisesRegex(ArvexError, "lacks permission"):
+                manager.execute("edit", "notes.txt", "bad")
+        with self.assertRaisesRegex(ArvexError, "Approval mode"):
+            FileManager(self.project, "write", config_dir=self.config, approval_mode="invalid")

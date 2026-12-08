@@ -15,16 +15,24 @@ Use the address and client token printed by that session.
 pip install .
 cd /path/to/local/work
 export ARVEX_CLIENT_TOKEN=CLIENT_TOKEN_PRINTED_BY_THE_SERVER
-arvex-clt init http://SERVER_IP:8000 --file-access write --terminal
+arvex-clt init http://SERVER_IP:8000
 arvex-clt agents
 arvex-clt chat aras -m "Read notes.txt and run the project's tests"
 ```
 
 Run the installation command from `packages/arvex-clt/`. Each working
-directory is initialized separately. Permissions default to read-only files
-and no terminal; use `--file-access none` to disable files. Tool access must
-also be enabled on the server's agent. The client stores its connection in
-`.arvexclient/config.json` with private file permissions.
+directory is initialized separately. The client fetches the selected agent's
+tool manifest automatically and runs the supported filesystem and terminal
+executors bundled here. Only this package is needed on the client machine;
+`arvex-client` is an alias for `arvex-clt`.
+
+By default, reads inside the initialized directory and its children are allowed.
+File creation, editing, deletion, directory creation, outside reads or writes,
+and terminal commands ask for verification on the client machine. Tool access
+must also be enabled on the server agent. Use `--file-access read` for a hard
+read-only limit, `--file-access none` to disable files, or `--no-terminal` to
+disable commands. `.arvexclient/config.json` stores credentials and permissions
+with private file permissions. Parent directories are never searched for config.
 
 ```python
 from arvex_clt import Client, initialize
@@ -42,6 +50,24 @@ print(client.history("aras"))
 The model and chat memory stay on the server. Tool requests travel over HTTP,
 execute in the client's directory, and return their results to the model.
 Only requested tool results are sent; the directory is not uploaded.
-File operations cannot access hidden paths, symlinks, or outside files.
+Project dotfiles are supported; file tools protect private Arvex state and refuse
+links. Outside paths require per-operation approval. Server project tools are
+never executed by client chat.
+
 Terminal commands start inside the initialized directory and run with the
-client user's permissions; this is not an operating-system sandbox.
+client user's permissions; this is not an operating-system sandbox. Each prompt
+shows the exact operation, absolute path, and command or proposed contents.
+Potentially hazardous commands always show a warning and require confirmation.
+Only simple literal shell builtins are classified as known safe; arbitrary
+programs, project scripts, substitutions, and redirections require review.
+
+`--approval-mode always` skips file and known safe command prompts only when the
+server agent also uses `approval_mode=always`. It never skips hazardous command
+verification or enables a tool disabled by either side.
+
+Python applications must provide `confirm_tool_access=callback` to `Client()`,
+`initialize()`, or `Client.from_directory()` to approve protected operations.
+The callback receives an `ApprovalRequest` and must return exactly `True` for
+one action. Without it, writes, outside access, and commands fail closed in the
+default `ask` mode. Interactive applications can pass
+`arvex_clt.tools.permissions.console_approval`.

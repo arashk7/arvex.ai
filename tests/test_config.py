@@ -21,7 +21,7 @@ class ConfigurationTests(unittest.TestCase):
         self.project = Path(temporary.name).resolve()
         self.shared = self.project / "shared"
         self.shared.mkdir()
-        self.agent = create_agent("aras", self.project, config_dir=self.shared)
+        self.agent = create_agent("aras", self.project, config_dir=self.shared, file_access="none")
 
     def cli(self, *args, interactive=False, answers=None):
         with patch("arvex_server.cli.Path.cwd", return_value=self.project), \

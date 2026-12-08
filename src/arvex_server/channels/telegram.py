@@ -278,7 +278,8 @@ def run(agent, *, show=print):
                 _require_polling(api)
                 client = project_client(agent.project, file_access=data.get("file_access", "none"),
                                         terminal_access=data.get("terminal_access") is True,
-                                        protected_directory=agent.config_dir)
+                                        protected_directory=agent.config_dir,
+                                        approval_mode=data.get("approval_mode", "ask"))
                 client.agents()
                 worker = TelegramWorker(agent, api, settings, show=show,
                                         chat=partial(client.chat, agent.name))

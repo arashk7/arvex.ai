@@ -11,6 +11,7 @@ from anyio.from_thread import start_blocking_portal
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 from mcp.types import ElicitResult
+from arvex_clt.tools.permissions import ApprovalRequest, command_warning
 
 from ..settings import ArvexError, read_json
 from .file_manager import FILE_TOOLS, absolute_file_path
@@ -43,7 +44,7 @@ class FileMCPClient:
             args=["-P", "-m", "arvex_server", "mcp", self.server, "--agent", self._agent],
             cwd=self._project,
         )
-        async with Client(server, mode="legacy", read_timeout_seconds=90,
+        async with Client(server, mode="legacy", read_timeout_seconds=660,
                           elicitation_callback=self._approval if self._confirm is not None else None) as client:
             stop = Event()
             task_status.started((client, stop))
@@ -72,7 +73,7 @@ class FileMCPClient:
         if requests is None or params.mode != "form":
             return ElicitResult(action="decline")
         response = Future()
-        requests.put(response)
+        requests.put((response, params.message))
         approved = await asyncio.wrap_future(response)
         if approved:
             return ElicitResult(action="accept", content={"approved": True})
@@ -91,9 +92,12 @@ class FileMCPClient:
 
     def _arguments(self, operation, path, content):
         arguments = {"path": path}
-        if operation == "create":
+        if operation in ("create", "edit"):
             arguments["content"] = content
         return arguments
+
+    def _approval_request(self, operation, path, content, message):
+        return ApprovalRequest(operation, absolute_file_path(self._project, path), content, message)
 
     def _call(self, operation, path, content):
         arguments = self._arguments(operation, path, content)
@@ -102,11 +106,12 @@ class FileMCPClient:
         call = self._portal.start_task_soon(self._client.call_tool, self.operations[operation], arguments)
         call.add_done_callback(lambda _: requests.put(None))
         try:
-            while (response := requests.get()) is not None:
+            while (request := requests.get()) is not None:
+                response, message = request
                 if response.set_running_or_notify_cancel():
                     approved = False
                     try:
-                        approved = self._confirm(operation, absolute_file_path(self._project, path)) is True
+                        approved = self._confirm(self._approval_request(operation, path, content, message)) is True
                     finally:
                         response.set_result(approved)
             reply = call.result()
@@ -130,6 +135,10 @@ class TerminalMCPClient(FileMCPClient):
     def _arguments(self, operation, path, content):
         return {"command": content, "cwd": path or "."}
 
+    def _approval_request(self, operation, path, content, message):
+        return ApprovalRequest(operation, (self._project / (path or ".")).resolve(strict=True), content,
+                               "Terminal commands require explicit confirmation.", command_warning(content))
+
 
 def connected_tools(data):
     """Resolve legacy file permissions and explicit terminal access to MCP servers."""
@@ -146,7 +155,7 @@ def connected_tools(data):
 class ToolConnections:
     def __init__(self, agent, confirm=None):
         self.agent = agent
-        self.clients = {"filesystem": FileMCPClient(agent, confirm), "terminal": TerminalMCPClient(agent)}
+        self.clients = {"filesystem": FileMCPClient(agent, confirm), "terminal": TerminalMCPClient(agent, confirm)}
 
     def start(self):
         try:

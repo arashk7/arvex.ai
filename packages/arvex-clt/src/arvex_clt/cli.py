@@ -8,6 +8,7 @@ import os
 import sys
 
 from . import Client, ArvexError, initialize
+from .tools.permissions import console_approval
 
 
 def main(argv=None):
@@ -17,8 +18,10 @@ def main(argv=None):
     init = commands.add_parser("init", help="Connect this directory to an Arvex server")
     init.add_argument("server")
     init.add_argument("--token", help="Client API token; defaults to ARVEX_CLIENT_TOKEN or a hidden prompt")
-    init.add_argument("--file-access", choices=("none", "read", "write"), default="read")
-    init.add_argument("--terminal", action="store_true", help="Allow shell commands with this machine's user permissions")
+    init.add_argument("--file-access", choices=("none", "read", "write"), default="write")
+    init.add_argument("--terminal", action=argparse.BooleanOptionalAction, default=True,
+                      help="Use the agent's terminal tool locally, with approval (default: enabled)")
+    init.add_argument("--approval-mode", choices=("ask", "always"), default="ask")
     commands.add_parser("agents", help="List remote agents")
     history = commands.add_parser("history", help="Show an agent's history")
     history.add_argument("agent")
@@ -33,10 +36,11 @@ def main(argv=None):
                 if not sys.stdin.isatty():
                     raise ArvexError("Set ARVEX_CLIENT_TOKEN or pass --token.")
                 token = getpass.getpass("Client API token: ")
-            client = initialize(args.server, token, file_access=args.file_access, terminal_access=args.terminal)
+            client = initialize(args.server, token, file_access=args.file_access, terminal_access=args.terminal,
+                                approval_mode=args.approval_mode)
             print(f"Initialized {client.directory} for {client.server}.")
             return 0
-        client = Client.from_directory()
+        client = Client.from_directory(confirm_tool_access=console_approval)
         if args.command == "agents":
             print("\n".join(client.agents()))
         elif args.command == "history":

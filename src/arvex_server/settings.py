@@ -5,14 +5,10 @@ import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from arvex_clt import ArvexError as ClientArvexError
+from arvex_clt import ArvexError
 
 
 DEFAULT_MODEL = "gpt-4.1-mini"
-
-
-class ArvexError(ClientArvexError):
-    """An Arvex operation could not be completed."""
 
 
 def config_directory(directory=None):

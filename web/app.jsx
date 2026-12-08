@@ -164,6 +164,29 @@ function Chat({ name, api }) {
     setDraft("");
     setPending(message);
     setError("");
+    const messageId = retry.current.message_id;
+    const seenApprovals = new Set();
+    let finished = false;
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (finished || polling) return;
+      polling = true;
+      try {
+        const { approvals } = await api(path + "/approvals?message_id=" + encodeURIComponent(messageId));
+        for (const request of approvals) {
+          if (finished || seenApprovals.has(request.id)) continue;
+          seenApprovals.add(request.id);
+          const approved = window.confirm(request.message + "\n\nAllow this operation once?");
+          await api(path + "/approvals/" + request.id, {
+            method: "POST", data: { message_id: messageId, approved },
+          });
+        }
+      } catch (failure) {
+        if (!finished) setError(failure.message);
+      } finally {
+        polling = false;
+      }
+    }, 500);
     try {
       const response = await api(path + "/chat", { method: "POST", data: retry.current });
       retry.current = null;
@@ -172,6 +195,8 @@ function Chat({ name, api }) {
       setError(failure.message);
       setDraft((current) => current || message);
     } finally {
+      finished = true;
+      clearInterval(timer);
       setPending("");
       input.current?.focus();
     }
@@ -239,7 +264,7 @@ function EditorForm({ path, config, api, tab, onSaved }) {
     setNotice("");
     setFields((current) => ({ ...current, [key]: value }));
   };
-  const keys = instructions ? ["instructions"] : ["name", "model", "file_access", "active_channel", "config_dir", "tools", "skills"];
+  const keys = instructions ? ["instructions"] : ["name", "model", "file_access", "approval_mode", "active_channel", "config_dir", "tools", "skills"];
   const changes = Object.fromEntries(keys.filter((key) => JSON.stringify(fields[key]) !== JSON.stringify(saved[key]))
     .map((key) => [key, fields[key]]));
 
@@ -286,7 +311,11 @@ function EditorForm({ path, config, api, tab, onSaved }) {
             <label>Model<input required value={fields.model} onChange={(event) => change("model", event.target.value)} />
               <span className="field-note">Active model · {saved.effective_model || "Account default"}</span></label>
             <label>Filesystem access<select value={fields.file_access} onChange={(event) => fileAccess(event.target.value)}>
-              <option value="none">Disabled</option><option value="read">Read only</option><option value="write">Read and create files</option>
+              <option value="none">Disabled</option><option value="read">Read only</option><option value="write">Read, create, edit, and delete files</option>
+            </select></label>
+            <label>Approvals<select value={fields.approval_mode || "ask"} onChange={(event) => change("approval_mode", event.target.value)}>
+              <option value="ask">Ask for writes, outside access, and terminal commands</option>
+              <option value="always">Always allow; hazardous commands still ask</option>
             </select></label>
             <label>Active channel<select value={fields.active_channel} onChange={(event) => change("active_channel", event.target.value)}>
               <option value="terminal">Terminal</option><option value="telegram">Telegram</option>

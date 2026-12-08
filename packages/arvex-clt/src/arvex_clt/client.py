@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from .errors import ArvexError, ClientError
 from .tools import LocalTools
+from .tools.file_manager import FILE_OPERATIONS
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -28,8 +29,8 @@ def _name(name):
 class Client:
     """Use a server's agents. No agent creation, editing, or server tool execution API is exposed."""
 
-    def __init__(self, server, token, directory=None, *, file_access="read", terminal_access=False,
-                 protected_directory=None):
+    def __init__(self, server, token, directory=None, *, file_access="write", terminal_access=True,
+                 protected_directory=None, confirm_tool_access=None, approval_mode="ask"):
         if not isinstance(server, str):
             raise ClientError("Provide an http:// or https:// server address.")
         parsed = urlsplit(server)
@@ -48,11 +49,13 @@ class Client:
         self.file_access = file_access
         self.terminal_access = terminal_access
         self.tools = LocalTools(self.directory, file_access=file_access, terminal_access=terminal_access,
-                                protected_directory=protected_directory)
+                                protected_directory=protected_directory, confirm=confirm_tool_access,
+                                approval_mode=approval_mode)
+        self.approval_mode = approval_mode
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
     @classmethod
-    def from_directory(cls, directory=None):
+    def from_directory(cls, directory=None, *, confirm_tool_access=None):
         root = (Path.cwd() if directory is None else Path(directory).expanduser()).resolve(strict=True)
         path = root / ".arvexclient" / "config.json"
         if path.parent.is_symlink() or path.is_symlink():
@@ -66,7 +69,8 @@ class Client:
         if not isinstance(data, dict):
             raise ClientError(f"Invalid client configuration in {path}.")
         return cls(data.get("server"), data.get("token"), root,
-                   file_access=data.get("file_access", "read"), terminal_access=data.get("terminal_access", False))
+                   file_access=data.get("file_access", "write"), terminal_access=data.get("terminal_access", True),
+                   approval_mode=data.get("approval_mode", "ask"), confirm_tool_access=confirm_tool_access)
 
     def _request(self, path, body=None, *, retry=False):
         encoded = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
@@ -104,14 +108,38 @@ class Client:
     def history(self, agent):
         return self._request(f"/v1/client/agents/{_name(agent)}/history")["messages"]
 
+    def agent_tools(self, agent):
+        """Obtain portable tool definitions; execute only supported local implementations."""
+        manifest = self._request(f"/v1/client/agents/{_name(agent)}/tools")
+        if (manifest.get("protocol_version") != 1 or manifest.get("execution") != "client"
+                or manifest.get("file_access") not in ("none", "read", "write")
+                or not isinstance(manifest.get("terminal_access"), bool)
+                or manifest.get("approval_mode") not in ("ask", "always")
+                or not isinstance(manifest.get("tools"), list)):
+            raise ClientError("The server returned an incompatible client tool manifest.")
+        known = {"filesystem": set(FILE_OPERATIONS), "terminal": {"execute"}}
+        names = set()
+        for tool in manifest["tools"]:
+            if (not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or tool.get("name") not in known
+                    or tool.get("name") in names or tool.get("executor") != "builtin" or tool.get("version") != 1
+                    or not isinstance(tool.get("operations"), list)
+                    or any(not isinstance(op, str) or op not in known[tool["name"]] for op in tool["operations"])):
+                raise ClientError("The agent requires unsupported tools. Update arvex-clt to a compatible version.")
+            names.add(tool["name"])
+        return manifest
+
     def chat(self, agent, message, *, message_id=None):
         """Chat and fulfill the agent's tool requests directly on this machine."""
         if not isinstance(message, str) or not message.strip() or len(message) > 12_000:
             raise ClientError("Enter a message of 1–12,000 characters.")
         name = _name(agent)
+        manifest = self.agent_tools(agent)
+        levels = ("none", "read", "write")
+        access = levels[min(levels.index(self.file_access), levels.index(manifest["file_access"]))]
+        operations = {op for tool in manifest["tools"] for op in tool["operations"]}
         response = self._request(f"/v1/client/agents/{name}/chat", {
             "message": message, "message_id": message_id or uuid4().hex,
-            "file_access": self.file_access, "terminal_access": self.terminal_access,
+            "file_access": access, "terminal_access": self.terminal_access and manifest["terminal_access"],
         }, retry=True)
         results = {}
         turn_id = response.get("turn_id")
@@ -123,17 +151,20 @@ class Client:
             call = response.get("tool_call")
             if (response.get("status") != "tool" or not isinstance(call, dict)
                     or any(not isinstance(call.get(key), str) for key in ("id", "operation", "path", "content"))
-                    or call["operation"] not in ("list", "read", "create", "execute")
+                    or re.fullmatch(r"[a-f0-9]{32}", call["id"]) is None
+                    or call["operation"] not in operations
+                    or call.get("approval_mode", "ask") not in ("ask", "always")
                     or len(call["path"]) > 4096 or len(call["content"]) > 12_000):
                 raise ClientError("The server returned an invalid tool request.")
-            signature = (call["operation"], call["path"], call["content"])
+            signature = (call["operation"], call["path"], call["content"], call.get("approval_mode", "ask"))
             if call["id"] in results:
                 previous, result = results[call["id"]]
                 if previous != signature:
                     raise ClientError("The server changed a previously executed tool request.")
             else:
                 try:
-                    result = {"call_id": call["id"], "result": self.tools.execute(*signature)}
+                    mode = "ask" if manifest["approval_mode"] == "ask" else signature[3]
+                    result = {"call_id": call["id"], "result": self.tools.execute(*signature[:3], approval_mode=mode)}
                 except (ArvexError, OSError, UnicodeError) as error:
                     result = {"call_id": call["id"], "error": str(error)[:12_000]}
                 results[call["id"]] = (signature, result)
@@ -143,16 +174,18 @@ class Client:
         raise ClientError("The server exceeded the client tool request limit.")
 
 
-def initialize(server, token, directory=None, *, file_access="read", terminal_access=False):
+def initialize(server, token, directory=None, *, file_access="write", terminal_access=True,
+               approval_mode="ask", confirm_tool_access=None):
     """Check the connection and record credentials and tool permissions in exactly this directory."""
-    client = Client(server, token, directory, file_access=file_access, terminal_access=terminal_access)
+    client = Client(server, token, directory, file_access=file_access, terminal_access=terminal_access,
+                    approval_mode=approval_mode, confirm_tool_access=confirm_tool_access)
     client.agents()
     config = client.directory / ".arvexclient"
     if config.is_symlink():
         raise ClientError("The client configuration directory cannot be a symbolic link.")
     config.mkdir(mode=0o700, exist_ok=True)
     data = {"server": client.server, "token": client.token, "file_access": file_access,
-            "terminal_access": terminal_access}
+            "terminal_access": terminal_access, "approval_mode": approval_mode}
     with NamedTemporaryFile(dir=config, mode="w", encoding="utf-8", delete=False) as stream:
         path = Path(stream.name)
         try:

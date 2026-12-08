@@ -9,12 +9,20 @@ import subprocess
 import time
 
 from ..errors import ArvexError
+from .permissions import ApprovalRequest, command_warning, validate_approval_mode
 
 
 OUTPUT_LIMIT = 12_000
 
 
-def run_command(project, command, cwd=".", timeout=30):
+class TerminalApprovalRequired(ArvexError):
+    def __init__(self, request):
+        super().__init__(request.message + "\nCommand denied; explicit confirmation was not provided.")
+        self.request = request
+
+
+def run_command(project, command, cwd=".", timeout=30, *, confirm=None, approval_mode="ask"):
+    validate_approval_mode(approval_mode)
     if not isinstance(command, str) or not command.strip() or len(command) > 12_000 or "\x00" in command:
         raise ArvexError("Provide a shell command of 1–12,000 characters.")
     if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or not 0 < timeout <= 120:
@@ -23,8 +31,13 @@ def run_command(project, command, cwd=".", timeout=30):
     if not isinstance(cwd, str) or "\x00" in cwd:
         raise ArvexError("Provide a valid working directory.")
     directory = (project / cwd).resolve(strict=True)
-    if not directory.is_relative_to(project) or not directory.is_dir():
-        raise ArvexError("The command working directory must be inside the project.")
+    if not directory.is_dir():
+        raise ArvexError("The command working directory must be a directory.")
+    warning = command_warning(command)
+    request = ApprovalRequest("execute", directory, command,
+                              "Terminal commands require explicit confirmation.", warning)
+    if (approval_mode != "always" or warning is not None) and (confirm is None or confirm(request) is not True):
+        raise TerminalApprovalRequired(request)
     # Commands intentionally run with the host user's permissions, not in a sandbox.
     with subprocess.Popen(command, shell=True, cwd=directory, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True) as process:

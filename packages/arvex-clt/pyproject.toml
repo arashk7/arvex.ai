@@ -5,13 +5,14 @@ build-backend = "hatchling.build"
 [project]
 name = "arvex-clt"
 version = "0.6.0"
-description = "An HTTP client for Arvex agents with direct local file and terminal tools"
+description = "Remote Arvex agents working in your local project with user-approved file and terminal tools"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
 arvex-clt = "arvex_clt.cli:main"
+arvex-client = "arvex_clt.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/arvex_clt"]

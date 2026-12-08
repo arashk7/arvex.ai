@@ -1,5 +1,13 @@
 # Versions
 
+## 0.7.0
+
+- Discover server-enabled tools automatically and execute them in the client's initialized project.
+- Share file and terminal executors and permission checks between local agents and standalone clients.
+- Require per-operation verification for writes, outside access, and terminal commands by default.
+- Warn and require confirmation for potentially hazardous shell commands even in always-allow mode.
+- Add file editing, deletion, directory creation, browser approvals, and the `arvex-client` command alias.
+
 ## 0.6.0
 
 - Store agents in the current project's `agents/NAME/` directory.

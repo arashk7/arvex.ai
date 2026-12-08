@@ -12,7 +12,7 @@ class MemoryTests(unittest.TestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.project = Path(temporary.name).resolve()
-        self.agent = create_agent("aras", self.project, config_dir=self.project / "config")
+        self.agent = create_agent("aras", self.project, config_dir=self.project / "config", file_access="none")
 
     def seed_transcript(self, turns):
         # Create history in the original schema, before memory tables exist.

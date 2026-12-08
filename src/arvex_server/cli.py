@@ -11,6 +11,7 @@ from . import ArvexError, create_agent, load_agent, setup
 from .agent import agent_names, is_agent_directory
 from .channels import register_commands
 from .tools.file_manager import FILE_ACCESS
+from arvex_clt.tools.permissions import console_approval
 
 
 def choose_agent():
@@ -38,10 +39,7 @@ def print_history(agent):
 
 
 def local_chat(agent, args):
-    def confirm(operation, path):
-        return input(f"Allow {operation} outside the project at {str(path)!r}? [y/N] ").strip().lower() == "y"
-
-    with agent.chat_session(demo=args.demo, confirm_file_access=confirm if sys.stdin.isatty() else None) as chat:
+    with agent.chat_session(demo=args.demo, confirm_tool_access=console_approval) as chat:
         if args.message is not None:
             print(chat(args.message))
             return
@@ -94,7 +92,8 @@ def main(argv=None):
     create.add_argument("--config-dir")
     create.add_argument("--model")
     create.add_argument("--instructions", default=argparse.SUPPRESS)
-    create.add_argument("--file-access", choices=FILE_ACCESS, default="none")
+    create.add_argument("--file-access", choices=FILE_ACCESS, default="write")
+    create.add_argument("--approval-mode", choices=("ask", "always"), default="ask")
     config = commands.add_parser("config", help="View and edit an agent in the current project")
     config.add_argument("name", nargs="?", help="Agent name; optional when exactly one exists here")
     config.add_argument("--show", action="store_true", help="Display settings without interactive editing")
@@ -104,6 +103,7 @@ def main(argv=None):
     config.add_argument("--instructions")
     config.add_argument("--config-dir", help="Shared settings and credentials directory")
     config.add_argument("--file-access", choices=FILE_ACCESS, help="Configure filesystem tools: none/read/write")
+    config.add_argument("--approval-mode", choices=("ask", "always"), help="Approve protected operations per call or always")
     config.add_argument("--tools", nargs="*", choices=("filesystem", "terminal"),
                         help="Connect these MCP servers; no names disconnects all. Terminal runs host shell commands")
     config.add_argument("--skills", nargs="*", help="Enable local skill names; pass no names to disable all")
@@ -145,7 +145,7 @@ def main(argv=None):
         elif args.command == "create-agent":
             options = {"instructions": args.instructions} if hasattr(args, "instructions") else {}
             agent = create_agent(args.name, config_dir=args.config_dir, model=args.model,
-                                 file_access=args.file_access, **options)
+                                 file_access=args.file_access, approval_mode=args.approval_mode, **options)
             print(agent.path)
         elif args.command == "agents":
             for name in agent_names():
