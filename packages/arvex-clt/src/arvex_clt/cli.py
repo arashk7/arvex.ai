@@ -25,6 +25,7 @@ def main(argv=None):
     commands.add_parser("agents", help="List remote agents")
     history = commands.add_parser("history", help="Show an agent's history")
     history.add_argument("agent")
+    history.add_argument("--clear", action="store_true", help="Clear the agent's shared chat history, keeping saved memory")
     chat = commands.add_parser("chat", help="Chat with a remote agent using this directory's tools")
     chat.add_argument("agent")
     chat.add_argument("--message", "-m")
@@ -44,7 +45,11 @@ def main(argv=None):
         if args.command == "agents":
             print("\n".join(client.agents()))
         elif args.command == "history":
-            print(json.dumps(client.history(args.agent), ensure_ascii=False, indent=2))
+            if args.clear:
+                client.clear_history(args.agent)
+                print(f"Cleared chat history for {args.agent}. Saved memory is kept.")
+            else:
+                print(json.dumps(client.history(args.agent), ensure_ascii=False, indent=2))
         elif args.message is not None:
             print(client.chat(args.agent, args.message))
         else:

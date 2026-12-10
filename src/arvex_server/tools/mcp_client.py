@@ -1,176 +1,154 @@
-"""Managed stdio MCP connections for a synchronous agent chat session."""
+"""Arvex-only client connections to user-configured external MCP services."""
 
-import asyncio
-from concurrent.futures import Future
 from contextlib import ExitStack, suppress
-from queue import Queue
-import sys
+import json
+from urllib.parse import urlparse
 
 from anyio import Event
 from anyio.from_thread import start_blocking_portal
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
-from mcp.types import ElicitResult
-from arvex_clt.tools.permissions import ApprovalRequest, command_warning
+from arvex_clt.tools.permissions import ApprovalRequest
 
 from ..settings import ArvexError, read_json
-from .file_manager import FILE_TOOLS, absolute_file_path
+from .plugins import PluginServices
 
 
-class FileMCPClient:
-    server = "filesystem"
-    operations = FILE_TOOLS
+def validate_mcp_servers(servers):
+    if not isinstance(servers, dict):
+        raise ArvexError("mcp_servers must be an object keyed by service name.")
+    for name, config in servers.items():
+        if not isinstance(name, str) or not name or '/' in name or not isinstance(config, dict):
+            raise ArvexError("Each MCP service needs a name without slashes and a connection object.")
+        transport = config.get("transport", "stdio")
+        allowed = {"transport", "command", "args", "cwd"} if transport == "stdio" else {"transport", "url"}
+        if config.keys() - allowed:
+            raise ArvexError(f"Unknown connection settings for MCP service {name}.")
+        if transport == "stdio":
+            if not isinstance(config.get("command"), str) or not config["command"].strip():
+                raise ArvexError(f"MCP service {name} needs a command.")
+            if not isinstance(config.get("args", []), list) or any(not isinstance(arg, str) for arg in config.get("args", [])):
+                raise ArvexError("MCP args must be a list of strings.")
+            if "cwd" in config and (not isinstance(config["cwd"], str) or not config["cwd"].strip()):
+                raise ArvexError("MCP cwd must be a nonempty directory path.")
+        elif transport == "http":
+            if not isinstance(config.get("url"), str) or urlparse(config["url"]).scheme not in ("http", "https") or not urlparse(config["url"]).netloc:
+                raise ArvexError(f"MCP service {name} needs an HTTP or HTTPS URL.")
+        else:
+            raise ArvexError("MCP transport must be stdio or http.")
+    return servers
 
-    def __init__(self, agent, confirm=None):
-        self._agent = agent.name
-        self._project = agent.project
-        self._confirm = confirm
-        self._connection = ExitStack()
-        self._client = None
-        self._requests = None
 
-    def close(self):
-        try:
-            # A disconnection can also fail shutdown after the tool call reports it.
-            with suppress(Exception):
-                self._connection.close()
-        finally:
-            self._client = None
-            self._requests = None
+class MCPConnection:
+    def __init__(self, name, config, project):
+        self.name, self.config, self.project = name, config, project
+        self.stack = ExitStack()
+        self.client = None
+        self.tools = {}
 
     async def _connect(self, *, task_status):
-        server = StdioServerParameters(
-            command=sys.executable,
-            args=["-P", "-m", "arvex_server", "mcp", self.server, "--agent", self._agent],
-            cwd=self._project,
-        )
-        async with Client(server, mode="legacy", read_timeout_seconds=660,
-                          elicitation_callback=self._approval if self._confirm is not None else None) as client:
+        config = self.config
+        server = config["url"] if config.get("transport") == "http" else StdioServerParameters(
+            command=config["command"], args=config.get("args", []),
+            cwd=str(self.project / config.get("cwd", ".")))
+        async with Client(server, mode="legacy", read_timeout_seconds=120) as client:
             stop = Event()
             task_status.started((client, stop))
             await stop.wait()
 
-    def _start(self):
-        with ExitStack() as stack:
-            portal = stack.enter_context(start_blocking_portal())
-            task, (client, stop) = portal.start_task(self._connect)
-            stack.callback(task.result)
-            stack.callback(portal.call, stop.set)
-            self._connection = stack.pop_all()
-        self._portal, self._client = portal, client
-
     def start(self):
-        if self._client is None:
-            try:
-                self._start()
-                self._portal.call(self._client.list_tools)
-            except Exception as error:
-                self.close()
-                raise ArvexError(f"Could not initialize the {self.server} MCP server.") from error
-
-    async def _approval(self, context, params):
-        requests = self._requests
-        if requests is None or params.mode != "form":
-            return ElicitResult(action="decline")
-        response = Future()
-        requests.put((response, params.message))
-        approved = await asyncio.wrap_future(response)
-        if approved:
-            return ElicitResult(action="accept", content={"approved": True})
-        return ElicitResult(action="decline")
-
-    def execute(self, operation, path, content):
+        if self.client is not None:
+            return
         try:
-            if self._client is None:
-                self._start()
-            return self._call(operation, path, content)
+            with ExitStack() as stack:
+                portal = stack.enter_context(start_blocking_portal())
+                task, (client, stop) = portal.start_task(self._connect)
+                stack.callback(task.result)
+                stack.callback(portal.call, stop.set)
+                self.stack = stack.pop_all()
+            self.portal, self.client = portal, client
+            cursor = None
+            while True:
+                listing = portal.call(lambda: client.list_tools(cursor=cursor))
+                for tool in listing.tools:
+                    self.tools[tool.name] = tool.model_dump(by_alias=True, exclude_none=True)
+                cursor = listing.next_cursor
+                if not cursor:
+                    break
+        except Exception as error:
+            self.close()
+            raise ArvexError(f"Could not initialize MCP service {self.name}.") from error
+
+    def call(self, tool, arguments):
+        if tool not in self.tools:
+            raise ArvexError(f"Unknown tool {tool!r} on MCP service {self.name}.")
+        try:
+            reply = self.portal.call(self.client.call_tool, tool, arguments)
+            if reply.is_error:
+                raise ArvexError("; ".join(block.text for block in reply.content if block.type == "text"))
+            return reply.model_dump(by_alias=True, exclude_none=True)
         except ArvexError:
             raise
         except Exception as error:
-            self.close()
-            raise ArvexError(f"Could not communicate with the {self.server} MCP server.") from error
+            raise ArvexError(f"MCP service {self.name} failed to execute {tool}.") from error
 
-    def _arguments(self, operation, path, content):
-        arguments = {"path": path}
-        if operation in ("create", "edit"):
-            arguments["content"] = content
-        return arguments
-
-    def _approval_request(self, operation, path, content, message):
-        return ApprovalRequest(operation, absolute_file_path(self._project, path), content, message)
-
-    def _call(self, operation, path, content):
-        arguments = self._arguments(operation, path, content)
-        requests = Queue()
-        self._requests = requests
-        call = self._portal.start_task_soon(self._client.call_tool, self.operations[operation], arguments)
-        call.add_done_callback(lambda _: requests.put(None))
-        try:
-            while (request := requests.get()) is not None:
-                response, message = request
-                if response.set_running_or_notify_cancel():
-                    approved = False
-                    try:
-                        approved = self._confirm(self._approval_request(operation, path, content, message)) is True
-                    finally:
-                        response.set_result(approved)
-            reply = call.result()
-        finally:
-            self._requests = None
-            call.cancel()
-
-        if reply.is_error:
-            message = next((block.text for block in reply.content if block.type == "text"),
-                           f"The {self.server} MCP tool failed.")
-            raise ArvexError(message)
-        if reply.structured_content is None or "result" not in reply.structured_content:
-            raise ArvexError(f"The {self.server} MCP tool returned an invalid result.")
-        return reply.structured_content["result"]
-
-
-class TerminalMCPClient(FileMCPClient):
-    server = "terminal"
-    operations = {"execute": "run_command"}
-
-    def _arguments(self, operation, path, content):
-        return {"command": content, "cwd": path or "."}
-
-    def _approval_request(self, operation, path, content, message):
-        return ApprovalRequest(operation, (self._project / (path or ".")).resolve(strict=True), content,
-                               "Terminal commands require explicit confirmation.", command_warning(content))
-
-
-def connected_tools(data):
-    """Resolve legacy file permissions and explicit terminal access to MCP servers."""
-    from .file_manager import validate_file_access
-
-    access = data.get("file_access", "none")
-    validate_file_access(access)
-    terminal = data.get("terminal_access", False)
-    if not isinstance(terminal, bool):
-        raise ArvexError("terminal_access must be a boolean.")
-    return (["filesystem"] if access != "none" else []) + (["terminal"] if terminal else [])
+    def close(self):
+        with suppress(Exception):
+            self.stack.close()
+        self.client = None
+        self.tools = {}
 
 
 class ToolConnections:
+    """Compose local plugin services with optional external MCP client connections."""
     def __init__(self, agent, confirm=None):
-        self.agent = agent
-        self.clients = {"filesystem": FileMCPClient(agent, confirm), "terminal": TerminalMCPClient(agent, confirm)}
+        self.agent, self.confirm = agent, confirm
+        self.cancelled = False
+        self.plugins = PluginServices(agent, confirm)
+        self.clients = {}
 
     def start(self):
+        servers = validate_mcp_servers(read_json(self.agent.path / "agent.json").get("mcp_servers", {}))
         try:
-            for name in connected_tools(read_json(self.agent.path / "agent.json")):
-                self.clients[name].start()
+            for name, config in servers.items():
+                client = self.clients.setdefault(name, MCPConnection(name, config, self.agent.project))
+                client.start()
         except BaseException:
             self.close()
             raise
 
+    def catalog(self):
+        return {f"{name}/{tool}": definition for name, client in self.clients.items()
+                for tool, definition in client.tools.items()}
+
+    def call_mcp(self, target, content):
+        if self.cancelled:
+            raise ArvexError("The agent session was cancelled.")
+        current = validate_mcp_servers(read_json(self.agent.path / "agent.json").get("mcp_servers", {}))
+        name, _, tool = target.partition("/")
+        client = self.clients.get(name)
+        if client is None or current.get(name) != client.config or tool not in client.tools:
+            raise ArvexError("This MCP tool is unavailable. Reopen the agent session after changing connections.")
+        try:
+            arguments = json.loads(content)
+        except ValueError:
+            raise ArvexError("MCP arguments must be a JSON object.") from None
+        if not isinstance(arguments, dict):
+            raise ArvexError("MCP arguments must be a JSON object.")
+        mode = read_json(self.agent.path / "agent.json").get("approval_mode", "ask")
+        if mode != "always":
+            request = ApprovalRequest("mcp", self.agent.project, content,
+                                      f"Call external MCP tool {target} with arguments {content}?")
+            if self.confirm is None or self.confirm(request) is not True:
+                raise ArvexError("External MCP tool access requires explicit confirmation.")
+        return client.call(tool, arguments)
+
+    def execute(self, operation, path, content):
+        if self.cancelled:
+            raise ArvexError("The agent session was cancelled.")
+        return self.plugins.execute(operation, path, content)
+
     def close(self):
         for client in reversed(list(self.clients.values())):
             client.close()
-
-    def execute(self, operation, path, content):
-        name = "terminal" if operation == "execute" else "filesystem"
-        if name not in connected_tools(read_json(self.agent.path / "agent.json")):
-            raise ArvexError(f"The {name} tool is disabled for this agent.")
-        return self.clients[name].execute(operation, path, content)
+        self.clients.clear()

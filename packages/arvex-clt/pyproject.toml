@@ -12,7 +12,6 @@ dependencies = []
 
 [project.scripts]
 arvex-clt = "arvex_clt.cli:main"
-arvex-client = "arvex_clt.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/arvex_clt"]

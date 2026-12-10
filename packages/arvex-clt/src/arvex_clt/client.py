@@ -72,10 +72,10 @@ class Client:
                    file_access=data.get("file_access", "write"), terminal_access=data.get("terminal_access", True),
                    approval_mode=data.get("approval_mode", "ask"), confirm_tool_access=confirm_tool_access)
 
-    def _request(self, path, body=None, *, retry=False):
+    def _request(self, path, body=None, *, retry=False, method=None):
         encoded = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
         for attempt in range(3 if retry else 1):
-            request = Request(self.server + path, data=encoded,
+            request = Request(self.server + path, data=encoded, method=method,
                               headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
             try:
                 with self.opener.open(request, timeout=300) as response:
@@ -107,6 +107,10 @@ class Client:
 
     def history(self, agent):
         return self._request(f"/v1/client/agents/{_name(agent)}/history")["messages"]
+
+    def clear_history(self, agent):
+        """Clear the agent's shared transcript while retaining its saved memory."""
+        return self._request(f"/v1/client/agents/{_name(agent)}/history", method="DELETE")
 
     def agent_tools(self, agent):
         """Obtain portable tool definitions; execute only supported local implementations."""
@@ -145,7 +149,7 @@ class Client:
         turn_id = response.get("turn_id")
         if not isinstance(turn_id, str) or re.fullmatch(r"[a-f0-9]{32}", turn_id) is None:
             raise ClientError("The server returned an invalid turn ID.")
-        for _ in range(12):
+        for _ in range(160):
             if response.get("status") == "final" and isinstance(response.get("answer"), str):
                 return response["answer"]
             call = response.get("tool_call")
@@ -156,7 +160,9 @@ class Client:
                     or call.get("approval_mode", "ask") not in ("ask", "always")
                     or len(call["path"]) > 4096 or len(call["content"]) > 12_000):
                 raise ClientError("The server returned an invalid tool request.")
-            signature = (call["operation"], call["path"], call["content"], call.get("approval_mode", "ask"))
+            scope = call.get("scope")
+            signature = (call["operation"], call["path"], call["content"], call.get("approval_mode", "ask"),
+                         json.dumps(scope, sort_keys=True))
             if call["id"] in results:
                 previous, result = results[call["id"]]
                 if previous != signature:
@@ -164,7 +170,7 @@ class Client:
             else:
                 try:
                     mode = "ask" if manifest["approval_mode"] == "ask" else signature[3]
-                    result = {"call_id": call["id"], "result": self.tools.execute(*signature[:3], approval_mode=mode)}
+                    result = {"call_id": call["id"], "result": self.tools.execute(*signature[:3], approval_mode=mode, scope=scope)}
                 except (ArvexError, OSError, UnicodeError) as error:
                     result = {"call_id": call["id"], "error": str(error)[:12_000]}
                 results[call["id"]] = (signature, result)

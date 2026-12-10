@@ -1,5 +1,17 @@
 # Versions
 
+## 0.8.0
+
+- Explore agents and subagents in the Live Constellation with movable workbench windows and light and dark themes.
+- Configure the project’s LLM connection and assign account-specific Fast, Balanced, and Advanced models.
+- Save task plans across turns and track live activity in the workbench and CLI.
+- Delegate tasks to parallel subagents with scoped file access, and message, cancel, or verify them from the workbench.
+- Edit Markdown skills in the workbench and load their full instructions on demand.
+- Clear shared chat history from the workbench, CLI, or API while preserving saved memory.
+- Share local filesystem and terminal plugins between `arvex` and `arvex-clt`, replacing the bundled MCP servers.
+- Connect agents to external MCP services over stdio or HTTP.
+- Remove the `arvex-client` alias and the `--demo` CLI flag.
+
 ## 0.7.0
 
 - Discover server-enabled tools automatically and execute them in the client's initialized project.

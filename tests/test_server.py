@@ -17,7 +17,7 @@ from arvex_clt import ArvexError as ClientArvexError, Client
 from arvex_server import ArvexError, create_agent, load_agent
 from arvex_server.configuration import update_configuration
 from arvex_server.server import AgentRuntime, project_client
-from arvex_server.tools.mcp_client import FileMCPClient
+from arvex_server.tools.mcp_client import MCPConnection
 
 
 class ServerTests(unittest.TestCase):
@@ -46,7 +46,7 @@ class ServerTests(unittest.TestCase):
     def start(self, *args, gui=False):
         folder = ".arvex-gui" if gui else ".arvex-server"
         state_path = self.project / folder / "server.json"
-        process = subprocess.Popen([sys.executable, "-m", "arvex", *args, "--demo"],
+        process = subprocess.Popen([sys.executable, str(Path(__file__).with_name("cli_fixture.py")), *args],
                                    cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.interrupt, process)
@@ -112,7 +112,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.request("/v1/agents/aras/chat", body), (status, response))
         self.assertEqual(self.request("/v1/agents/aras/history")[1]["messages"], load_agent("aras", self.project).history())
         self.assertEqual(len(self.agent.history()), 2)
-        duplicate = self.cli("--server", "--demo", check=False)
+        duplicate = self.cli("--server", check=False)
         self.assertEqual(duplicate.returncode, 1)
         self.assertIn("already running", duplicate.stderr)
         stdout, stderr = self.interrupt(process)
@@ -224,7 +224,7 @@ class ServerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("--host requires --server", result.stderr)
 
-    def test_runtime_keeps_mcp_session_and_reloads_config(self):
+    def test_runtime_uses_local_plugins_without_mcp_and_reloads_config(self):
         update_configuration(self.agent, tools=["filesystem", "terminal"])
         (self.project / "notes.txt").write_text("hello", encoding="utf-8")
         provider = Mock()
@@ -238,21 +238,25 @@ class ServerTests(unittest.TestCase):
         runtime = AgentRuntime(self.agent, demo=False)
         self.addCleanup(runtime.close)
         with patch.object(type(self.agent), "_provider", return_value=provider), \
-                patch.object(FileMCPClient, "_start", autospec=True, side_effect=FileMCPClient._start) as start:
+                patch.object(MCPConnection, "start") as start:
             runtime.initialize()
-            self.assertEqual(start.call_count, 2)
+            self.assertEqual(start.call_count, 0)
             self.assertEqual(runtime.message("one", None), "one")
             self.assertIn("hello", provider.step.call_args.args[1][-1]["content"])
             self.assertEqual(runtime.message("two", None), "two")
             self.assertIn("hello", provider.step.call_args.args[1][-1]["content"])
-            self.assertEqual(start.call_count, 2)
+            self.assertEqual(start.call_count, 0)
             updated = update_configuration(self.agent, instructions="New instructions")
             self.assertEqual(runtime.message("three", None), "three")
-            self.assertEqual(start.call_count, 4)
+            self.assertEqual(start.call_count, 0)
             self.assertEqual(runtime.settings["instructions"], updated.instructions)
 
+    def test_demo_flag_is_rejected(self):
+        for args in (("--demo",), ("gui", "--demo")):
+            self.assertEqual(self.cli(*args, check=False).returncode, 2)
+
     def test_removed_command_names_are_rejected(self):
-        for command in ("create", "configure", "start", "stop", "gui-stop"):
+        for command in ("create", "configure", "start", "stop", "gui-stop", "mcp"):
             with self.subTest(command=command):
                 result = self.cli(command, check=False)
                 self.assertEqual(result.returncode, 2)

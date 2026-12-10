@@ -1,4 +1,4 @@
-"""Bound the chat context and retrieve older passages from the saved transcript."""
+"""Bound chat context and retain searchable memories independently of the transcript."""
 
 from collections import Counter
 from hashlib import blake2b
@@ -40,9 +40,26 @@ def _initialize(db):
         id INTEGER PRIMARY KEY CHECK (id = 1), archived_through INTEGER NOT NULL, recap TEXT NOT NULL
     )""")
     db.execute("""CREATE TABLE IF NOT EXISTS memory_passages (
-        id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
-        role TEXT NOT NULL, start INTEGER NOT NULL, size INTEGER NOT NULL
+        id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL,
+        role TEXT NOT NULL, start INTEGER NOT NULL, size INTEGER NOT NULL,
+        text TEXT NOT NULL, paired_context TEXT NOT NULL
     )""")
+    if "text" not in {row[1] for row in db.execute("PRAGMA table_info(memory_passages)")}:
+        # Older indexes stored offsets into turns. Snapshot those excerpts before
+        # allowing transcript deletion; keep row IDs so FTS/vector indexes remain valid.
+        db.execute("""CREATE TABLE memory_passages_new (
+            id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL,
+            role TEXT NOT NULL, start INTEGER NOT NULL, size INTEGER NOT NULL,
+            text TEXT NOT NULL, paired_context TEXT NOT NULL
+        )""")
+        rows = db.execute("""SELECT p.id, p.turn_id, p.role, p.start, p.size, t.message, t.answer
+            FROM memory_passages p JOIN turns t ON t.id = p.turn_id""")
+        for row, turn, role, start, size, message, answer in rows:
+            source, paired = (message, answer) if role == "user" else (answer, message)
+            db.execute("INSERT INTO memory_passages_new VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (row, turn, role, start, size, source[start:start + size], _excerpt(paired.strip(), 320)))
+        db.execute("DROP TABLE memory_passages")
+        db.execute("ALTER TABLE memory_passages_new RENAME TO memory_passages")
     try:
         db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
             USING fts5(text, content='', tokenize='unicode61 remove_diacritics 2')""")
@@ -86,8 +103,10 @@ def _archive(db, previous, cutoff):
                 passage = text[start:start + _PASSAGE_CHARS]
                 words = _words(passage)
                 if words:
-                    row = db.execute("INSERT INTO memory_passages(turn_id, role, start, size) VALUES (?, ?, ?, ?)",
-                                     (turn_id, role, start, len(passage))).lastrowid
+                    paired = answer if role == "user" else message
+                    row = db.execute("""INSERT INTO memory_passages(turn_id, role, start, size, text, paired_context)
+                        VALUES (?, ?, ?, ?, ?, ?)""",
+                                     (turn_id, role, start, len(passage), passage, _excerpt(paired.strip(), 320))).lastrowid
                     db.execute("INSERT INTO memory_fts(rowid, text) VALUES (?, ?)",
                                (row, normalize("NFKC", passage).casefold()))
                     if (vector := _vector(words)) is not None:
@@ -118,21 +137,19 @@ def _recall(db, query):
     per_turn = Counter()
     seen = set()
     for row, _ in scores.most_common():
-        turn, role, start, size = db.execute(
-            "SELECT turn_id, role, start, size FROM memory_passages WHERE id = ?", (row,)
+        turn, role, text, paired = db.execute(
+            "SELECT turn_id, role, text, paired_context FROM memory_passages WHERE id = ?", (row,)
         ).fetchone()
         if per_turn[turn] >= 2:
             continue
-        message, answer = db.execute("SELECT message, answer FROM turns WHERE id = ?", (turn,)).fetchone()
-        source, paired = (message, answer) if role == "user" else (answer, message)
-        text = source[start:start + size].strip()
+        text = text.strip()
         if text in seen:
             continue
         seen.add(text)
         passage = {"turn": turn, "role": role, "text": text}
         if not per_turn[turn] and paired.strip() != text:
             paired_role = "assistant" if role == "user" else "user"
-            passage[paired_role + "_context"] = _excerpt(paired.strip(), 320)
+            passage[paired_role + "_context"] = paired
         passages.append(passage)
         per_turn[turn] += 1
         if len(passages) >= _RECALL_LIMIT:
@@ -209,3 +226,31 @@ def chat_context(db, query, *, summary_provider):
     passages = _recall(db, query) if previous else []
     memory = {"recap": recap, "passages": passages} if recap or passages else None
     return list(reversed(recent)), memory
+
+
+def clear_history(db):
+    """Retain searchable memory, then delete transcript and retry receipts atomically."""
+    _initialize(db)
+    previous, recap = db.execute("SELECT archived_through, recap FROM memory_state WHERE id = 1").fetchone() or (0, "")
+    latest = db.execute("SELECT COALESCE(MAX(id), 0) FROM turns").fetchone()[0]
+    if latest > previous:
+        _archive(db, previous, latest)
+        recap = _compact(db, previous, latest, recap, provider=None)
+        previous = latest
+    db.execute("INSERT OR REPLACE INTO memory_state(id, archived_through, recap) VALUES (1, ?, ?)", (previous, recap))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_receipts'").fetchone():
+        db.execute("DELETE FROM message_receipts")
+    removed = db.execute("DELETE FROM turns").rowcount
+    db.execute("""CREATE TABLE IF NOT EXISTS history_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL
+    )""")
+    db.execute("INSERT INTO history_state VALUES (1, 1) ON CONFLICT(id) DO UPDATE SET revision = revision + 1")
+    return removed
+
+
+def next_turn_id(db):
+    """Keep memory identifiers unique even after the transcript has been cleared."""
+    return db.execute("""SELECT MAX(
+        COALESCE((SELECT MAX(id) FROM turns), 0),
+        COALESCE((SELECT archived_through FROM memory_state WHERE id = 1), 0)
+    ) + 1""").fetchone()[0]

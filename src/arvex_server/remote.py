@@ -2,7 +2,7 @@
 
 from hashlib import sha256
 import json
-from threading import Condition
+from threading import Condition, Lock
 import time
 from uuid import uuid4
 
@@ -26,6 +26,7 @@ class RemoteTurn:
         self.message, self.message_id = message, message_id
         self.file_access, self.terminal_access = file_access, terminal_access
         self.condition = Condition()
+        self.tool_lock = Lock()
         self.pending = None
         self.reply = None
         self.completed_calls = {}
@@ -64,6 +65,16 @@ class RemoteTurn:
                 "approval_mode": data.get("approval_mode", "ask")}
 
     def execute(self, operation, path, content):
+        with self.tool_lock:
+            return self._execute(operation, path, content)
+
+    def execute_scoped(self, operation, path, content, scope, *, cancelled=None):
+        if operation == "execute":
+            raise ArvexError("Subagents cannot execute terminal commands.")
+        with self.tool_lock:
+            return self._execute(operation, path, content, scope=scope, cancelled=cancelled)
+
+    def _execute(self, operation, path, content, scope=None, cancelled=None):
         permissions = self.permissions()
         if operation == "execute":
             allowed = permissions["terminal_access"]
@@ -76,15 +87,21 @@ class RemoteTurn:
                 raise ClientDisconnected("The client turn was cancelled.")
             self.pending = {"id": uuid4().hex, "operation": operation, "path": path, "content": content,
                             "approval_mode": permissions["approval_mode"]}
+            if scope is not None:
+                self.pending["scope"] = scope
             self.reply = None
             self.condition.notify_all()
             deadline = time.monotonic() + 600
             while self.reply is None and not self.cancelled:
+                if cancelled is not None and cancelled.is_set():
+                    self.pending = None
+                    self.condition.notify_all()
+                    raise ClientDisconnected("The subagent tool request was cancelled.")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.cancelled = True
                     raise ClientDisconnected("Timed out waiting for a client tool result.")
-                self.condition.wait(remaining)
+                self.condition.wait(min(remaining, 0.2) if cancelled is not None else remaining)
             if self.cancelled:
                 raise ClientDisconnected("The client turn was cancelled.")
             reply = self.reply

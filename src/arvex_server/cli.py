@@ -11,6 +11,7 @@ from . import ArvexError, create_agent, load_agent, setup
 from .agent import agent_names, is_agent_directory
 from .channels import register_commands
 from .tools.file_manager import FILE_ACCESS
+from .models import MODEL_TIERS
 from arvex_clt.tools.permissions import console_approval
 
 
@@ -39,7 +40,7 @@ def print_history(agent):
 
 
 def local_chat(agent, args):
-    with agent.chat_session(demo=args.demo, confirm_tool_access=console_approval) as chat:
+    with agent.chat_session(confirm_tool_access=console_approval) as chat:
         if args.message is not None:
             print(chat(args.message))
             return
@@ -65,8 +66,6 @@ def add_service_options(parser, default_port, *, inherit=False):
                         help="Bind address for --server (default: all network interfaces)")
     parser.add_argument("--port", type=int, default=argparse.SUPPRESS if inherit else None,
                         help=f"Listener port (default: first available from {default_port})")
-    parser.add_argument("--demo", action="store_true", default=argparse.SUPPRESS if inherit else False,
-                        help="Use the offline demo instead of a model API")
 
 
 def main(argv=None):
@@ -91,6 +90,7 @@ def main(argv=None):
     create.add_argument("name")
     create.add_argument("--config-dir")
     create.add_argument("--model")
+    create.add_argument("--model-tier", choices=MODEL_TIERS, help="Use a general model tier (default: balanced)")
     create.add_argument("--instructions", default=argparse.SUPPRESS)
     create.add_argument("--file-access", choices=FILE_ACCESS, default="write")
     create.add_argument("--approval-mode", choices=("ask", "always"), default="ask")
@@ -100,23 +100,23 @@ def main(argv=None):
     config.add_argument("--json", action="store_true", help="Display settings as JSON without prompting")
     config.add_argument("--rename", help="Rename the agent and its directory, keeping its memory")
     config.add_argument("--model", help="Select this agent's model for the configured provider")
+    config.add_argument("--model-tier", choices=MODEL_TIERS, help="Choose the fast, balanced, or advanced general model")
     config.add_argument("--instructions")
     config.add_argument("--config-dir", help="Shared settings and credentials directory")
     config.add_argument("--file-access", choices=FILE_ACCESS, help="Configure filesystem tools: none/read/write")
     config.add_argument("--approval-mode", choices=("ask", "always"), help="Approve protected operations per call or always")
     config.add_argument("--tools", nargs="*", choices=("filesystem", "terminal"),
-                        help="Connect these MCP servers; no names disconnects all. Terminal runs host shell commands")
+                        help="Enable these local plugins; no names disables all. Terminal runs host shell commands")
     config.add_argument("--skills", nargs="*", help="Enable local skill names; pass no names to disable all")
     config.add_argument("--active-channel", choices=("terminal", "telegram"))
+    config.add_argument("--planning", dest="planning_enabled", action=argparse.BooleanOptionalAction, default=None)
+    config.add_argument("--subagents", dest="subagents_enabled", action=argparse.BooleanOptionalAction, default=None)
+    config.add_argument("--subagent-access", choices=FILE_ACCESS)
+    config.add_argument("--max-subagents", type=int)
     commands.add_parser("agents", help="List agents in the current project")
     history = commands.add_parser("history", help="Read an agent's chat history")
     history.add_argument("name", nargs="?")
-    mcp = commands.add_parser("mcp", help="Serve local Model Context Protocol tools")
-    servers = mcp.add_subparsers(dest="server", required=True)
-    filesystem = servers.add_parser("filesystem", help="Serve the agent's file tools over stdio")
-    filesystem.add_argument("--agent", required=True)
-    terminal = servers.add_parser("terminal", help="Serve the agent's terminal tool over stdio")
-    terminal.add_argument("--agent", required=True)
+    history.add_argument("--clear", action="store_true", help="Clear chat history while keeping saved memory")
     gui = commands.add_parser("gui", help="Open the project workbench in a browser")
     add_service_options(gui, 9000, inherit=True)
     gui.add_argument("--no-browser", action="store_true", help="Print the address without opening the browser")
@@ -145,13 +145,26 @@ def main(argv=None):
         elif args.command == "create-agent":
             options = {"instructions": args.instructions} if hasattr(args, "instructions") else {}
             agent = create_agent(args.name, config_dir=args.config_dir, model=args.model,
+                                 model_tier=args.model_tier,
                                  file_access=args.file_access, approval_mode=args.approval_mode, **options)
             print(agent.path)
         elif args.command == "agents":
             for name in agent_names():
-                print(name)
+                from .workflow import WorkflowStore
+                store = WorkflowStore(load_agent(name))
+                state = store.snapshot()
+                label = state.get("activity") or state["status"]
+                print(f"{name} [{label}]")
+                for child in reversed(store.tasks()):
+                    label = child.get("activity") or child["status"]
+                    print(f"  {child['name']} [{label}] model={child['tier']} template={child['template']}")
         elif args.command == "history":
-            print_history(load_agent(args.name) if args.name else choose_agent())
+            agent = load_agent(args.name) if args.name else choose_agent()
+            if args.clear:
+                agent.clear_history()
+                print(f"Cleared chat history for {agent.name}. Saved memory is kept.")
+            else:
+                print_history(agent)
         elif args.command == "config":
             from .configuration import configure_command
 
@@ -164,33 +177,23 @@ def main(argv=None):
                 from .server import serve_project
 
                 output = sys.stderr if args.message is not None else sys.stdout
-                with serve_project(host=args.host, port=args.port, demo=args.demo, output=output):
+                with serve_project(host=args.host, port=args.port, output=output):
                     local_chat(agent, args)
             else:
                 local_chat(agent, args)
         elif args.command == "gui":
             from .server import serve_gui
 
-            serve_gui(host=args.host, port=args.port, demo=args.demo,
+            serve_gui(host=args.host, port=args.port, demo=False,
                       open_browser=not args.no_browser, network=args.serve_api)
-        elif args.command == "mcp":
-            if args.server == "terminal":
-                from .tools.terminal_mcp import serve
-            else:
-                from .tools.filesystem_mcp import serve
-
-            serve(load_agent(args.agent))
     except (ArvexError, OSError, sqlite3.Error) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        if args.command == "mcp":
-            return 130
         if args.command == "channel" and args.channel_action != "start":
             print("\nChannel setup cancelled.", file=sys.stderr)
             return 130
         print()
     except EOFError:
-        if args.command != "mcp":
-            print()
+        print()
     return 0

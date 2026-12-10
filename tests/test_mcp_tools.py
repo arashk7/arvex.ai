@@ -1,47 +1,40 @@
-import asyncio
 from contextlib import closing
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from mcp.client import Client
-from mcp.client.stdio import StdioServerParameters
-
 from arvex_server import ArvexError, create_agent
 from arvex_server.configuration import configuration, update_configuration
-from arvex_server.tools.mcp_client import FileMCPClient, TerminalMCPClient, ToolConnections
-from arvex_server.tools.terminal_mcp import OUTPUT_LIMIT, run_command
+from arvex_server.tools.mcp_client import MCPConnection, ToolConnections
+from arvex_server.tools.terminal import OUTPUT_LIMIT, run_command
 
 
-class MCPToolTests(unittest.TestCase):
+class PluginToolTests(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.project = Path(temporary.name).resolve()
         self.agent = create_agent("aras", self.project, config_dir=self.project / "config", file_access="none")
 
-    def test_config_lists_connected_servers_commands_and_permissions(self):
+    def test_config_lists_local_plugins_separately_from_external_services(self):
         self.agent = update_configuration(self.agent, tools=["filesystem", "terminal"])
         data = configuration(self.agent)
         self.assertEqual(data["tools"], ["filesystem", "terminal"])
-        self.assertEqual(data["mcp_servers"]["terminal"]["tools"], ["run_command"])
-        self.assertEqual(data["mcp_servers"]["filesystem"]["tools"], ["list_directory", "read_file"])
-        self.assertEqual(data["mcp_servers"]["terminal"]["cwd"], str(self.project))
+        self.assertEqual(data["mcp_servers"], {})
         self.agent = update_configuration(self.agent, file_access="write")
-        self.assertIn("write_file", configuration(self.agent)["mcp_servers"]["filesystem"]["tools"])
+        self.assertEqual(configuration(self.agent)["file_access"], "write")
         with self.assertRaisesRegex(ArvexError, "conflicts"):
             update_configuration(self.agent, tools=["terminal"], file_access="read")
         self.agent = update_configuration(self.agent, tools=[])
         self.assertEqual(configuration(self.agent)["mcp_servers"], {})
 
-    def test_session_initializes_both_servers_before_any_turn_and_reuses_them(self):
+    def test_session_uses_local_plugin_services_without_starting_mcp(self):
         self.agent = update_configuration(self.agent, tools=["filesystem", "terminal"])
         (self.project / "notes.txt").write_text("hello", encoding="utf-8")
-        with patch.object(FileMCPClient, "_start", autospec=True, side_effect=FileMCPClient._start) as start:
+        with patch.object(MCPConnection, "start") as start:
             with self.agent.chat_session():
-                self.assertEqual(start.call_count, 2)
+                start.assert_not_called()
         with closing(ToolConnections(self.agent, Mock(return_value=True))) as tools:
             tools.start()
             self.assertEqual(tools.execute("read", "notes.txt", ""), "hello")
@@ -105,16 +98,6 @@ class MCPToolTests(unittest.TestCase):
             tools.execute("execute", ".", "touch allowed.txt")
         self.assertTrue((self.project / "allowed.txt").exists())
 
-    def test_terminal_server_reloads_permission_on_every_request(self):
-        self.agent = update_configuration(self.agent, tools=["terminal"])
-        client = TerminalMCPClient(self.agent)
-        self.addCleanup(client.close)
-        client.start()
-        update_configuration(self.agent, tools=[])
-        with self.assertRaisesRegex(ArvexError, "disabled"):
-            client.execute("execute", ".", "touch should-not-exist")
-        self.assertFalse((self.project / "should-not-exist").exists())
-
     def run_command(self, *args, **kwargs):
         return run_command(*args, **kwargs, confirm=Mock(return_value=True))
 
@@ -136,24 +119,6 @@ class MCPToolTests(unittest.TestCase):
             with self.assertRaises(ArvexError):
                 self.run_command(self.project, "pwd", timeout=timeout)
 
-    def test_standalone_servers_work_without_an_agent_or_arvex_cli(self):
-        (self.project / "notes.txt").write_text("standalone", encoding="utf-8")
-
-        async def check():
-            for name, tool, arguments in (
-                ("filesystem", "read_file", {"path": "notes.txt"}),
-                ("terminal", "run_command", {"command": "printf standalone"}),
-            ):
-                server = StdioServerParameters(command=sys.executable,
-                    args=["-P", "-m", f"arvex_server.tools.{name}_mcp", "--project", str(self.project), "--approval-mode", "always"])
-                async with Client(server, mode="legacy", read_timeout_seconds=10) as client:
-                    listing = await client.list_tools()
-                    self.assertIn(tool, [entry.name for entry in listing.tools])
-                    reply = await client.call_tool(tool, arguments)
-                    self.assertFalse(reply.is_error)
-                    result = reply.structured_content["result"]
-                    self.assertEqual(result if name == "filesystem" else result["output"], "standalone")
-        asyncio.run(check())
 
 
 if __name__ == "__main__":

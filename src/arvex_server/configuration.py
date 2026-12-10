@@ -9,86 +9,42 @@ from filelock import FileLock, Timeout
 from .agent import agents_directory, is_agent_directory, load_agent, prepare_agent_templates, read_instructions, validate_name
 from .settings import ArvexError, config_directory, read_json, shared_settings, write_json, write_text
 from .tools.file_manager import validate_file_access
+from .models import MODEL_TIERS, model_tiers, selected_model, uses_custom_model
 from arvex_clt.tools.permissions import validate_approval_mode
-from .tools.mcp_client import connected_tools
-
-
-def available_skills(agent):
-    """Find local Markdown skills, including NAME/SKILL.md packages."""
-    root = agent.path / "skills"
-    if root.is_symlink():
-        raise ArvexError("The skills directory cannot be a symbolic link.")
-    result = {}
-    if root.is_dir():
-        for path in sorted(root.iterdir()):
-            if path.is_symlink():
-                continue
-            source = path / "SKILL.md" if path.is_dir() else path
-            if source.is_file() and not source.is_symlink() and source.suffix == ".md":
-                result[path.name] = source
-    template = agent.path / "skill.md"
-    if template.is_file() and not template.is_symlink():
-        result["skill.md"] = template
-    return dict(sorted(result.items()))
-
-
-def skill_instructions(agent):
-    selected = read_json(agent.path / "agent.json").get("skills", [])
-    if not isinstance(selected, list) or any(not isinstance(name, str) for name in selected):
-        raise ArvexError("The agent's skills must be a list of local skill names.")
-    available = available_skills(agent)
-    sections = []
-    for name in selected:
-        if name not in available:
-            raise ArvexError(f"Skill {name!r} is missing from {agent.path / 'skills'}.")
-        sections.append(f"\nSkill {name}:\n" + available[name].read_text(encoding="utf-8"))
-    return "".join(sections)
+from .tools.mcp_client import validate_mcp_servers
+from .tools.plugins import connected_tools
+from .skills import available_skills, skill_catalog, skill_instructions
 
 
 def configuration(agent):
     """Return agent settings and a credential-free description of effective settings."""
     data = read_json(agent.path / "agent.json")
     shared = shared_settings(agent.config_dir)
-    provider, model = "openai", data["model"]
-    source = "agent"
-    if shared.get("claude_profile"):
-        from .claude import DEFAULT_MODEL
-
-        provider = "claude"
-        model = shared.get("claude_model", DEFAULT_MODEL)
-        source = "shared"
-    elif account := shared.get("chatgpt_account"):
-        provider, model, source = "chatgpt", None, "shared"
-        try:
-            saved = read_json(agent.config_dir / "chatgpt.json")
-            model = saved.get("accounts", {}).get(account, {}).get("model")
-        except FileNotFoundError:
-            pass
-    if data.get("model_source") == "agent":
-        model, source = data["model"], "agent"
-    elif provider == "openai" and data.get("model_source") == "shared":
-        model, source = shared["model"], "shared"
+    provider = "claude" if shared.get("claude_profile") else "chatgpt" if shared.get("chatgpt_account") else "openai"
+    custom = uses_custom_model(data, shared)
+    source = "agent" if custom else "shared"
+    tiers = model_tiers(agent.config_dir, shared)
+    model = selected_model(agent.config_dir, data, shared)
     access = data.get("file_access", "none")
     return {**data, "approval_mode": data.get("approval_mode", "ask"),
             "name": agent.name, "instructions": read_instructions(agent.path, data),
             "config_dir": str(agent.config_dir), "file_access": access, "skills": data.get("skills", []),
             "active_channel": data.get("active_channel", "terminal"),
+            "planning_enabled": data.get("planning_enabled", False),
+            "subagents_enabled": data.get("subagents_enabled", True),
+            "subagent_access": data.get("subagent_access", "read"),
+            "max_subagents": data.get("max_subagents", 3),
             "tools": connected_tools(data),
-            "mcp_servers": {
-                name: {"transport": "stdio", "command": "arvex",
-                       "args": ["mcp", name, "--agent", agent.name], "cwd": str(agent.project),
-                       "tools": (["list_directory", "read_file"] + (["write_file", "edit_file", "delete_file", "create_directory"] if access == "write" else [])
-                                 if name == "filesystem" else ["run_command"])}
-                for name in connected_tools(data)
-            },
+            "mcp_servers": data.get("mcp_servers", {}),
             "available_tools": ["filesystem", "terminal"],
-            "available_skills": list(available_skills(agent)),
-            "provider": provider, "effective_model": model, "model_source": source}
+            "available_skills": list(available_skills(agent)), "skill_catalog": skill_catalog(agent),
+            "provider": provider, "effective_model": model, "model_source": source,
+            "model_tier": None if custom else data.get("model_tier", "balanced"), "model_tiers": tiers}
 
 
 def update_configuration(agent, **changes):
     """Validate settings together, save atomically, and return a freshly loaded agent."""
-    allowed = {"name", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools"}
+    allowed = {"name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents"}
     if changes.keys() - allowed:
         raise ArvexError("Unknown agent setting: " + ", ".join(sorted(changes.keys() - allowed)))
     name = changes.pop("name", agent.name)
@@ -99,6 +55,9 @@ def update_configuration(agent, **changes):
             root = agents_directory(agent.project, create=True)
             locks.enter_context(FileLock(root / ".lock", mode=0o600))
             if renaming:
+                from .workflow import WorkflowStore, ACTIVE
+                if any(task["status"] in ACTIVE for task in WorkflowStore(agent).tasks()):
+                    raise ArvexError("Finish or cancel this agent's subagents before renaming it.")
                 try:
                     locks.enter_context(agent.chat_lock(timeout=0))
                 except Timeout:
@@ -134,15 +93,38 @@ def update_configuration(agent, **changes):
                     raise ArvexError(f"{key} must be a nonempty string.")
             validate_file_access(data.get("file_access", "none"))
             validate_approval_mode(data.get("approval_mode", "ask"))
+            for flag in ("planning_enabled", "subagents_enabled"):
+                if flag in changes and not isinstance(changes[flag], bool):
+                    raise ArvexError(flag + " must be a boolean.")
+            if "subagent_access" in changes:
+                validate_file_access(changes["subagent_access"])
+            if "max_subagents" in changes and (type(changes["max_subagents"]) is not int or not 1 <= changes["max_subagents"] <= 4):
+                raise ArvexError("max_subagents must be between 1 and 4.")
             if "model" in changes:
                 data["model"] = data["model"].strip()
                 data["model_source"] = "agent"
+                data.pop("model_tier", None)
+            if "model_source" in changes:
+                if changes["model_source"] not in ("shared", "agent"):
+                    raise ArvexError("model_source must be shared or agent.")
+                data["model_source"] = changes["model_source"]
+                if changes["model_source"] == "agent":
+                    data.pop("model_tier", None)
+                else:
+                    data.setdefault("model_tier", "balanced")
+            if "model_tier" in changes:
+                if changes["model_tier"] not in MODEL_TIERS or "model" in changes or changes.get("model_source") == "agent":
+                    raise ArvexError("Choose fast, balanced, or advanced as model_tier, without a custom model.")
+                data["model_tier"] = changes["model_tier"]
+                data["model_source"] = "shared"
             if "config_dir" in changes:
                 directory = config_directory(data["config_dir"])
                 if directory == config_directory(agent.project / ".arvex"):
                     data.pop("config_dir")
                 else:
                     data["config_dir"] = str(directory)
+            if "mcp_servers" in changes:
+                validate_mcp_servers(data["mcp_servers"])
             if "skills" in changes:
                 selected = data["skills"]
                 available = available_skills(agent)
@@ -187,7 +169,7 @@ def update_configuration(agent, **changes):
 
 def configure_command(agent, args):
     changes = {key: getattr(args, key) for key in
-               ("model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools")
+               ("model", "model_tier", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents")
                if getattr(args, key) is not None}
     if args.rename is not None:
         changes["name"] = args.rename
@@ -196,14 +178,13 @@ def configure_command(agent, args):
     if args.show or args.json or changes or not sys.stdin.isatty():
         print(json.dumps(configuration(agent), ensure_ascii=False, indent=2))
         return
-    fields = ["name", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools"]
+    fields = ["name", "model_tier", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents"]
     while True:
         data = configuration(agent)
         print(f"\nConfiguration for {agent.name} ({agent.path})")
         print(f"LLM: {data['provider']} / {data['effective_model']} ({data['model_source']})")
         print("Tools: " + (", ".join(data["tools"]) or "none"))
-        for name, server in data["mcp_servers"].items():
-            print(f"  {name} (MCP stdio): {', '.join(server['tools'])}")
+        print("External MCP services: " + (", ".join(data["mcp_servers"]) or "none"))
         print("Available skills: " + (", ".join(data["available_skills"]) or "none installed"))
         for index, key in enumerate(fields, 1):
             print(f"  {index}. {key}: {data.get(key)}")
@@ -215,7 +196,8 @@ def configure_command(agent, args):
         if choice not in fields:
             print("Choose one of the listed settings.")
             continue
-        hint = {"file_access": "none/read/write; controls filesystem tools",
+        hint = {"model_tier": "fast/balanced/advanced; balanced is the default",
+                "file_access": "none/read/write; controls filesystem tools",
                 "approval_mode": "ask/always; hazardous terminal commands always require approval",
                 "skills": "comma-separated local skill names; empty disables all",
                 "tools": "comma-separated filesystem, terminal; empty disables all; terminal runs host commands",
@@ -223,6 +205,10 @@ def configure_command(agent, args):
         value = input(f"New {choice} ({hint}): ")
         if choice in ("skills", "tools"):
             value = [name.strip() for name in value.split(",") if name.strip()]
+        elif choice in ("planning_enabled", "subagents_enabled") and value.lower() in ("true", "false"):
+            value = value.lower() == "true"
+        elif choice == "max_subagents" and value.isdigit():
+            value = int(value)
         elif not value:
             continue
         try:

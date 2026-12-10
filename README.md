@@ -13,7 +13,7 @@ mkdir my-project
 cd my-project
 arvex create-agent aras --instructions "Be concise."
 arvex agents
-arvex --demo
+arvex
 arvex history aras
 arvex config aras
 ```
@@ -21,7 +21,7 @@ arvex config aras
 Run `arvex` to choose an agent. When the project has one agent, Arvex opens it
 directly. Use `arvex --agent NAME` to select one by name. In chat, use
 `/history` to read the transcript and `/exit` or Ctrl+C to leave. Pass
-`-m "Hello"` to send a single message. Demo mode works offline.
+`-m "Hello"` to send a single message.
 For live chat, set `OPENAI_API_KEY` or connect an account using `arvex setup`.
 
 Each agent lives under `agents/NAME/` with `agent.json`, `instruction.md`,
@@ -45,11 +45,34 @@ adds any missing templates and cache directory.
 ## Open the browser workbench
 
 ```sh
-arvex gui --demo
+arvex gui
 ```
 
-The workbench lists the project's agents, displays their chat history, and
-lets you chat, create agents, and edit configuration and instructions. It
+The workbench opens as a full-page **Live Constellation**, with the project
+directory name at its center. Drag the canvas to pan, scroll or use the controls
+to zoom, and drag agent nodes to arrange the workspace. **Fit constellation**
+brings the graph back into view; search finds agents in larger projects.
+Use **New agent**, the center node's **+**, or right-click empty space to
+create an agent at that position.
+
+Click an agent to open chat. Right-click it, press **Shift+F10**, or use its
+menu button to open configuration, instructions, skills, or activity in
+independent windows. Windows can be moved, resized, maximised, or minimised
+and restored from the dock. **Show constellation** minimises all windows.
+An active chat keeps running when minimised, including when its close button
+is used while it is busy. Smaller child nodes remain attached to their creator;
+their menus open activity and messages. The project center opens general settings.
+
+General settings configure
+the LLM connection and three model choices: **Fast** for simple tasks,
+**Balanced** for everyday use, and **Advanced** for complex work. Each choice
+uses the refreshed list of models available to the current token or account.
+Agents default to Balanced and can select any of the three tiers. Click an agent to open its chat,
+configuration, instructions, or Markdown skills. Per-agent configuration controls
+local plugins, access, approvals, model tier, enabled skills, and external
+MCP services. Model selectors fetch the models available to that agent's current
+provider credentials. The model catalog reflects account access; individual models
+may have different API or structured-output capabilities. The workbench
 opens in your browser on `127.0.0.1`, starting at port 9000. Use
 `--port 9100` to choose a port or `--no-browser` to print the address
 without opening it. To share the workbench and enable remote clients, use
@@ -57,11 +80,16 @@ without opening it. To share the workbench and enable remote clients, use
 the printed network address and enter the workbench token. Press Ctrl+C
 in the launching terminal to stop the workbench.
 
+In **General settings → Theme**, choose **Light** or **Dark**. The preview
+updates immediately; click **Save general settings** to keep the theme for
+this project. The saved theme applies to the whole workbench and does not
+require an LLM connection.
+
 ## Build and install
 
 | Package | Command | Includes |
 | --- | --- | --- |
-| `arvex` | `arvex` | Local agents, terminal chat, browser workbench, project API, and MCP tools |
+| `arvex` | `arvex` | Local agents, terminal chat, browser workbench, project API, local plugins, and an MCP client |
 | `arvex-clt` | `arvex-clt` | Standalone HTTP client with no third-party runtime dependencies |
 
 From the repository root:
@@ -98,6 +126,19 @@ local excerpt-based fallback for demo mode or failed recap requests.
 Existing transcripts are indexed as turns leave the recent context window.
 Python's SQLite build must support FTS5 and loadable extensions.
 
+Use **Clear history** in an agent's Chat view to remove its transcript, or run:
+
+```sh
+arvex history aras --clear
+arvex-clt history aras --clear
+```
+
+This clears the agent's shared chat history across all interfaces. Searchable
+memory excerpts and the running recap remain available; recent messages are
+saved to memory before removal. Clearing history does not make the agent forget.
+It requires no model API call. Wait for any active chat turn to finish first.
+Python callers can use `agent.clear_history()` or `client.clear_history("aras")`.
+
 ## Work from a client machine
 
 Create agents, connect models, and grant tool permissions on the server:
@@ -109,7 +150,7 @@ arvex --server
 ```
 
 Both `arvex --server` and `arvex gui --server` print the address and a **Client API token**.
-Give client users that token. It permits listing agents, reading history, and
+Give client users that token. It permits listing agents, reading or clearing history, and
 client chat/tool-result exchanges. It cannot change or create agents, read
 server configuration, stop the server, or invoke server-side tools.
 
@@ -130,8 +171,7 @@ Initialization records the connection and local permissions in
 Each directory is initialized separately; commands do not search parent
 directories. The client automatically fetches the selected agent's tool manifest
 before each chat and enables its supported local executors. No separate MCP or
-server installation is needed on the client machine. `arvex-client` is an alias
-for `arvex-clt`.
+server installation is needed on the client machine. The command is `arvex-clt`.
 
 By default, reads inside the project are allowed; creating, editing, deleting,
 creating directories, reading or writing outside the project, and every terminal
@@ -190,35 +230,158 @@ configuration without prompting. Redirected input also disables the menu.
 
 ```sh
 arvex config aras --show
-arvex config aras --model MODEL --instructions "Be concise."
+arvex config aras --model-tier balanced --instructions "Be concise."
+arvex config aras --model-tier fast
+arvex config aras --model-tier advanced
 arvex config aras --file-access read
 arvex config aras --tools filesystem terminal
 arvex config aras --rename assistant
 arvex config assistant --active-channel terminal
 ```
 
-Model changes override the shared model for this agent, including when using
-ChatGPT or Claude. Choose a model supported by your connected provider.
+Assign the three models in the browser's General settings, then choose a
+**Model tier** in each agent's Configuration view. New agents use Balanced.
+Changing a tier's model applies to every agent using that tier on its next turn.
+Use **Refresh models** to get the current provider list. Saving the choices
+checks that all selected models are available to the active connection.
+Assignments are saved separately for each API token, ChatGPT account, or Claude
+profile. Until configured, all three choices use the connection's existing
+default model. The same model can be assigned to more than one tier.
+
+For scripts, `arvex create-agent NAME --model-tier fast` selects a tier at
+creation. Existing explicit model overrides remain supported with `--model MODEL`;
+choosing a tier switches that agent to the corresponding general setting.
 Renaming moves the agent directory and retains its memory, skills, and channel
 settings. Stop its Telegram worker before editing settings.
 
-The config view lists connected MCP servers, their available commands, and
-the command and working directory needed to connect another MCP client.
-Edit `tools` in the menu or use `--tools filesystem terminal` to connect both
-bundled servers. `--tools` with no names disconnects all tools. Enabling
-filesystem defaults to `read` access and preserves existing `write` access.
-Use `--file-access none`, `read`, or `write` to change filesystem permissions.
-Terminal is disabled until explicitly connected.
+Filesystem and terminal are separate local plugin services shared by `arvex`
+and `arvex-clt`. Enable them with `--tools filesystem terminal`; `--tools`
+with no names disables both. Enabling filesystem defaults to `read` access and
+preserves existing `write` access. Use `--file-access none`, `read`, or `write`
+to change its permissions. Terminal is disabled until explicitly enabled.
+
+Arvex is an MCP **client** for external services. Configure connections in an
+agent's browser Configuration view or its `agent.json` `mcp_servers` object:
+
+```json
+{
+  "mcp_servers": {
+    "documentation": {
+      "transport": "stdio",
+      "command": "documentation-service",
+      "args": ["--stdio"]
+    },
+    "project-service": {
+      "transport": "http",
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}
+```
+
+A stdio command starts in the project directory unless `cwd` is set. Arvex
+lists tools from each configured service and offers them to the agent. Calls
+require approval in `ask` mode. Connections open when that agent first chats
+and are reused until its configuration changes or the session closes. No
+filesystem or terminal MCP servers are bundled. `arvex-clt` has no MCP support;
+its HTTP chat executes only the local filesystem and terminal plugins.
 
 Install skills as Markdown files in `agents/assistant/skills/`, or as directories
 containing `SKILL.md`. The config view lists available skills. Enable them
-by their file or directory names; selected skill text is included in chat
-instructions. Skills do not grant additional tool permissions.
+by their file or directory names. Only each enabled skill's name and short
+description enter the initial prompt. The agent explicitly loads a skill's full
+Markdown instructions when relevant. Skills do not grant additional tool permissions.
+Use YAML-style front matter for the catalog:
+
+```markdown
+---
+name: Code review
+description: Review changes for bugs and missing validation.
+---
+
+# Code review
+
+Read the changes, check behavior, and report actionable findings.
+```
+
+The browser Skills view can add or edit these files. Enable them in the
+agent's Configuration view.
 
 ```sh
 arvex config assistant --skills writing.md code-review
 arvex config assistant --skills  # Disable all skills
 ```
+
+## Planning and parallel subagents
+
+In an agent's **Configuration**, enable **Plan complex tasks first** to have it
+create a plan for large or multi-stage requests. The live plan shows pending,
+in-progress, completed, and blocked steps. The agent asks for clarification or
+permission when needed; otherwise it continues through the steps. Plans survive
+across messages, and the agent can cancel or replace them when the request changes.
+
+```sh
+arvex config aras --planning
+arvex config aras --subagents --subagent-access read --max-subagents 3
+arvex agents
+```
+
+Each regular agent can delegate independent work to multiple subagents. A child
+inherits instructions, enabled skills, and the LLM connection from a named agent
+template in this project. The parent chooses **Fast**, **Balanced**, or **Advanced**
+for the task and can also switch its own model tier for the current turn.
+Names include the label and template, for example `sub_review_aras_a1b2c3`.
+Subagents do not inherit chat history or unrestricted tool access.
+
+The **Activity** tab and the panel beside chat show plans, child names, model
+tiers, status, results, messages, and file grants. Use **Delegate a task** to start
+a child manually. Enter one relative path per line; directories end in `/`.
+Leave the paths empty for a reasoning-only worker with no file access.
+Select a child to send guidance, inspect its result, or cancel it.
+Subagents appear as smaller children under their creator in the constellation
+and activity view, even when they inherit a different agent's template.
+Root agents and children display their live status.
+While running, they show activities such as **Chatting**, **Analysing**,
+**Planning**, **Developing**, **Researching**, **Testing**, **Reviewing**,
+**Executing**, or **Supervising** subagents. Tool actions update the activity
+automatically. Agents can also report a sustained phase with `set_activity`;
+this only changes the display and grants no permissions. The GUI and
+`arvex agents` show these labels, while the API keeps lifecycle `status` and
+current `activity` separate. Waiting, completed, failed, cancelled, and
+interrupted tasks retain their lifecycle labels.
+
+Completed workers keep their task, tool transcript, result, and messages by
+default while the work is checked and tested. Record the checks in the child
+details, choose **Mark verified & keep**, and optionally **Clear verified history**.
+The creator can do the same with `review_subagent`, providing verification
+evidence before clearing history. This tool only manages its own completed children.
+Cleanup retains the child's identity, status, scope, and verification note;
+it leaves saved long-term memory and the template agent's history intact.
+`arvex agents` also lists child names and statuses, including workers in another
+running Arvex process.
+
+Delegation is constrained by enforced tool permissions:
+
+- Default delegated file access is read-only, with no files granted implicitly.
+  Parent and template permissions are upper bounds and are checked again on each operation.
+- Grants name specific project files or directories. Outside paths, traversal,
+  links, hidden paths, private Arvex state, and known credential/key files are denied.
+- Writes require the user's delegated-write setting, parent/template write
+  permission, and an explicit task grant in `ask` mode. Remote clients still
+  apply their own permissions and approval prompts to each protected operation.
+- Children have no terminal, MCP, configuration editing, or further-delegation tools.
+- Default concurrency is three children per parent, configurable from one to four.
+  A process runs at most eight workers. A turn can spawn at most eight children.
+  Main workflow turns have a 32-step limit; child tasks have a 12-step limit and
+  stop taking further actions after their two-minute deadline.
+- Cancellation is cooperative: an in-flight model request may finish, but the
+  worker checks cancellation before executing another tool or publishing a result.
+
+In `arvex-clt` chat, delegated file requests go through the client and execute
+only inside its initialized directory and explicit grants; the server does not
+run those file operations. Client tokens cannot launch server-side workers through
+the administration API. Main-agent terminal commands still run with the host
+user's permissions after approval; file grants are not an OS sandbox for the main agent's shell.
 
 ## Project API server
 
@@ -235,8 +398,7 @@ arvex gui --server --port 9000
 
 Omit `--port` to select the first free port from 8000 for terminal chat or
 9000 for the workbench. Use the printed LAN address from another computer,
-or pass `--host 127.0.0.1` for local-only access. Use `--demo` to test without
-model API calls. To make the API available without opening a browser, use
+or pass `--host 127.0.0.1` for local-only access. To make the API available without opening a browser, use
 `arvex gui --server --no-browser`.
 
 API requests require `Authorization: Bearer TOKEN`. The credentials
@@ -272,23 +434,35 @@ history with the terminal, Python, and Telegram interfaces.
 | Method | Endpoint | Result |
 | --- | --- | --- |
 | GET | `/health` | Server readiness and project |
+| GET / PATCH | `/v1/config` | General settings and LLM connection (credentials omitted) |
+| GET | `/v1/models` | Models available to the project connection |
+| GET | `/v1/agents/NAME/models` | Models available to this agent's connection |
+| GET / PUT | `/v1/agents/NAME/skills/SKILL` | Read or save a local Markdown skill |
 | GET | `/v1/agents` | Agent names in this project |
+| GET | `/v1/workbench` | Agent and subagent status summaries |
+| GET | `/v1/agents/NAME/work` | Live plan and delegated tasks |
+| POST | `/v1/agents/NAME/subagents` | Start an explicitly scoped task |
+| GET | `/v1/agents/NAME/subagents/ID` | Task result and messages |
+| POST | `/v1/agents/NAME/subagents/ID/review` | Record verification; retain or clear a completed child's history |
+| POST | `/v1/agents/NAME/subagents/ID/messages` | Send task guidance |
+| POST | `/v1/agents/NAME/subagents/ID/cancel` | Cancel a worker |
 | POST | `/v1/agents` | Create an agent |
 | GET / PATCH | `/v1/agents/NAME/config` | Read or edit agent settings |
-| GET | `/v1/agents/NAME/history` | Saved user and assistant messages |
+| GET / DELETE | `/v1/agents/NAME/history` | Read or clear chat history, keeping saved memory |
 | POST | `/v1/agents/NAME/chat` | Send `message` and optional `message_id` |
 
 Client-scoped endpoints are `GET /v1/client/agents`,
-`GET /v1/client/agents/NAME/history`, `GET /v1/client/agents/NAME/tools`,
+`GET /v1/client/agents/NAME/history`, `DELETE /v1/client/agents/NAME/history`,
+`GET /v1/client/agents/NAME/tools`,
 `POST /v1/client/agents/NAME/chat`, and
 `POST /v1/client/agents/NAME/turns/TURN_ID/results`. The Python client handles
 the tool request/result loop. These routes never execute the agent's tools
 on the server machine.
 
 Only agent folders belonging to the server's project are available.
-New agents appear without restarting. Live startup initializes each existing
-agent's connected MCP servers; connections are reused across API requests and
-closed on shutdown. Turns for the same agent run in order, while different
+New agents appear without restarting. The workbench can open before an LLM
+or external MCP service is connected. Each agent opens its external connections
+on its first local chat turn; connections are reused and closed on shutdown. Turns for the same agent run in order, while different
 agents can work concurrently. Configuration changes are picked up on its next
 message. In the browser workbench, protected operations display an approval
 dialog. Approvals are bound to one message and one tool call. Direct admin API
@@ -334,15 +508,9 @@ prompts, including outside paths. This never enables disabled tools and never
 skips hazardous command confirmation. Client sessions must also allow this
 mode locally. [File manager demo](demo/7_file_manager.py)
 
-To connect a separate MCP client, configure it to run
-`arvex mcp filesystem --agent aras` from the agent's project directory.
-The server reads permissions on each call and uses MCP form elicitation for
-protected operations. Run `uv run python demo/8_filesystem_mcp.py` for an
-offline model fixture that exercises the real MCP connection.
+## Terminal plugin
 
-## Terminal tool and standalone MCP servers
-
-Enable the terminal tool for the agent, then allow it for the client directory.
+Enable the terminal plugin for the agent, then allow it for the client directory.
 
 ```sh
 arvex config aras --tools filesystem terminal
@@ -350,34 +518,17 @@ arvex-clt init http://127.0.0.1:8000 --terminal
 arvex-clt chat aras -m "Run the project's tests and explain the result."
 ```
 
-The terminal server exposes `run_command(command, cwd=".", timeout=30)`.
-It returns combined stdout/stderr, the exit code, and timeout/truncation flags.
-Output is capped at 12,000 bytes; the timeout can be set up to 120 seconds.
-The working directory defaults to the project. In `ask` mode, every command
-needs verification, including commands in outside directories. Commands run
-with the host user's permissions, so approving a command authorizes its actual
-shell behavior, including writes or outside access. File tool restrictions do
-not sandbox the shell. Only simple literal builtins such as `pwd`, `echo`, and
-`printf` are classified as known safe. All other commands, including project
-scripts, shell substitutions, redirections, and destructive commands, show a
-hazard warning and require explicit approval even in `always` mode.
-Without an interactive approval callback or MCP form elicitation, they are denied.
+The terminal plugin runs commands in the project directory and returns combined
+stdout/stderr, exit code, and timeout/truncation flags. Output is capped at
+12,000 bytes. It runs with the host user's permissions. In `ask` mode, every
+command needs verification. Shell expressions, scripts, redirections, and other
+potentially hazardous commands require confirmation even in `always` mode.
+File access limits do not sandbox the shell.
 
-Both tools are MCP servers that other clients can start without running the
-Arvex agent or creating an agent directory:
-
-```sh
-arvex-filesystem-mcp --project /path/to/project --file-access read
-arvex-terminal-mcp --project /path/to/project
-```
-
-Equivalent module entry points are `python -m arvex_server.tools.filesystem_mcp`
-and `python -m arvex_server.tools.terminal_mcp` with the same arguments. These are
-stdio servers; configure an MCP client to launch the command.
-
-To use an existing agent's permissions instead, launch
-`arvex mcp filesystem --agent aras` or `arvex mcp terminal --agent aras` from
-its project directory. Agent-bound servers recheck permissions on every call.
+The plugins are Python services, separate from the MCP client. They use the
+same implementations and approval policy locally and in `arvex-clt`. The
+[filesystem plugin example](demo/8_filesystem_plugin.py) exercises permissions
+without a live model account.
 
 ## Chat from Telegram
 
@@ -412,7 +563,6 @@ from Telegram. The channel settings, including the bot ID and pairing, are recor
 agent's shared configuration directory. For scripts, supply the token through
 `ARVEX_TELEGRAM_BOT_TOKEN`.
 
-Run `arvex --server --demo` to test Telegram without a model provider.
 The [offline channel demo](demo/5_telegram.py) simulates Telegram and verifies
 setup, pairing, removal, and shared history. If a delivery is interrupted, resend the
 message to request another reply.

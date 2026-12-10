@@ -98,3 +98,80 @@ class MemoryTests(unittest.TestCase):
         with self.agent._connect() as db:
             self.assertEqual(db.execute("SELECT archived_through FROM memory_state").fetchone()[0], 3)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM memory_passages").fetchone()[0], 6)
+
+    def test_clear_history_preserves_recent_and_archived_memory_and_unique_turn_ids(self):
+        self.seed_transcript([("ornithology", "The research reference number is BLUE-47.")])
+        self.assertEqual(self.agent.clear_history(), 1)
+        self.assertEqual(self.agent.history(), [])
+        self.assertEqual(load_agent("aras", self.project).history(), [])
+        provider = Mock()
+        provider.step.return_value = {"status": "final", "text": "The reference is BLUE-47."}
+        with patch.object(type(self.agent), "_provider", return_value=provider):
+            self.agent.chat("ornitholgy", message_id="new-chat")
+        archived, latest = provider.step.call_args.args[1]
+        self.assertIn("BLUE-47", archived["content"])
+        self.assertIn('"text": "ornithology"', archived["content"])
+        self.assertEqual(latest["content"], "ornitholgy")
+        self.assertEqual(len(self.agent.history()), 2)
+        with self.agent._connect() as db:
+            from arvex_server.memory import _initialize
+            _initialize(db)
+            self.assertEqual(db.execute("SELECT id FROM turns").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM memory_vec").fetchone()[0], 2)
+        self.assertEqual(self.agent.clear_history(), 1)
+        self.assertEqual(self.agent.clear_history(), 0)
+        with self.agent._connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM memory_passages").fetchone()[0], 4)
+        with patch.object(type(self.agent), "_provider", return_value=provider):
+            self.agent.chat("ornithology", message_id="new-chat")
+        with self.agent._connect() as db:
+            self.assertEqual(db.execute("SELECT id FROM turns").fetchone()[0], 3)
+        self.assertEqual(self.agent.history_revision(), 3)
+
+    def test_clear_history_migrates_legacy_offset_memory_without_breaking_vector_recall(self):
+        from arvex_server.memory import _initialize, _recall, _vector, _words
+
+        self.seed_transcript([("ornithology", "A preserved reference: BLUE-47.")])
+        with self.agent._connect() as db, db:
+            _initialize(db)
+            db.execute("DROP TABLE memory_passages")
+            db.execute("""CREATE TABLE memory_passages (
+                id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
+                role TEXT NOT NULL, start INTEGER NOT NULL, size INTEGER NOT NULL
+            )""")
+            db.execute("INSERT INTO memory_passages VALUES (1, 1, 'user', 0, 11)")
+            db.execute("INSERT INTO memory_fts(rowid, text) VALUES (1, 'ornithology')")
+            db.execute("INSERT INTO memory_vec(rowid, embedding) VALUES (1, ?)", (_vector(_words("ornithology")),))
+            db.execute("INSERT INTO memory_state VALUES (1, 1, 'Saved recap.')")
+        self.assertEqual(self.agent.clear_history(), 1)
+        with self.agent._connect() as db:
+            db.execute("PRAGMA foreign_keys = ON")
+            _initialize(db)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            recalled = _recall(db, "ornitholgy")
+            self.assertEqual(recalled[0]["text"], "ornithology")
+            self.assertIn("BLUE-47", recalled[0]["assistant_context"])
+            self.assertEqual(db.execute("SELECT recap FROM memory_state").fetchone()[0], "Saved recap.")
+
+    def test_clearing_during_a_turn_fails_without_losing_messages(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        self.seed_transcript([("Keep this", "Acknowledged.")])
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            locked, release = Event(), Event()
+
+            def active_turn():
+                with self.agent.chat_lock():
+                    locked.set()
+                    release.wait(5)
+
+            future = executor.submit(active_turn)
+            try:
+                self.assertTrue(locked.wait(3))
+                with self.assertRaisesRegex(ArvexError, "current chat turn"):
+                    self.agent.clear_history()
+                self.assertEqual(len(self.agent.history()), 2)
+            finally:
+                release.set()
+                future.result()

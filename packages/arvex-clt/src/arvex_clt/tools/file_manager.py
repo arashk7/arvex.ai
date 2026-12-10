@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from itertools import islice
+import json
 import os
 from pathlib import Path
 import secrets
@@ -67,9 +68,24 @@ class FileManager:
         self.confirm = confirm
         self.scratch = scratch
         self.approval_mode = approval_mode
+        self.private_configs = [self.config_dir]
+        agents = self.project / "agents"
+        roots = list(agents.glob("*")) if agents.is_dir() and not agents.is_symlink() else []
+        roots.extend(path for path in self.project.glob(".*") if path.is_dir() and not path.is_symlink())
+        for root in roots:
+            config = root / "agent.json"
+            if root.is_symlink() or config.is_symlink() or not config.is_file() or config.stat().st_size > 64_000:
+                continue
+            try:
+                data = json.loads(config.read_text(encoding="utf-8"))
+                path = data.get("config_dir") if isinstance(data, dict) else None
+                if isinstance(path, str) and Path(path).is_absolute():
+                    self.private_configs.append(Path(path).resolve())
+            except (OSError, ValueError):
+                continue
 
     def _private(self, target):
-        if target.is_relative_to(self.config_dir):
+        if any(target.is_relative_to(directory) for directory in self.private_configs):
             return True
         if self.scratch is not None and target.is_relative_to(self.scratch):
             return False
@@ -93,8 +109,12 @@ class FileManager:
         inside = target.is_relative_to(self.project)
         if self._private(target):
             raise ArvexError("The file manager cannot access private Arvex state.")
-        if self.approval_mode != "always" and (not inside or operation in WRITE_OPERATIONS):
+        sensitive = target.name.startswith(".env") or target.name in (".npmrc", ".pypirc", "id_rsa", "id_ed25519", "credentials", "credentials.json") or target.suffix.lower() in (".pem", ".key", ".p12", ".pfx") or any(
+            part in (".ssh", ".aws", ".gnupg", ".azure", ".kube") for part in target.parts)
+        if self.approval_mode != "always" and (not inside or sensitive or operation in WRITE_OPERATIONS):
             if self.confirm is None or self.confirm(operation, target) is not True:
+                if sensitive and operation in ("read", "list"):
+                    raise FileApprovalRequired(target, "Reading sensitive files requires explicit confirmation.")
                 raise OutsideFileAccess(target) if not inside else FileApprovalRequired(target)
         if operation != "list" and target in (self.project, target.parent):
             raise ArvexError("Provide a file path for this operation.")

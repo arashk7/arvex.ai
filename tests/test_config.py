@@ -63,7 +63,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_terminal_picker_uses_project_agents_and_shared_history(self):
         create_agent("writer", self.project)
         result = subprocess.run(
-            [sys.executable, "-m", "arvex", "--demo"],
+            [sys.executable, str(Path(__file__).with_name("cli_fixture.py"))],
             cwd=self.project, input="2\nHello\n/history\n/exit\n",
             text=True, capture_output=True, check=True, timeout=10,
         )
@@ -105,20 +105,27 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_skills_are_selected_and_used_in_chat(self):
         root = self.agent.path / "skills"
-        (root / "writing.md").write_text("Use short sentences.", encoding="utf-8")
+        (root / "writing.md").write_text("---\nname: Writing\ndescription: Help with writing.\n---\nUse short sentences.", encoding="utf-8")
         (root / "review").mkdir()
-        (root / "review" / "SKILL.md").write_text("Review carefully.", encoding="utf-8")
+        (root / "review" / "SKILL.md").write_text("---\nname: Review\ndescription: Help with reviews.\n---\nReview carefully.", encoding="utf-8")
         (root / "linked.md").symlink_to(root / "writing.md")
         self.assertEqual(configuration(self.agent)["available_skills"], ["review", "skill.md", "writing.md"])
         self.assertEqual(skill_instructions(self.agent), "")
         code, _, err = self.cli("aras", "--skills", "writing.md", "review")
         self.assertEqual((code, err), (0, ""))
         provider = Mock()
-        provider.step.return_value = {"status": "final", "text": "Done."}
+        provider.step.side_effect = [
+            {"status": "load_skill", "path": "writing.md", "content": "", "text": ""},
+            {"status": "final", "text": "Done.", "path": "", "content": ""},
+        ]
         with patch.object(type(self.agent), "_provider", return_value=provider):
             self.agent.chat("Hello")
-        self.assertIn("Use short sentences.", provider.step.call_args.args[0])
-        self.assertIn("Review carefully.", provider.step.call_args.args[0])
+        self.assertIn("Help with writing.", provider.step.call_args_list[0].args[0])
+        self.assertIn("Help with reviews.", provider.step.call_args_list[0].args[0])
+        self.assertNotIn("Use short sentences.", provider.step.call_args_list[0].args[0])
+        self.assertNotIn("Review carefully.", provider.step.call_args_list[0].args[0])
+        self.assertIn("Use short sentences.", provider.step.call_args.args[1][-1]["content"])
+        self.assertNotIn("Review carefully.", provider.step.call_args.args[1][-1]["content"])
         self.assertEqual(self.cli("aras", "--skills")[0], 0)
         self.assertEqual(skill_instructions(self.agent), "")
 
@@ -171,14 +178,16 @@ class ConfigurationTests(unittest.TestCase):
         setup(self.shared, openai=False)
         self.assertNotIn("chatgpt_account", read_json(self.shared / "config.json"))
 
-    def test_cli_selects_tools_and_menu_lists_mcp_commands(self):
+    def test_cli_selects_local_plugins_separately_from_mcp_services(self):
         code, out, err = self.cli("aras", "--tools", "filesystem", "terminal")
         self.assertEqual((code, err), (0, ""))
-        self.assertIn('"run_command"', out)
-        self.assertIn('"read_file"', out)
+        self.assertIn('"terminal"', out)
+        self.assertIn('"filesystem"', out)
+        self.assertIn('"mcp_servers": {}', out)
         code, out, err = self.cli("aras", interactive=True, answers=["tools", "filesystem", ""])
         self.assertEqual((code, err), (0, ""))
-        self.assertIn("terminal (MCP stdio): run_command", out)
+        self.assertIn("Tools: filesystem, terminal", out)
+        self.assertIn("External MCP services: none", out)
         self.assertEqual(configuration(load_agent("aras", self.project))["tools"], ["filesystem"])
 
     def test_interactive_menu_saves_and_recovers_from_validation_errors(self):

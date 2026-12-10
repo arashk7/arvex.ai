@@ -23,6 +23,36 @@ from arvex_clt.tools.permissions import command_warning
 
 
 class ClientIntegrationTests(unittest.TestCase):
+    def test_child_history_review_api_is_owner_scoped_and_admin_only(self):
+        import json
+        from arvex_server.delegation import WorkSession
+        from arvex_server.workflow import WorkflowStore
+        self.provider.step.return_value = {"status": "final", "text": "Finished review", "path": "", "content": ""}
+        with WorkSession(self.agent, None) as session:
+            task = session.spawn({"task": "Retain for tests"})
+            session.futures[task["id"]].result(timeout=5)
+        opener = build_opener(ProxyHandler({}))
+        route = f"/v1/agents/aras/subagents/{task['id']}"
+        def request(path, data=None, token="admin-token"):
+            response = opener.open(Request(self.url + path, data=json.dumps(data).encode() if data is not None else None,
+                headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}), timeout=5)
+            with response:
+                return json.load(response)
+        self.assertTrue(request(route)["history"])
+        with self.assertRaises(HTTPError) as denied:
+            request(route + "/review", {"verified": True, "evidence": "Verified"}, token="client-token")
+        self.assertEqual(denied.exception.code, 403)
+        with self.assertRaises(HTTPError) as unverified:
+            request(route + "/review", {"clear_history": True})
+        self.assertEqual(unverified.exception.code, 400)
+        create_agent("other", self.project)
+        with self.assertRaises(HTTPError):
+            request(route.replace("/aras/", "/other/") + "/review", {"verified": True, "evidence": "Other owner"})
+        self.assertEqual(request(route + "/review", {"verified": True, "evidence": "Checked the output"})["review_status"], "verified")
+        self.assertTrue(request(route + "/review", {"clear_history": True})["history_cleared"])
+        self.assertEqual(request(route)["history"], [])
+        self.assertEqual(WorkflowStore(self.agent).task(task["id"])["result"], "")
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -90,6 +120,10 @@ class ClientIntegrationTests(unittest.TestCase):
         opener = build_opener(ProxyHandler({}))
         for path, method in (("/v1/agents/aras/config", "GET"), ("/v1/agents/aras/chat", "POST"),
                              ("/_shutdown", "POST"), ("/v1/agents", "POST"),
+                             ("/v1/config", "GET"), ("/v1/config", "PATCH"), ("/v1/models", "GET"),
+                             ("/v1/agents/aras/models", "GET"),
+                             ("/v1/agents/aras/skills/skill.md", "GET"),
+                             ("/v1/agents/aras/skills/skill.md", "PUT"),
                              ("/v1/agents/aras/config", "PATCH")):
             with self.subTest(path=path, method=method):
                 request = Request(self.url + path, method=method, headers={"Authorization": "Bearer client-token"})
@@ -103,6 +137,116 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertEqual(self.agent.history(), [])
         self.assertFalse(hasattr(self.client, "create_agent"))
         self.assertFalse(hasattr(self.client, "configure"))
+
+    def test_admin_general_settings_models_and_markdown_skills(self):
+        import json
+
+        self.agent.config_dir.mkdir(parents=True, exist_ok=True)
+        opener = build_opener(ProxyHandler({}))
+
+        def admin(path, data=None, method=None):
+            request = Request(self.url + path, method=method,
+                              data=json.dumps(data).encode() if data is not None else None,
+                              headers={"Authorization": "Bearer admin-token", "Content-Type": "application/json"})
+            with opener.open(request, timeout=3) as response:
+                return json.load(response)
+
+        saved = admin("/v1/config", {"api_key": "fixture-secret", "model": "project-model"}, "PATCH")
+        self.assertNotIn("fixture-secret", json.dumps(saved))
+        self.assertEqual(admin("/v1/config")["model"], "project-model")
+        with patch("arvex_server.server.available_models", return_value={"provider": "openai", "models": ["model-a"]}) as listing:
+            self.assertEqual(admin("/v1/models")["models"], ["model-a"])
+            listing.assert_called_with(self.project / ".arvex")
+            self.assertEqual(admin("/v1/agents/aras/models")["models"], ["model-a"])
+            listing.assert_called_with(self.agent.config_dir)
+        content = "---\nname: Review\ndescription: Check changes.\n---\nPrivate workflow instructions."
+        self.assertEqual(admin("/v1/agents/aras/skills/review.md", {"content": content}, "PUT")["name"], "Review")
+        self.assertEqual(admin("/v1/agents/aras/skills/review.md")["content"].strip(), content)
+        config = admin("/v1/agents/aras/config")
+        self.assertIn("review.md", config["available_skills"])
+        self.assertNotIn("Private workflow instructions.", json.dumps(config))
+
+    def test_client_chat_never_opens_external_mcp_connections(self):
+        update_configuration(self.agent, mcp_servers={"external": {"command": "nonexistent-fixture-service"}})
+        self.provider.step.return_value = {"status": "final", "text": "Client chat works.", "path": "", "content": ""}
+        with patch("arvex_server.tools.mcp_client.MCPConnection.start", side_effect=AssertionError("MCP must stay on Arvex local chat")):
+            self.assertEqual(self.client.chat("aras", "Hello"), "Client chat works.")
+        statuses = self.provider.step.call_args.kwargs["schema"]["properties"]["status"]["enum"]
+        self.assertNotIn("mcp", statuses)
+
+    def test_remote_subagent_uses_only_scoped_client_files(self):
+        import json
+        from arvex_server.workflow import WorkflowStore
+
+        (self.local / "notes.txt").write_text("CLIENT DELEGATED NOTES")
+        (self.project / "notes.txt").write_text("SERVER SECRET")
+        child = Mock()
+        child.step.side_effect = [
+            {"status": "read", "text": "", "path": "notes.txt", "content": ""},
+            {"status": "final", "text": "Read client notes.", "path": "", "content": ""},
+        ]
+        spawn = {"task": "Read the scoped notes", "name": "reader", "model_tier": "fast", "scope": [{"path": "notes.txt", "kind": "file"}]}
+        self.provider.step.side_effect = [
+            {"status": "spawn_subagent", "text": "", "path": "", "content": json.dumps(spawn)},
+            {"status": "wait_subagents", "text": "", "path": "", "content": ""},
+            {"status": "final", "text": "Delegated work completed.", "path": "", "content": ""},
+        ]
+        with patch.object(type(self.agent), "_provider", new=lambda agent, demo, **options: child if options.get("model_tier") else self.provider), \
+             patch("arvex_server.delegation.ScopedFileManager", side_effect=AssertionError("Server files must not execute")):
+            self.assertEqual(self.client.chat("aras", "Delegate reading the notes"), "Delegated work completed.")
+        self.assertIn("CLIENT DELEGATED NOTES", str(child.step.call_args_list))
+        self.assertNotIn("SERVER SECRET", str(child.step.call_args_list))
+        self.assertEqual(WorkflowStore(self.agent).tasks()[0]["status"], "completed")
+        self.assertEqual(WorkflowStore(self.agent).tasks()[0]["tier"], "fast")
+
+    def test_client_tokens_cannot_create_unrestricted_server_subagents(self):
+        import json
+        request = Request(self.url + "/v1/agents/aras/subagents", method="POST",
+                          data=json.dumps({"task": "Try to execute on the server"}).encode(),
+                          headers={"Authorization": "Bearer client-token", "Content-Type": "application/json"})
+        with self.assertRaises(HTTPError) as rejected:
+            build_opener(ProxyHandler({})).open(request, timeout=3)
+        self.assertEqual(rejected.exception.code, 403)
+        rejected.exception.close()
+
+    def test_client_can_clear_history_and_retries_do_not_restore_cached_answers(self):
+        self.provider.step.side_effect = [
+            {"status": "final", "text": "First answer.", "path": "", "content": ""},
+            {"status": "final", "text": "New answer.", "path": "", "content": ""},
+            {"status": "final", "text": "After CLI clear.", "path": "", "content": ""},
+        ]
+        self.assertEqual(self.client.chat("aras", "Keep this preference", message_id="same-id"), "First answer.")
+        result = self.client.clear_history("aras")
+        self.assertEqual(result, {"agent": "aras", "cleared_turns": 1, "memory_preserved": True})
+        self.assertEqual(self.client.history("aras"), [])
+        self.assertEqual(self.agent.history(), [])
+        self.assertEqual(self.client.chat("aras", "Keep this preference", message_id="same-id"), "New answer.")
+        self.assertEqual(len(self.agent.history()), 2)
+        self.assertIn("First answer.", self.provider.step.call_args.args[1][0]["content"])
+        # A separate CLI process also invalidates the server's completed-turn cache.
+        result = subprocess.run([sys.executable, "-m", "arvex", "history", "aras", "--clear"],
+                                cwd=self.project, check=True, capture_output=True, text=True, timeout=5)
+        self.assertIn("Saved memory is kept", result.stdout)
+        self.assertEqual(self.client.chat("aras", "Keep this preference", message_id="same-id"), "After CLI clear.")
+        result = subprocess.run([sys.executable, "-m", "arvex_clt", "history", "aras", "--clear"],
+                                cwd=self.local, check=True, capture_output=True, text=True, timeout=5)
+        self.assertIn("Saved memory is kept", result.stdout)
+        self.assertEqual(self.client.history("aras"), [])
+
+    def test_clear_history_rejects_pending_remote_tools(self):
+        self.provider.step.return_value = {"status": "read", "text": "", "path": "notes.txt", "content": ""}
+        response = self.client._request("/v1/client/agents/aras/chat", {
+            "message": "Read", "message_id": "pending-clear", "file_access": "read", "terminal_access": False,
+        })
+        self.assertEqual(response["status"], "tool")
+        turn = self.app.state.runtime.runtime(self.agent).client_turns["pending-clear"]
+        try:
+            with self.assertRaisesRegex(ClientError, "HTTP 409"):
+                self.client.clear_history("aras")
+        finally:
+            turn.cancel()
+            with self.assertRaisesRegex(ServerError, "cancelled"):
+                turn.response()
 
     def test_tool_results_are_bound_to_the_turn_and_idempotent(self):
         self.provider.step.side_effect = [

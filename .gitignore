@@ -13,10 +13,10 @@ tests/*
 !tests/test_chatgpt.py
 !tests/test_client.py
 !tests/test_memory.py
-Readme
+!tests/test_project_configuration.py
+!tests/test_workflows.py
+!tests/cli_fixture.py
 /agents/
 .arvex/
 .arvex-gui/
-node_modules/
-ARVEX_PROMPT.md
-test-projects/
+test_projs

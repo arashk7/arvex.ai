@@ -1,0 +1,151 @@
+"""Credential-free project settings and models available to the active connection."""
+
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, build_opener
+
+from filelock import FileLock
+
+from .provider import NoRedirect, _json_response
+from .models import connection_key, model_tiers as effective_model_tiers, openai_key, validate_model_tiers
+from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json
+
+
+def project_configuration(project):
+    root = config_directory(project / ".arvex")
+    data = shared_settings(root)
+    provider, account, model = "openai", "", data["model"]
+    connected = bool(load_credentials(root).get("openai_api_key"))
+    if data.get("claude_profile"):
+        from .claude import DEFAULT_MODEL
+        provider, account, model = "claude", data["claude_profile"], data.get("claude_model", DEFAULT_MODEL)
+        connected = True
+    elif data.get("chatgpt_account"):
+        provider, account = "chatgpt", data["chatgpt_account"]
+        try:
+            record = read_json(root / "chatgpt.json").get("accounts", {}).get(account, {})
+        except FileNotFoundError:
+            record = {}
+        model, connected = record.get("model"), bool(record)
+    tiers = effective_model_tiers(root, data, fallback=model)
+    return {"provider": provider, "account": account, "model": tiers["balanced"],
+            "model_tiers": tiers, "default_model_tier": "balanced", "connected": connected,
+            "theme": data.get("theme", "light"),
+            "config_dir": str(root), "available_tools": ["filesystem", "terminal"]}
+
+
+def update_project_configuration(project, *, model=None, model_tiers=None, api_key=None, provider=None, account=None, theme=None):
+    root = config_directory(project / ".arvex")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if theme is not None and theme not in ("light", "dark"):
+        raise ArvexError("Choose light or dark for the workbench theme.")
+    for key, value in (("model", model), ("API key", api_key), ("account", account)):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ArvexError(f"{key} must be a nonempty string.")
+    if model_tiers is not None:
+        model_tiers = validate_model_tiers(model_tiers)
+        if model is not None:
+            raise ArvexError("Choose model_tiers or a legacy default model, not both.")
+    with FileLock(root / ".lock", mode=0o600):
+        data = shared_settings(root)
+        if theme is not None:
+            data["theme"] = theme
+        if all(value is None for value in (model, model_tiers, api_key, provider, account)):
+            write_json(root / "config.json", data)
+            return project_configuration(project)
+        current = project_configuration(project)
+        provider = provider or current["provider"]
+        if provider not in ("openai", "chatgpt", "claude"):
+            raise ArvexError("Choose openai, chatgpt, or claude.")
+        if api_key is not None and provider != "openai":
+            raise ArvexError("API keys here are for the OpenAI API connection.")
+        if provider == "chatgpt":
+            selected = account or data.get("chatgpt_account") or "default"
+            try:
+                saved = read_json(root / "chatgpt.json")
+                record = saved.get("accounts", {}).get(selected)
+            except FileNotFoundError:
+                record = None
+            if not record:
+                raise ArvexError("Connect this account first with arvex setup --openai " + selected)
+            if model is not None:
+                # Preserve credentials during model edits and serialize with token refresh.
+                from .chatgpt import _available_models, credentials
+                token, _ = credentials(root, selected)
+                if model.strip() not in _available_models(token):
+                    raise ArvexError("That model is unavailable for this ChatGPT connection.")
+                with FileLock(root / "chatgpt.lock", mode=0o600):
+                    saved = read_json(root / "chatgpt.json")
+                    saved["accounts"][selected]["model"] = model.strip()
+                    write_json(root / "chatgpt.json", saved)
+            data["chatgpt_account"] = selected
+            data.pop("claude_profile", None)
+        elif provider == "claude":
+            selected = account or data.get("claude_profile") or "default"
+            from .claude import _access_token, DEFAULT_MODEL
+            _access_token(selected)
+            data["claude_profile"] = selected
+            data["claude_model"] = model.strip() if model else data.get("claude_model", DEFAULT_MODEL)
+            data.pop("chatgpt_account", None)
+        else:
+            data.pop("chatgpt_account", None)
+            data.pop("claude_profile", None)
+            if api_key is not None:
+                data["credentials"]["openai_api_key"] = api_key.strip()
+            if model is not None:
+                data["model"] = model.strip()
+        configured = dict(data.get("model_tiers", {}))
+        key = connection_key(data)
+        if model_tiers is not None:
+            available = available_models(root, settings=data)["models"]
+            unavailable = sorted(set(model_tiers.values()) - set(available))
+            if unavailable:
+                raise ArvexError("These models are unavailable to the current connection: " + ", ".join(unavailable))
+            configured[key] = model_tiers
+        elif model is not None and key in configured:
+            configured[key] = {**configured[key], "balanced": model.strip()}
+        if configured:
+            data["model_tiers"] = configured
+        write_json(root / "config.json", data)
+    return project_configuration(project)
+
+
+def available_models(directory, *, settings=None):
+    data = shared_settings(directory) if settings is None else settings
+    if profile := data.get("claude_profile"):
+        from .claude import _access_token
+        provider, token = "claude", _access_token(profile)
+        url = "https://api.anthropic.com/v1/models?limit=100"
+        headers = {"Authorization": "Bearer " + token, "anthropic-version": "2026-10-21"}
+    elif account := data.get("chatgpt_account"):
+        from .chatgpt import _available_models, credentials
+        token, _ = credentials(directory, account)
+        return {"provider": "chatgpt", "models": sorted(set(_available_models(token)))}
+    else:
+        provider = "openai"
+        token = openai_key(data)
+        if not token:
+            raise ArvexError("Connect an LLM in General settings or run arvex setup first.")
+        url = "https://api.openai.com/v1/models"
+        headers = {"Authorization": "Bearer " + token}
+    models = []
+    try:
+        while True:
+            with build_opener(NoRedirect).open(Request(url, headers=headers), timeout=20) as response:
+                result = _json_response(response)
+            records = result.get("data")
+            if not isinstance(records, list):
+                raise ArvexError("The provider returned an invalid model list.")
+            models.extend(item["id"] for item in records if isinstance(item, dict) and isinstance(item.get("id"), str))
+            if provider != "claude" or not result.get("has_more"):
+                break
+            cursor = result.get("last_id")
+            if not cursor or len(models) > 10_000:
+                raise ArvexError("The provider returned invalid model pagination.")
+            url = "https://api.anthropic.com/v1/models?" + urlencode({"limit": 100, "after_id": cursor})
+    except HTTPError as error:
+        error.close()
+        raise ArvexError(f"Could not list models for the current {provider} connection (HTTP {error.code}).") from None
+    except (URLError, OSError, ValueError):
+        raise ArvexError(f"Could not retrieve models for the current {provider} connection.") from None
+    return {"provider": provider, "models": sorted(set(models))}

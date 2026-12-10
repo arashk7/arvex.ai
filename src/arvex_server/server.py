@@ -39,8 +39,12 @@ from arvex_clt.tools.permissions import validate_approval_mode
 
 from .agent import agent_names, create_agent, load_agent, project_directory, validate_name
 from .configuration import configuration, update_configuration
+from .project_config import available_models, project_configuration, update_project_configuration
+from .skills import available_skills, save_skill
 from .settings import ArvexError, read_json, write_json
 from .remote import RemoteTurn, TurnConflict
+from .workflow import WorkflowStore, project_subagents
+from .delegation import WorkSession, cancel_project_subagents, cancel_subagent, message_subagent
 
 
 _BODY_LIMIT = 64_000
@@ -65,6 +69,7 @@ class AgentRuntime:
         self.pending_approval = None
         self.approval_answer = None
         self.local_message_id = None
+        self.history_revision = agent.history_revision()
 
     def request_approval(self, request):
         with self.approval_condition:
@@ -114,8 +119,29 @@ class AgentRuntime:
     def initialize(self):
         self.executor.submit(self._initialize).result()
 
+    def clear_history(self):
+        with self.turn_lock:
+            if self.closed:
+                raise TurnConflict("The agent has been renamed. Select it again.")
+            if any(not turn.finished for turn in self.client_turns.values()):
+                raise TurnConflict("Wait for the current client chat turn to finish before clearing history.")
+            removed = self.agent.clear_history()
+            # Completed HTTP turns cache answers and tool results for retries.
+            # A cleared conversation must not replay those cached answers.
+            self.client_turns.clear()
+            self.history_revision = self.agent.history_revision()
+        return {"agent": self.agent.name, "cleared_turns": removed, "memory_preserved": True}
+
+    def refresh_history_revision(self):
+        revision = self.agent.history_revision()
+        if revision != self.history_revision:
+            self.client_turns = {key: turn for key, turn in self.client_turns.items() if not turn.finished}
+            self.history_revision = revision
+
     def message(self, message, message_id):
         def turn():
+            if self.closed:
+                raise TurnConflict("The agent session has closed.")
             self._initialize()
             self.local_message_id = message_id
             try:
@@ -132,6 +158,10 @@ class AgentRuntime:
     def cancel_client_turns(self):
         with self.turn_lock:
             self.closed = True
+            if self.chat is not None:
+                files = getattr(self.chat, "keywords", {}).get("files")
+                if files is not None:
+                    files.cancelled = True
             for turn in self.client_turns.values():
                 turn.cancel()
         with self.approval_condition:
@@ -148,6 +178,7 @@ class AgentRuntime:
         with self.turn_lock:
             if self.closed:
                 raise TurnConflict("The agent has been renamed. Select it again.")
+            self.refresh_history_revision()
             if body.message_id in self.client_turns:
                 turn = self.client_turns[body.message_id]
                 if (turn.message, turn.file_access, turn.terminal_access) != (
@@ -167,6 +198,7 @@ class AgentRuntime:
 
     def client_result(self, turn_id, body):
         with self.turn_lock:
+            self.refresh_history_revision()
             turn = next((turn for turn in self.client_turns.values() if turn.id == turn_id), None)
         if turn is None:
             raise HTTPException(404, "No pending client turn with that ID exists for this agent.")
@@ -197,8 +229,10 @@ class ProjectRuntime:
         return worker
 
     def initialize(self):
+        # Discovery must work before credentials or external services are available.
+        # Each agent opens its connections on its first local chat turn.
         for name in agent_names(self.project):
-            self.runtime(load_agent(name, self.project)).initialize()
+            load_agent(name, self.project)
 
     def cancel_client_turns(self):
         with self.runtime_lock:
@@ -207,6 +241,7 @@ class ProjectRuntime:
                 worker.cancel_client_turns()
 
     def close(self):
+        cancel_project_subagents(self.project)
         for runtime in self.runtimes.values():
             runtime.close()
         self.runtimes.clear()
@@ -257,6 +292,7 @@ class ClientToolCall(BaseModel):
     path: str
     content: str
     approval_mode: Literal["ask", "always"] = "ask"
+    scope: dict[str, Any] | None = None
 
 
 class ClientToolResponse(BaseModel):
@@ -309,6 +345,8 @@ class AgentUpdate(BaseModel):
 
     name: str | None = None
     model: str | None = None
+    model_source: Literal["shared", "agent"] | None = None
+    model_tier: Literal["fast", "balanced", "advanced"] | None = None
     instructions: str | None = None
     config_dir: str | None = None
     file_access: Literal["none", "read", "write"] | None = None
@@ -316,6 +354,48 @@ class AgentUpdate(BaseModel):
     active_channel: Literal["terminal", "telegram"] | None = None
     tools: list[Literal["filesystem", "terminal"]] | None = None
     skills: list[str] | None = None
+    mcp_servers: dict[str, dict[str, Any]] | None = None
+    planning_enabled: bool | None = None
+    subagents_enabled: bool | None = None
+    subagent_access: Literal["none", "read", "write"] | None = None
+    max_subagents: int | None = Field(default=None, ge=1, le=4)
+
+
+class SubagentTask(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    task: str = Field(min_length=1, max_length=8000)
+    template: str | None = None
+    name: str = "task"
+    model_tier: Literal["fast", "balanced", "advanced"] = "balanced"
+    access: Literal["none", "read", "write"] = "read"
+    scope: list[dict[str, str]] = Field(default_factory=list, max_length=8)
+
+
+class SubagentMessage(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class SubagentReview(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    verified: bool | None = None
+    evidence: str = Field(default="", max_length=2000)
+    clear_history: bool = False
+
+
+class ProjectUpdate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    theme: Literal["light", "dark"] | None = None
+    provider: Literal["openai", "chatgpt", "claude"] | None = None
+    account: str | None = None
+    model: str | None = None
+    model_tiers: dict[Literal["fast", "balanced", "advanced"], str] | None = None
+    api_key: str | None = None
+
+
+class SkillUpdate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    content: str = Field(min_length=1, max_length=60_000)
 
 
 def create_app(project, token, instance, *, demo=False, on_shutdown=None, client_token=None, gui=False):
@@ -367,7 +447,9 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                 return JSONResponse({"error": error[1]}, status_code=error[0],
                                     headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"})
         if (request.method == "PATCH" and path.endswith("/config")) or (
-            request.method == "POST" and path.rstrip("/").endswith(("/chat", "/results", "/agents"))
+            request.method == "PUT" and "/skills/" in path
+        ) or (
+            request.method == "POST" and path.rstrip("/").endswith(("/chat", "/results", "/agents", "/subagents", "/messages", "/review"))
         ) or (
             request.method == "POST" and "/approvals/" in path
         ):
@@ -447,6 +529,79 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     def list_agents():
         return {"agents": agent_names(project)}
 
+    @app.get("/v1/workbench")
+    def workbench_state():
+        states = [WorkflowStore(load_agent(name, project)).snapshot() for name in agent_names(project)]
+        for state in states:
+            state["subagents"] = [{key: task[key] for key in ("id", "name", "status", "activity", "tier", "template", "review_status", "history_cleared")} for task in state["subagents"]]
+        return {"agents": states}
+
+    @app.get("/v1/agents/{name}/work")
+    def agent_work(agent=Depends(selected_agent)):
+        return WorkflowStore(agent).snapshot()
+
+    @app.post("/v1/agents/{name}/subagents", status_code=201)
+    def delegate_task(body: SubagentTask, agent=Depends(selected_agent)):
+        # Admin requests explicitly grant this task's paths. Client chat still
+        # approves every protected operation on its own machine.
+        session = WorkSession(agent, None, confirm=lambda request: True)
+        return session.spawn(body.model_dump(exclude_none=True))
+
+    @app.get("/v1/agents/{name}/subagents/{task_id}")
+    def subagent_details(task_id: str, agent=Depends(selected_agent)):
+        store = WorkflowStore(agent)
+        task = store.task(task_id)
+        if task is None:
+            raise HTTPException(404, "No subagent with that ID belongs to this agent.")
+        with store.connect() as db:
+            task["messages"] = [dict(row) for row in db.execute("SELECT sender, text FROM messages WHERE task_id = ? ORDER BY id LIMIT 32", (task["id"],))]
+        task["history"] = store.history(task_id)
+        return task
+
+    @app.post("/v1/agents/{name}/subagents/{task_id}/review")
+    def review_subagent(task_id: str, body: SubagentReview, agent=Depends(selected_agent)):
+        return WorkflowStore(agent).review(task_id, **body.model_dump())
+
+    @app.post("/v1/agents/{name}/subagents/{task_id}/messages")
+    def tell_subagent(task_id: str, body: SubagentMessage, agent=Depends(selected_agent)):
+        return message_subagent(agent, task_id, body.message)
+
+    @app.post("/v1/agents/{name}/subagents/{task_id}/cancel")
+    def stop_subagent(task_id: str, agent=Depends(selected_agent)):
+        return cancel_subagent(agent, task_id)
+
+    @app.get("/v1/config")
+    def general_config():
+        return project_configuration(project)
+
+    @app.patch("/v1/config")
+    def edit_general_config(body: ProjectUpdate):
+        changes = body.model_dump(exclude_unset=True)
+        if any(value is None for value in changes.values()):
+            raise ArvexError("Provide a value for each setting you change.")
+        return update_project_configuration(project, **changes)
+
+    @app.get("/v1/models")
+    def project_models():
+        return available_models(project / ".arvex")
+
+    @app.get("/v1/agents/{name}/models")
+    def agent_models(agent=Depends(selected_agent)):
+        return available_models(agent.config_dir)
+
+    @app.get("/v1/agents/{name}/skills/{skill}")
+    def read_agent_skill(skill: str, agent=Depends(selected_agent)):
+        source = available_skills(agent).get(skill)
+        if source is None:
+            raise HTTPException(404, "No skill with that name exists.")
+        if source.stat().st_size > 64_000:
+            raise ArvexError("Skill files must be at most 64,000 bytes.")
+        return {"name": skill, "content": source.read_text(encoding="utf-8")}
+
+    @app.put("/v1/agents/{name}/skills/{skill}")
+    def edit_agent_skill(skill: str, body: SkillUpdate, agent=Depends(selected_agent)):
+        return save_skill(agent, skill, body.content)
+
     @app.post("/v1/agents", status_code=201)
     def new_agent(body: AgentCreate):
         return configuration(create_agent(body.name, project))
@@ -467,6 +622,10 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     def history(agent=Depends(selected_agent)):
         return {"agent": agent.name, "messages": agent.history()}
 
+    @app.delete("/v1/agents/{name}/history")
+    def clear_agent_history(agent=Depends(selected_agent)):
+        return runtime.runtime(agent).clear_history()
+
     @app.post("/v1/agents/{name}/chat", response_model=ChatResponse)
     def chat(body: ChatRequest, agent=Depends(selected_agent)):
         answer = runtime.runtime(agent).message(body.message, body.message_id)
@@ -486,9 +645,17 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     def client_agents():
         return {"agents": agent_names(project)}
 
+    @client_api.get("/agents/{name}/work")
+    def client_work(agent=Depends(selected_agent)):
+        return WorkflowStore(agent).snapshot()
+
     @client_api.get("/agents/{name}/history", response_model=HistoryResponse)
     def client_history(agent=Depends(selected_agent)):
         return {"agent": agent.name, "messages": agent.history()}
+
+    @client_api.delete("/agents/{name}/history")
+    def clear_client_history(agent=Depends(selected_agent)):
+        return runtime.runtime(agent).clear_history()
 
     @client_api.get("/agents/{name}/tools")
     def client_tools(agent=Depends(selected_agent)):

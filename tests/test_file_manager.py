@@ -73,10 +73,12 @@ class FileManagerTests(unittest.TestCase):
         ]
         with patch.object(type(agent), "_provider", return_value=provider):
             self.assertEqual(agent.chat("Read notes.txt."), "No file access.")
-            self.assertEqual(provider.step.call_args.kwargs, {})
+            statuses = provider.step.call_args.kwargs["schema"]["properties"]["status"]["enum"]
+            self.assertNotIn("read", statuses)
+            self.assertIn("spawn_subagent", statuses)
             agent.configure_file_access("read")
             self.assertEqual(agent.chat("Read notes.txt."), "I read the notes.")
-        self.assertEqual(provider.step.call_args.kwargs["schema"], FILE_STEP_SCHEMA)
+        self.assertIn("read", provider.step.call_args.kwargs["schema"]["properties"]["status"]["enum"])
         self.assertIn("local fixture", provider.step.call_args.args[1][-1]["content"])
         self.assertNotIn("local fixture", str(agent.history()))
 

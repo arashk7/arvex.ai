@@ -21,8 +21,6 @@ dependencies = [
 
 [project.scripts]
 arvex = "arvex_server.cli:main"
-arvex-filesystem-mcp = "arvex_server.tools.filesystem_mcp:main"
-arvex-terminal-mcp = "arvex_server.tools.terminal_mcp:main"
 
 [tool.uv.workspace]
 members = ["packages/arvex-clt"]
