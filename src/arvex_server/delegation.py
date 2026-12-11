@@ -2,23 +2,27 @@
 
 from concurrent.futures import Future, wait
 from contextlib import suppress
+from hashlib import sha256
 import json
 import os
+import re
 from threading import BoundedSemaphore, Event, Lock, Thread
 import time
 from uuid import uuid4
 from filelock import FileLock
 
 from arvex_clt.tools.permissions import ApprovalRequest
+from arvex_clt.tools.file_manager import FILE_OPERATIONS
 from arvex_clt.tools.scopes import ScopedFileManager, normalize_scope
 
 from .models import MODEL_TIERS
 from .settings import ArvexError, read_json
 from .skills import load_skill, skill_instructions
-from .workflow import ACTIVE, Planning, WorkflowStore
+from .workflow import ACTIVE, MAX_SUBAGENTS, Planning, WorkflowStore
+from .execution import DEFAULT_CONTEXT_LIMIT, ExecutionTrace
 
 
-_SLOTS = BoundedSemaphore(8)
+_SLOTS = BoundedSemaphore(MAX_SUBAGENTS)
 _CONTROLS = {}
 _CONTROL_LOCK = Lock()
 
@@ -111,13 +115,15 @@ class ScopedTools:
     def execute(self, operation, path, content):
         parent = self.check()
         self.template.check_identity()
-        if operation not in ("list", "read", "create", "edit", "delete", "mkdir"):
+        if operation not in FILE_OPERATIONS:
             raise ArvexError("Subagents cannot use terminal, MCP, or delegation tools.")
         original = read_json(self.template.path / "agent.json")
         access = _levels(self.access, parent.get("file_access", "none"), original.get("file_access", "none"),
                          parent.get("subagent_access", "read"))
         if self.session.remote:
             return self.session.files.execute_scoped(operation, path, content, {"paths": self.scope, "access": access}, cancelled=self.cancelled)
+        if self.session.files is not None and self.session.files.plugins.tools.sandbox_policy().enabled:
+            return self.session.files.execute_scoped(operation, path, content, {"paths": self.scope, "access": access})
         approved = self.write_granted or parent.get("approval_mode", "ask") == "always"
         return ScopedFileManager(self.session.agent.project, access, scope=self.scope,
                                  config_dir=self.session.agent.config_dir,
@@ -143,6 +149,7 @@ class WorkSession:
         self.waiting = False
         self.reported = set()
         self.message_cursor = 0
+        self.pending_assignments = {}
 
     def __enter__(self):
         self.store.update_state(status="running", question="", pid=os.getpid(), deadline=time.time() + 240)
@@ -297,12 +304,28 @@ class WorkSession:
         return not any(not future.done() for future in self.futures.values())
 
     def spawn(self, data):
+        self.agent.check_identity()
+        with FileLock(self.agent.path / ".delegation.lock", mode=0o600):
+            return self._spawn(data)
+
+    def _spawn(self, data):
         from .agent import load_agent, validate_name
 
-        if not isinstance(data, dict) or data.keys() - {"task", "template", "name", "model_tier", "scope", "access"}:
+        if not isinstance(data, dict) or data.keys() - {"task", "template", "name", "model_tier", "scope", "access", "request_id"}:
             raise ArvexError("Invalid subagent settings.")
+        request_id = data.get("request_id")
+        if request_id is not None and (not isinstance(request_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id) is None):
+            raise ArvexError("request_id must contain 1–128 letters, digits, underscores, or hyphens.")
+        signature = sha256(json.dumps({key: value for key, value in data.items() if key != "request_id"}, sort_keys=True).encode()).hexdigest()
+        if request_id:
+            with self.store.connect() as db:
+                previous = db.execute("SELECT signature, task_id FROM task_requests WHERE request_id = ?", (request_id,)).fetchone()
+            if previous:
+                if previous[0] != signature:
+                    raise ArvexError("This subagent request_id is already bound to another assignment.")
+                return self.store.task(previous[1])
         current = read_json(self.agent.path / "agent.json")
-        if not current.get("subagents_enabled", True) or self.spawn_count >= 8:
+        if not current.get("subagents_enabled", True):
             raise ArvexError("Delegation is disabled or this turn reached its spawn limit.")
         task = data.get("task")
         if not isinstance(task, str) or not task.strip() or len(task) > 8000:
@@ -321,6 +344,18 @@ class WorkSession:
             raise ArvexError("Subagent access exceeds the parent, template, or delegated access limit.")
         if not scope:
             access = "none"
+        assignment = sha256((signature + json.dumps({"parent": current, "template": source,
+                             "instructions": template.instructions}, sort_keys=True)).encode()).hexdigest()
+        # Within a model turn, identical active read-only assignments share work.
+        # Permission/settings changes bypass reuse. Completed work is never reused
+        # automatically because local and remote file revisions may have changed.
+        previous_id = self.pending_assignments.get(assignment)
+        if previous_id and access != "write":
+            previous = self.store.task(previous_id)
+            if previous and previous["status"] in ACTIVE:
+                return previous
+        if self.spawn_count >= 8:
+            raise ArvexError("This turn reached its spawn limit.")
         write_granted = False
         if access == "write" and not self.remote and current.get("approval_mode", "ask") != "always":
             request = ApprovalRequest("delegate_write", self.agent.project, json.dumps(scope),
@@ -339,13 +374,15 @@ class WorkSession:
                 template.check_identity()
                 db.execute("BEGIN IMMEDIATE")
                 active = db.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('queued', 'running')").fetchone()[0]
-                if active >= min(current.get("max_subagents", 3), 4):
+                if active >= min(current.get("max_subagents", 3), MAX_SUBAGENTS):
                     raise ArvexError("This agent reached its concurrent subagent limit.")
                 now = time.time()
                 db.execute("""INSERT INTO tasks(id, name, template, task, tier, scope, access, status, pid, deadline, created, updated)
                     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)""",
                            (task_id, name, template.name, task.strip(), tier, json.dumps(scope), access, os.getpid(), now + 120, now, now))
                 db.execute("INSERT INTO task_history(task_id, role, content, created) VALUES (?, 'user', ?, ?)", (task_id, task.strip(), now))
+                if request_id:
+                    db.execute("INSERT INTO task_requests VALUES (?, ?, ?)", (request_id, signature, task_id))
             cancelled = Event()
             with _CONTROL_LOCK:
                 _CONTROLS[str(self.agent.path), task_id] = cancelled
@@ -360,6 +397,7 @@ class WorkSession:
             Thread(target=execute, daemon=True, name="arvex-" + name).start()
             self.futures[task_id] = future
             self.spawn_count += 1
+            self.pending_assignments[assignment] = task_id
         except BaseException:
             _SLOTS.release()
             raise
@@ -380,7 +418,13 @@ class WorkSession:
             answer = run_turn(provider, instructions, [{"role": "user", "content": task}], file_access=access, files=tools,
                               skill_loader=lambda key: load_skill(template, key), check=tools.check,
                               receive=tools.messages, send_parent=tools.send, step_limit=12, record=tools.record,
-                              activity=lambda value: self.store.set_activity(value, task_id=task_id))
+                              activity=lambda value: self.store.set_activity(value, task_id=task_id),
+                              trace=ExecutionTrace(self.agent, worker=task_id),
+                              context_limit=min(self.settings.get("context_limit", DEFAULT_CONTEXT_LIMIT),
+                                                read_json(template.path / "agent.json").get("context_limit", DEFAULT_CONTEXT_LIMIT)),
+                              max_model_calls=min(self.settings.get("max_model_calls", 32),
+                                                  read_json(template.path / "agent.json").get("max_model_calls", 32)),
+                              file_operations=getattr(self.files, "file_operations", None))
             tools.check()
             self.store.update_task(task_id, status="completed", result=answer)
         except Exception as error:

@@ -204,6 +204,32 @@ class WorkflowTests(unittest.TestCase):
                 for future in session.futures.values():
                     future.result(timeout=5)
 
+    def test_five_configured_workers_run_concurrently_and_cap_is_enforced(self):
+        agent = update_configuration(self.agent, max_subagents=5)
+        entered, release = Barrier(6), Event()
+        def respond(*args, **kwargs):
+            entered.wait(timeout=5)
+            release.wait(5)
+            return step("final", text="Done")
+        child = Mock()
+        child.step.side_effect = respond
+        with patch.object(type(agent), "_provider", return_value=child), WorkSession(agent, None) as session:
+            try:
+                for index in range(5):
+                    session.spawn({"task": "Independent", "name": "worker" + str(index)})
+                entered.wait(timeout=5)
+                self.assertEqual(len(session.futures), 5)
+                with self.assertRaisesRegex(ArvexError, "concurrent"):
+                    session.spawn({"task": "Sixth worker"})
+            finally:
+                release.set()
+                for future in session.futures.values():
+                    future.result(timeout=5)
+        self.assertEqual(child.step.call_count, 5)
+        for value in (0, 9, True):
+            with self.assertRaises(ArvexError):
+                update_configuration(agent, max_subagents=value)
+
     def test_parent_and_subagent_exchange_messages_without_sharing_authority(self):
         paused, release = Event(), Event()
         child = Mock()

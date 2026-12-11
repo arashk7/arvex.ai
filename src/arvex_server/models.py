@@ -15,6 +15,8 @@ def openai_key(data):
 
 
 def connection_key(data):
+    if account := data.get("claude_account"):
+        return "claude_account:" + account
     if profile := data.get("claude_profile"):
         return "claude:" + profile
     if account := data.get("chatgpt_account"):
@@ -32,14 +34,15 @@ def validate_model_tiers(tiers):
 
 def default_model(directory, data=None):
     data = shared_settings(directory) if data is None else data
+    if data.get("claude_account"):
+        from .claude_account import DEFAULT_MODEL
+        return data.get("claude_account_model", DEFAULT_MODEL)
     if data.get("claude_profile"):
         from .claude import DEFAULT_MODEL
         return data.get("claude_model", DEFAULT_MODEL)
     if account := data.get("chatgpt_account"):
-        try:
-            return read_json(directory / "chatgpt.json").get("accounts", {}).get(account, {}).get("model")
-        except FileNotFoundError:
-            return None
+        from .chatgpt import account_record
+        return account_record(directory, account).get("model")
     return data["model"]
 
 
@@ -60,7 +63,7 @@ def uses_custom_model(agent_data, data):
     if "model_tier" in agent_data:
         return False
     return agent_data.get("model_source") == "agent" or (
-        "model_source" not in agent_data and not data.get("chatgpt_account") and not data.get("claude_profile"))
+        "model_source" not in agent_data and not data.get("chatgpt_account") and not data.get("claude_profile") and not data.get("claude_account"))
 
 
 def selected_model(directory, agent_data, data=None, *, fallback=None):

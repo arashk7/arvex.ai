@@ -2,6 +2,16 @@
 @tailwind components;
 @tailwind utilities;
 
+.execution-section { padding: 14px 0; border-bottom: 1px solid var(--line); }
+.execution-section summary { cursor: pointer; font-weight: 600; }
+.execution-section summary svg { display: inline; vertical-align: middle; margin-right: 6px; }
+.execution-usage p { margin: 10px 0; }
+.execution-calls { overflow-x: auto; }
+.execution-calls table { width: 100%; font-size: 12px; text-align: left; border-collapse: collapse; }
+.execution-calls caption { text-align: left; padding: 8px 0; }
+.execution-calls th, .execution-calls td { padding: 8px; border-bottom: 1px solid var(--line); }
+.execution-calls small { display: block; opacity: .7; }
+
 :root {
   color-scheme: light;
   --ink: #1c2032;
@@ -389,9 +399,11 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 .window-actions button:hover { background: var(--hover); color: var(--ink); }
 .window-shortcuts { display: flex; gap: 4px; align-items: center; padding: 8px 14px; border-bottom: 1px solid var(--line); overflow-x: auto; flex: none; }
 .window-shortcuts button { display: inline-flex; gap: 6px; align-items: center; border-radius: 6px; padding: 6px 9px; font-size: 11px; white-space: nowrap; color: var(--muted); }
-.window-shortcuts button:hover, .window-shortcuts button[aria-current] { color: var(--accent-dark); background: var(--tint); }
+.window-shortcuts button:hover, .window-shortcuts button[aria-selected="true"] { color: var(--accent-dark); background: var(--tint); }
 .constellation-window-content { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; overflow: auto; background: linear-gradient(150deg, var(--surface), color-mix(in srgb, var(--paper) 95%, var(--accent))); }
-.constellation-window-content > .editor-pane { flex: 1; overflow: visible; padding: 24px; }
+.window-tab-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; overflow: auto; }
+.window-tab-panel[hidden] { display: none; }
+.constellation-window-content > .editor-pane, .window-tab-panel > .editor-pane { flex: 1; overflow: visible; padding: 24px; }
 .constellation-window-content .editor-form { border: 0; padding: 0; box-shadow: none; background: transparent; }
 .constellation-window-content .editor-title h1, .constellation-window-content .editor-title h2 { font-size: 22px; }
 .constellation-window-content .chat-layout { display: flex; flex: 1; min-height: 0; overflow: hidden; }
@@ -432,7 +444,7 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
   .constellation-window-bar > .run-status { display: none; }
   .window-actions { gap: 1px; }
   .window-actions button { width: 25px; }
-  .constellation-window-content > .editor-pane { padding: 17px; }
+  .constellation-window-content > .editor-pane, .window-tab-panel > .editor-pane { padding: 17px; }
   .constellation-window-content .form-grid { grid-template-columns: 1fr; }
   .constellation-window-content .transcript { padding: 16px; }
   .constellation-window-content .composer-wrap { padding: 12px; }

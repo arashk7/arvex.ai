@@ -15,8 +15,13 @@ tests/*
 !tests/test_memory.py
 !tests/test_project_configuration.py
 !tests/test_workflows.py
+!tests/test_sandbox.py
+!tests/test_connections.py
+!tests/test_efficiency.py
+!tests/test_claude_account.py
 !tests/cli_fixture.py
 /agents/
 .arvex/
 .arvex-gui/
+.arvex-sandbox/
 test_projs

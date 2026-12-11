@@ -3,6 +3,13 @@
 Arvex is a Python foundation for agents that live in your project.
 It requires Python 3.11 or later. [Feature history](VERSIONS.md)
 
+Agent Configuration includes context and model-call limits. Activity's **Usage
+and context** section shows provider usage, request duration and selected context
+size. Precise search, ranged reads, checked patches, selective MCP schemas and
+retrievable tool evidence reduce repeated payloads across local and remote
+execution. See [efficient execution](docs/efficiency.md) for configuration,
+security boundaries, retention and compatibility.
+
 ## Start in a project directory
 
 Create or enter a directory, then run Arvex there. The current directory
@@ -22,13 +29,17 @@ Run `arvex` to choose an agent. When the project has one agent, Arvex opens it
 directly. Use `arvex --agent NAME` to select one by name. In chat, use
 `/history` to read the transcript and `/exit` or Ctrl+C to leave. Pass
 `-m "Hello"` to send a single message.
-For live chat, set `OPENAI_API_KEY` or connect an account using `arvex setup`.
+For live chat, connect an account in the workbench's **General settings**, set
+`OPENAI_API_KEY`, or use `arvex setup`.
 
 Each agent lives under `agents/NAME/` with `agent.json`, `instruction.md`,
 `skill.md`, `memory/chat.sqlite3`, and `.cache/`. Edit the instructions in
 the file, browser, or terminal. Edit `skill.md` and enable it with
 `arvex config NAME --skills skill.md`. Use the agent's `.cache/` for temporary
-files and test runs. Project settings and credentials default to `.arvex/`.
+files and test runs. Project settings and API keys default to `.arvex/`.
+ChatGPT registrations and rotating credentials are shared on this host under
+`$XDG_CONFIG_HOME/arvex/chatgpt.json` (normally `~/.config/arvex/chatgpt.json`),
+with project-local references keeping the selected account.
 If an agent's saved settings directory has moved, Arvex can use the setup
 already saved in the current project's `.arvex/`.
 
@@ -56,8 +67,10 @@ Use **New agent**, the center node's **+**, or right-click empty space to
 create an agent at that position.
 
 Click an agent to open chat. Right-click it, press **Shift+F10**, or use its
-menu button to open configuration, instructions, skills, or activity in
-independent windows. Windows can be moved, resized, maximised, or minimised
+menu button to open configuration, instructions, skills, or activity as tabs
+in the same agent window. Switching tabs preserves drafts, unsaved edits, and
+running chats. Each agent has one window and one dock entry.
+Windows can be moved, resized, maximised, or minimised
 and restored from the dock. **Show constellation** minimises all windows.
 An active chat keeps running when minimised, including when its close button
 is used while it is busy. Smaller child nodes remain attached to their creator;
@@ -84,6 +97,28 @@ In **General settings → Theme**, choose **Light** or **Dark**. The preview
 updates immediately; click **Save general settings** to keep the theme for
 this project. The saved theme applies to the whole workbench and does not
 require an LLM connection.
+
+In **General settings → LLM connection**, choose **ChatGPT account** and click
+**Continue with ChatGPT**, or choose **Claude Console** and click **Connect Claude**.
+Complete provider consent in the browser. Claude's returned authorization code
+can be pasted directly into the GUI; the official `ant` CLI must be installed on
+the Arvex host. OpenAI API keys can be entered in this same settings window.
+The provider becomes active only after sign-in succeeds. Saved connections are
+reused; **Reconnect** explicitly starts reauthorization using the existing
+ChatGPT registration. Pending sign-ins can be cancelled from the GUI.
+
+When using a remote workbench, a provider's loopback callback might not reach
+the Arvex host. For ChatGPT, expand **Browser callback could not reach Arvex?**
+and paste the full callback URL from the browser address bar. The GUI validates
+the callback URI and state before exchanging its code. Codes and credentials
+are never stored in browser storage or returned in job status.
+
+In **General settings → Project sandbox**, turn on **Enable sandboxing** and
+click **Save sandbox settings**. The GUI also exposes the trusted image,
+internet limit, CPU, memory, tool timeout and advanced workspace limits. This
+saves the same local policy as the sandbox CLI. Rootless Docker and the trusted
+image must already be installed on the host; enabling the policy never installs
+software or silently falls back to host execution.
 
 ## Build and install
 
@@ -187,8 +222,8 @@ in its initialized directory and posts the result back. There is no client
 MCP server, inbound listener, or automatic directory upload. The agent uses
 the client's project root, never the server's project files. File operations
 allow project dotfiles but protect private Arvex state and refuse links.
-Terminal commands start locally and run with the local user's permissions,
-without an OS sandbox. Their full command and working directory are shown for
+Unless [sandboxing](docs/sandbox.md) is enabled, terminal commands start locally
+with the local user's host permissions. Their full command and working directory are shown for
 approval. Arbitrary scripts and shell expressions are treated as potentially
 hazardous and always require confirmation.
 
@@ -283,8 +318,9 @@ A stdio command starts in the project directory unless `cwd` is set. Arvex
 lists tools from each configured service and offers them to the agent. Calls
 require approval in `ask` mode. Connections open when that agent first chats
 and are reused until its configuration changes or the session closes. No
-filesystem or terminal MCP servers are bundled. `arvex-clt` has no MCP support;
-its HTTP chat executes only the local filesystem and terminal plugins.
+filesystem or terminal MCP servers are bundled. `arvex-clt` has no MCP dependency;
+its HTTP chat executes project tools locally. Administrators may explicitly grant
+server HTTP internet tools with `execution: server`; see [tool placement](docs/sandbox.md#isolation-and-placement).
 
 Install skills as Markdown files in `agents/assistant/skills/`, or as directories
 containing `SKILL.md`. The config view lists available skills. Enable them
@@ -370,7 +406,7 @@ Delegation is constrained by enforced tool permissions:
   permission, and an explicit task grant in `ask` mode. Remote clients still
   apply their own permissions and approval prompts to each protected operation.
 - Children have no terminal, MCP, configuration editing, or further-delegation tools.
-- Default concurrency is three children per parent, configurable from one to four.
+- Default concurrency is three children per parent, configurable from one to eight.
   A process runs at most eight workers. A turn can spawn at most eight children.
   Main workflow turns have a 32-step limit; child tasks have a 12-step limit and
   stop taking further actions after their two-minute deadline.
@@ -380,8 +416,9 @@ Delegation is constrained by enforced tool permissions:
 In `arvex-clt` chat, delegated file requests go through the client and execute
 only inside its initialized directory and explicit grants; the server does not
 run those file operations. Client tokens cannot launch server-side workers through
-the administration API. Main-agent terminal commands still run with the host
-user's permissions after approval; file grants are not an OS sandbox for the main agent's shell.
+the administration API. Without the optional Docker sandbox, main-agent terminal
+commands run with the host user's permissions after approval; delegated file grants
+do not isolate the main agent's shell.
 
 ## Project API server
 
@@ -435,6 +472,10 @@ history with the terminal, Python, and Telegram interfaces.
 | --- | --- | --- |
 | GET | `/health` | Server readiness and project |
 | GET / PATCH | `/v1/config` | General settings and LLM connection (credentials omitted) |
+| GET / PATCH | `/v1/sandbox` | Machine-local sandbox policy; admin only |
+| GET / POST | `/v1/connections` | Saved ChatGPT account metadata / start GUI provider sign-in; admin only |
+| GET / DELETE | `/v1/connections/ID` | Poll / cancel a provider sign-in attempt; admin only |
+| POST | `/v1/connections/ID/input` | Submit a callback URL or Claude authorization code; admin only |
 | GET | `/v1/models` | Models available to the project connection |
 | GET | `/v1/agents/NAME/models` | Models available to this agent's connection |
 | GET / PUT | `/v1/agents/NAME/skills/SKILL` | Read or save a local Markdown skill |
@@ -520,15 +561,63 @@ arvex-clt chat aras -m "Run the project's tests and explain the result."
 
 The terminal plugin runs commands in the project directory and returns combined
 stdout/stderr, exit code, and timeout/truncation flags. Output is capped at
-12,000 bytes. It runs with the host user's permissions. In `ask` mode, every
+12,000 bytes. Without sandboxing it runs with the host user's permissions. In `ask` mode, every
 command needs verification. Shell expressions, scripts, redirections, and other
 potentially hazardous commands require confirmation even in `always` mode.
-File access limits do not sandbox the shell.
+File access limits alone do not sandbox the shell.
 
 The plugins are Python services, separate from the MCP client. They use the
 same implementations and approval policy locally and in `arvex-clt`. The
 [filesystem plugin example](demo/8_filesystem_plugin.py) exercises permissions
 without a live model account.
+
+## Isolate project tools with rootless Docker
+
+Enable sandboxing on the machine executing the project tools:
+
+```sh
+# Local agents:
+arvex sandbox init --image python:3.12-slim
+arvex sandbox check
+
+# Remote agents' local project tools (run on the client):
+arvex-clt sandbox init --image python:3.12-slim
+arvex-clt sandbox check
+```
+
+Provision a trusted image in Linux rootless Docker first. The backend requires
+cgroup v2, systemd resource delegation and seccomp; it refuses rootful Docker
+and never falls back to host execution. Existing projects retain their current
+behavior until sandboxing is enabled.
+
+Local and HTTP agents share routing, local permission checks, sandbox lifecycle
+management and tool execution. Filesystem operations, commands, code and tests
+run in filtered project copies. Networking is disabled by default; HTTP control
+traffic and explicitly registered server internet MCP tools stay outside the
+sandbox. Configure filesystem exposure, CPU, memory, process and time limits in
+`.arvex/sandbox.json` or the client's `.arvexclient/sandbox.json`.
+
+Set **Internet access** in each agent's Configuration tab, or use
+`arvex config NAME --internet` / `--no-internet`. It defaults to off and controls
+registered server web tools and sandbox networking. Sandbox internet also needs
+the executing machine's `network: bridge` permission and local approval; the
+agent setting cannot override a remote client's limits. Model and HTTP control
+connections remain available.
+
+Containers start lazily and are reused within a session. Project changes remain
+isolated until the local user reviews and applies them:
+
+```sh
+arvex sandbox list
+arvex sandbox diff SESSION_ID
+arvex sandbox apply SESSION_ID
+# Use arvex-clt sandbox for the client's saved changes.
+```
+
+Private logs and review bundles stay in `.arvex-sandbox/`. Containers and copied
+workspaces are cleaned up automatically; saved review bundles remain available.
+See [sandbox architecture, configuration, security limits and tests](docs/sandbox.md)
+for the complete setup and Python API.
 
 ## Chat from Telegram
 
@@ -578,6 +667,9 @@ and the shared bot token remains available to other agents.
 
 ## Connect your ChatGPT account
 
+Use **General settings → ChatGPT account → Continue with ChatGPT** in the GUI,
+or the equivalent terminal setup:
+
 ```sh
 uv run arvex setup --openai
 uv run arvex --agent aras -m "Hello"
@@ -590,6 +682,22 @@ model or `arvex setup --openai work` to connect under a separate account label.
 Existing agents use the selected account and its model the next time you chat.
 [OpenAI sign-in and plan usage](https://developers.openai.com/siwc/token-sharing-open-source)
 
+Arvex uses the fixed initial app-name hint **arvex**. OpenAI owns the first
+registration/consent page and lets the user edit that display name; Arvex cannot
+force or bypass it. Later sign-ins reuse the issued client ID and host identity,
+omit the registration naming hint, and usually need no browser at all while saved
+credentials remain usable. This follows OpenAI's
+[registration and returning sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in).
+
+Previously, separate project stores could register separate Arvex entries.
+Explicitly connecting now migrates legacy project credentials into the protected
+shared store while preserving their existing client IDs and identities.
+Different account/workspace registrations remain separate, even if labels or
+email addresses match; conflicting local labels receive distinct saved aliases.
+The issued client ID is retained even if token exchange is interrupted, so a
+retry reauthorizes that registration instead of creating another. Existing entries
+in OpenAI's account settings are not deleted or renamed automatically.
+
 Create the agent in the project directory before starting chat. In Python, use
 `arvex.setup(openai=True)` to connect the account. The
 [live sign-in demo](demo/4_chatgpt.py) opens the browser and sends one request
@@ -600,25 +708,74 @@ To use API-key billing, set `OPENAI_API_KEY` and run
 `uv run arvex setup --prompt-key`. Agents use their own configured model in
 API-key mode. The default for newly created agents is `gpt-4.1-mini`.
 
+## Connect your Claude account
+
+Use **General settings → LLM connection → Claude account · subscription** to
+connect your own Claude plan through the official Claude Code runtime. Install
+the optional bundled runtime once, then launch the workbench with it enabled:
+
+```sh
+uv sync --extra claude-account
+uv run --extra claude-account arvex gui
+```
+
+Click **Connect Claude**. The default label reuses your host's existing Claude
+Code login across projects. Credentials remain with Claude Code, and Arvex keeps
+control of all filesystem, terminal and sandbox permissions. This mode does not
+require `ant` and never falls back to Console/API billing. Terminal setup is
+`arvex setup --claude-account`; Python setup is `arvex.setup(claude_account=True)`.
+See [Claude account configuration and execution boundaries](docs/claude-account.md).
+
 ## Connect your Claude Console account
 
-Install Anthropic's `ant` CLI and put it on your PATH. From your project
-directory, sign in and choose a Claude Console workspace in the browser.
-[Anthropic CLI installation and sign-in](https://platform.claude.com/docs/en/manage-claude/authentication)
+Install Anthropic's standalone `ant` CLI and put it on the **Arvex host's PATH**.
+It is a separate Go executable: adding `anthropic` or `anthropic-cli` to Python
+dependencies, or running `uv sync`, does not install it. Follow the
+[official installation instructions](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)
+for the Linux release binary, Homebrew, or Go installation.
+
+For example, with a supported Go installation:
+
+```sh
+go install github.com/anthropics/anthropic-cli/v2/cmd/ant@latest
+export PATH="$PATH:$(go env GOPATH)/bin"
+ant --version
+uv run arvex gui
+```
+
+Make the PATH change persistent in your shell or service configuration, and
+restart an already running Arvex process so it inherits the change. From your project
+directory, use **General settings → Claude Console → Connect Claude** to sign in
+and choose a Claude Console workspace in the browser. Paste its returned code
+in the GUI when prompted; no terminal login command is needed. The GUI uses the
+official CLI's documented `--no-browser` flow, keeps its output private, and
+terminates the login process on cancellation or timeout. Terminal setup remains
+available as an alternative.
+[Anthropic CLI sign-in](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/authentication)
 
 ```sh
 uv run arvex setup --claude
 uv run arvex --agent aras -m "Hello"
 ```
 
-Arvex uses the selected workspace for Claude API billing. Anthropic limits
-Claude.ai subscription sign-in to its own apps.
+This Console connection uses the selected workspace for Claude API billing.
+To use your own Claude plan instead, select the separate **Claude account** option.
 [Anthropic credential rules](https://code.claude.com/docs/en/legal-and-compliance)
 
 Use `arvex setup --claude work --model MODEL` to choose a named `ant` profile
 and model. The default model is `claude-haiku-5-5`. Anthropic's CLI manages
 token renewal. Existing agents use the selected Claude profile for both
 terminal and Telegram chat.
+
+Both GUI Connect and CLI setup first reuse the saved profile; connecting from
+another project does not create a project-specific Claude profile. Saved names
+are available in the GUI's account/profile picker. When saved credentials cannot
+be refreshed, Arvex reports the error and does not silently launch another login
+or replace the profile. Retry transient errors, or explicitly choose **Reconnect**
+in the GUI / `arvex setup --claude work --reconnect` for reauthorization using
+that same profile. A shared lock prevents simultaneous first-time GUI/CLI
+connections from starting duplicate logins. Credential storage and renewal remain
+with the official CLI, following its [profile and refresh behavior](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/scripting).
 
 Create the agent in the project directory before starting chat. In Python, call
 `arvex.setup(claude=True)`. The [live Claude demo](demo/6_claude.py)

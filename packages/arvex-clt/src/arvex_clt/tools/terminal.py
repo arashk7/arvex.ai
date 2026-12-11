@@ -38,8 +38,17 @@ def run_command(project, command, cwd=".", timeout=30, *, confirm=None, approval
                               "Terminal commands require explicit confirmation.", warning)
     if (approval_mode != "always" or warning is not None) and (confirm is None or confirm(request) is not True):
         raise TerminalApprovalRequired(request)
-    # Commands intentionally run with the host user's permissions, not in a sandbox.
-    with subprocess.Popen(command, shell=True, cwd=directory, stdin=subprocess.DEVNULL,
+    return run_process(command, shell=True, cwd=directory, timeout=timeout)
+
+
+def run_process(command, *, timeout, cwd=None, env=None, stdin=None, shell=False, output_limit=OUTPUT_LIMIT):
+    """Drain bounded output and kill the process group; callers authorize execution.
+
+    Accept an argv list for trusted control programs without involving a shell.
+    A file descriptor for stdin avoids buffering large workspace transfers.
+    """
+    with subprocess.Popen(command, shell=shell, cwd=cwd, env=env,
+                          stdin=subprocess.DEVNULL if stdin is None else stdin,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True) as process:
         output = bytearray()
         truncated, timed_out = False, False
@@ -57,7 +66,7 @@ def run_command(project, command, cwd=".", timeout=30, *, confirm=None, approval
                         if not chunk:
                             selector.unregister(key.fileobj)
                             continue
-                        room = OUTPUT_LIMIT - len(output)
+                        room = output_limit - len(output)
                         output.extend(chunk[:room])
                         truncated |= len(chunk) > room
                 if not timed_out:

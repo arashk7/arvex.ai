@@ -23,6 +23,47 @@ from arvex_clt.tools.permissions import command_warning
 
 
 class ClientIntegrationTests(unittest.TestCase):
+    def test_gui_claude_account_is_separate_from_console_and_admin_only(self):
+        admin = Client(self.url, "admin-token", self.local)
+        with self.assertRaisesRegex(ClientError, "403"):
+            self.client._request("/v1/connections", {"provider": "claude_account"})
+        with patch("arvex_server.claude_account.connect_gui", return_value={"reused": True}) as login, \
+             patch("arvex_server.claude_account.account_status", return_value={"ready": True}), \
+             patch("arvex_server.claude.connect_gui", side_effect=AssertionError("Console must not be used")):
+            job = admin._request("/v1/connections", {"provider": "claude_account"})
+            deadline = time.monotonic() + 3
+            while job["status"] in ("starting", "waiting") and time.monotonic() < deadline:
+                job = admin._request("/v1/connections/" + job["id"])
+            self.assertEqual(job["status"], "complete", job)
+            self.assertEqual(admin._request("/v1/config")["provider"], "claude_account")
+            self.assertEqual(admin._request("/v1/agents/aras/config")["provider"], "claude_account")
+            self.assertEqual(admin._request("/v1/models")["models"], ["haiku", "sonnet", "opus"])
+            self.assertIn("claude_account", admin._request("/v1/connections"))
+            login.assert_called_once()
+
+    def test_gui_sandbox_and_connection_controls_require_admin_and_keep_credentials_private(self):
+        admin = Client(self.url, "admin-token", self.local)
+        for path, data in (("/v1/sandbox", {"enabled": True}),
+                           ("/v1/connections", {"provider": "chatgpt"})):
+            with self.assertRaisesRegex(ClientError, "403"):
+                self.client._request(path, data, method="PATCH" if path.endswith("sandbox") else "POST")
+        self.assertFalse(admin._request("/v1/sandbox")["enabled"])
+        updated = admin._request("/v1/sandbox", {"enabled": True, "cpus": 2.0}, method="PATCH")
+        self.assertTrue(updated["enabled"])
+        self.assertEqual(updated["cpus"], 2.0)
+        with self.assertRaisesRegex(ClientError, "400"):
+            admin._request("/v1/sandbox", {"network": "host"}, method="PATCH")
+        with patch("arvex_server.chatgpt.connect", return_value={"reused": True, "access_token": "NEVER RETURN"}), \
+             patch("arvex_server.connections.update_project_configuration", return_value={}):
+            job = admin._request("/v1/connections", {"provider": "chatgpt"})
+            deadline = time.monotonic() + 3
+            while job["status"] in ("starting", "waiting") and time.monotonic() < deadline:
+                job = admin._request("/v1/connections/" + job["id"])
+            self.assertEqual(job["status"], "complete", job)
+            self.assertNotIn("NEVER RETURN", str(job))
+        with self.assertRaisesRegex(ClientError, "400"):
+            admin._request("/v1/connections", {"provider": "chatgpt", "reconnect": "true"})
+
     def test_child_history_review_api_is_owner_scoped_and_admin_only(self):
         import json
         from arvex_server.delegation import WorkSession
@@ -174,6 +215,47 @@ class ClientIntegrationTests(unittest.TestCase):
         statuses = self.provider.step.call_args.kwargs["schema"]["properties"]["status"]["enum"]
         self.assertNotIn("mcp", statuses)
 
+    def test_precise_remote_tools_and_usage_report_keep_execution_on_client(self):
+        from hashlib import sha256
+        import json
+
+        content = "".join(f"client line {number}\n" for number in range(1, 1501))
+        (self.local / "large.txt").write_text(content)
+        (self.project / "large.txt").write_text("SERVER PRIVATE CONTENT")
+        self.provider.model = "fixture-model"
+        self.provider.last_usage = {"input_tokens": 30, "output_tokens": 4}
+        self.provider.step.side_effect = [
+            {"status": "search", "path": "large.txt", "content": '{"query":"client line 1400"}', "text": ""},
+            {"status": "read_range", "path": "large.txt", "content": '{"start":1400,"end":1401}', "text": ""},
+            {"status": "patch", "path": "large.txt", "content": json.dumps({"sha256": sha256(content.encode()).hexdigest(), "old": "client line 1400\n", "new": "updated\n"}), "text": ""},
+            {"status": "final", "path": "", "content": "", "text": "Updated the client file."},
+        ]
+        self.assertEqual(self.client.chat("aras", "Find and update line 1400"), "Updated the client file.")
+        self.assertIn("updated\n", (self.local / "large.txt").read_text())
+        self.assertEqual((self.project / "large.txt").read_text(), "SERVER PRIVATE CONTENT")
+        self.assertNotIn("SERVER PRIVATE CONTENT", str(self.provider.step.call_args_list))
+        self.approvals.assert_called_once()
+        self.assertEqual(self.approvals.call_args.args[0].operation, "patch")
+        with self.assertRaisesRegex(ClientError, "403"):
+            self.client._request("/v1/agents/aras/execution")
+        admin = Client(self.url, "admin-token", self.local)
+        report = admin._request("/v1/agents/aras/execution")
+        self.assertEqual(report["totals"]["calls"], 4)
+        self.assertEqual(report["totals"]["input_tokens"], 120)
+        self.assertNotIn("client line 1400", str(report))
+        config = admin._request("/v1/agents/aras/config", {"context_limit": 24000, "max_model_calls": 5}, method="PATCH")
+        self.assertEqual(config["context_limit"], 24000)
+        self.assertEqual(config["max_model_calls"], 5)
+
+    def test_legacy_client_turns_do_not_advertise_new_file_operations(self):
+        self.provider.step.return_value = {"status": "final", "text": "Legacy works.", "path": "", "content": ""}
+        result = self.client._request("/v1/client/agents/aras/chat", {"message": "Hello", "message_id": "legacy-client"})
+        self.assertEqual(result["answer"], "Legacy works.")
+        statuses = self.provider.step.call_args.kwargs["schema"]["properties"]["status"]["enum"]
+        self.assertIn("read", statuses)
+        self.assertNotIn("read_range", statuses)
+        self.assertNotIn("next_after", self.provider.step.call_args.args[0])
+
     def test_remote_subagent_uses_only_scoped_client_files(self):
         import json
         from arvex_server.workflow import WorkflowStore
@@ -182,7 +264,8 @@ class ClientIntegrationTests(unittest.TestCase):
         (self.project / "notes.txt").write_text("SERVER SECRET")
         child = Mock()
         child.step.side_effect = [
-            {"status": "read", "text": "", "path": "notes.txt", "content": ""},
+            {"status": "read_range", "text": "", "path": "notes.txt", "content": '{"start":1,"end":1}'},
+            {"status": "search", "text": "", "path": "notes.txt", "content": '{"query":"CLIENT"}'},
             {"status": "final", "text": "Read client notes.", "path": "", "content": ""},
         ]
         spawn = {"task": "Read the scoped notes", "name": "reader", "model_tier": "fast", "scope": [{"path": "notes.txt", "kind": "file"}]}
@@ -327,7 +410,9 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertNotIn("instructions", manifest)
         update_configuration(self.agent, tools=["filesystem"], file_access="read")
         manifest = self.client.agent_tools("aras")
-        self.assertEqual(manifest["tools"][0]["operations"], ["list", "read"])
+        self.assertEqual(manifest["tools"][0]["operations"], ["list", "read", "read_range", "search"])
+        legacy = self.client._request("/v1/client/agents/aras/tools")
+        self.assertEqual(legacy["tools"][0]["operations"], ["list", "read"])
         self.assertFalse(manifest["terminal_access"])
         manifest["tools"][0]["executor"] = "download-and-execute"
         with patch.object(self.client, "_request", return_value=manifest):

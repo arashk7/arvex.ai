@@ -166,7 +166,7 @@ export function Constellation({ agents, states, project, selectedAgent, placemen
 export function WorkspaceWindow({ window: item, title, icon: Icon = Command, status, activity, onFocus, onClose, onMinimise, children, actions }) {
   const ref = useRef(null), drag = useRef(null);
   const [bounds, setBounds] = useState(() => {
-    const width = Math.min(item.tab === "chat" ? 980 : 780, innerWidth - 16);
+    const width = Math.min(item.agent ? 980 : 780, innerWidth - 16);
     const height = Math.max(200, Math.min(710, innerHeight - (innerWidth <= 640 ? 220 : 170)));
     return { x: clamp(110 + item.offset * 25, 8, innerWidth - width - 8), y: clamp(92 + item.offset * 22, 76, innerHeight - height - (innerWidth <= 640 ? 125 : 70)), width, height };
   });
@@ -181,7 +181,7 @@ export function WorkspaceWindow({ window: item, title, icon: Icon = Command, sta
     <header className="constellation-window-bar" onPointerDown={(event) => { if (!maximised) start(event); }} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} onDoubleClick={(event) => { if (!event.target.closest("button")) setMaximised(!maximised); }}>
       <span className="window-icon"><Icon size={17} /></span><h2 id={titleId}>{title}</h2>{status && <Status value={status} activity={activity} />}<div className="window-actions"><button aria-label={`Minimise ${title}`} onClick={onMinimise}><Minus size={16} /></button><button aria-label={`${maximised ? "Restore" : "Maximise"} ${title}`} onClick={() => setMaximised(!maximised)}><Maximize2 size={14} /></button><button aria-label={`Close ${title}`} onClick={onClose}><X size={17} /></button></div>
     </header>
-    {actions && <nav className="window-shortcuts" aria-label={`${item.agent} window actions`}>{actions}</nav>}
+    {actions && <nav className="window-shortcuts" role="tablist" aria-label={`${item.agent} tabs`}>{actions}</nav>}
     <div className="constellation-window-content">{children}</div>{!maximised && <button className="window-resize" aria-label={`Resize ${title}`} onPointerDown={(event) => start(event, true)} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} onKeyDown={(event) => { if (["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"].includes(event.key)) { event.preventDefault(); setBounds((current) => ({ ...current, width: clamp(current.width + (event.key === "ArrowRight" ? 25 : event.key === "ArrowLeft" ? -25 : 0), Math.min(360, innerWidth - 16), innerWidth - current.x - 8), height: clamp(current.height + (event.key === "ArrowDown" ? 25 : event.key === "ArrowUp" ? -25 : 0), 260, innerHeight - current.y - (innerWidth <= 640 ? 130 : 54)) })); } }} />}
   </section>;
 }

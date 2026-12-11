@@ -3,12 +3,15 @@
 from base64 import urlsafe_b64encode
 import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import secrets
-from threading import Event, Thread
+import stat
+from threading import Event, Lock, Thread
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, build_opener
 import uuid
 import webbrowser
@@ -21,6 +24,7 @@ import uvicorn
 
 from .provider import NoRedirect
 from .settings import ArvexError, read_json, write_json
+from arvex_clt.tools.file_manager import _open_directory
 
 
 _ISSUER = "https://auth.openai.com"
@@ -31,6 +35,7 @@ _SCOPES = "openid profile email offline_access resource.invoke chatgpt.tokens.us
 _PLAN_SCOPES = {"resource.invoke", "chatgpt.tokens.use.direct"}
 _EXPIRED_REFRESH = {"invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
                     "refresh_token_invalidated", "refresh_token_reused"}
+APP_NAME = "arvex"
 
 
 class OAuthError(ArvexError):
@@ -87,12 +92,27 @@ def _callback(query, state, client_id):
     return code, issued
 
 
-def _authorize(host, previous, show, timeout=180):
+def _authorize(host, previous, show, timeout=180, *, open_browser=None, cancelled=None,
+               on_ready=None, on_registered=None, use_hint=True):
     state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
     client_id = previous.get("client_id")
     result = []
     completed = Event()
+    result_lock = Lock()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    def accept(query):
+        if cancelled is not None and cancelled.is_set():
+            raise ArvexError("ChatGPT sign-in was cancelled.")
+        if query.get("state") != [state]:
+            raise ArvexError("The ChatGPT sign-in state did not match.")
+        with result_lock:
+            if not result:
+                try:
+                    result.append(_callback(query, state, client_id))
+                except ArvexError as error:
+                    result.append(error)
+                completed.set()
 
     @app.get(_CALLBACK, response_class=PlainTextResponse)
     async def callback(request: APIRequest):
@@ -100,14 +120,10 @@ def _authorize(host, previous, show, timeout=180):
             query = parse_qs(request.url.query, keep_blank_values=True, max_num_fields=20)
         except ValueError:
             return PlainTextResponse("Invalid sign-in callback", status_code=400)
-        if query.get("state") != [state]:
+        try:
+            accept(query)
+        except ArvexError:
             return PlainTextResponse("Invalid sign-in state", status_code=400)
-        if not result:
-            try:
-                result.append(_callback(query, state, client_id))
-            except ArvexError as error:
-                result.append(error)
-            completed.set()
         return PlainTextResponse("Return to Arvex to see your sign-in result.",
                                  headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
 
@@ -124,7 +140,7 @@ def _authorize(host, previous, show, timeout=180):
             "code_challenge": urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("="),
         }
         if not client_id:
-            params["agent_name_hint"] = "Arvex"
+            params["agent_name_hint"] = APP_NAME
         elif not _PLAN_SCOPES.issubset(previous.get("scopes", [])):
             params["prompt"] = "consent"
         authorize = _ISSUER + "/api/accounts/authorize?"
@@ -136,11 +152,25 @@ def _authorize(host, previous, show, timeout=180):
                 time.sleep(0.01)
             if not server.started:
                 raise ArvexError("Could not start the ChatGPT sign-in callback server.")
+            # Never include retained identity tokens in console output or GUI status.
             show("Continue with ChatGPT in your browser. If it does not open, visit:\n" + authorize + urlencode(params))
-            if previous.get("id_token"):
+            if use_hint and previous.get("id_token"):
                 params["id_token_hint"] = previous["id_token"]
-            webbrowser.open(authorize + urlencode(params))
-            completed.wait(max(0, deadline - time.monotonic()))
+            def submit_callback(value):
+                parsed = urlsplit(value)
+                if parsed._replace(query="", fragment="").geturl() != redirect_uri or parsed.fragment:
+                    raise ArvexError("Paste the full callback URL from this ChatGPT sign-in attempt.")
+                try:
+                    accept(parse_qs(parsed.query, keep_blank_values=True, max_num_fields=20))
+                except ValueError:
+                    raise ArvexError("Invalid ChatGPT callback URL.") from None
+            if on_ready is not None:
+                on_ready(submit_callback)
+            (open_browser or webbrowser.open)(authorize + urlencode(params))
+            while not completed.is_set() and time.monotonic() < deadline:
+                if cancelled is not None and cancelled.is_set():
+                    raise ArvexError("ChatGPT sign-in was cancelled.")
+                completed.wait(min(.2, max(0, deadline - time.monotonic())))
         finally:
             server.should_exit = True
             worker.join(timeout=10)
@@ -149,6 +179,10 @@ def _authorize(host, previous, show, timeout=180):
     if isinstance(result[0], ArvexError):
         raise result[0]
     code, issued = result[0]
+    if on_registered is not None:
+        on_registered(issued)
+    if cancelled is not None and cancelled.is_set():
+        raise ArvexError("ChatGPT sign-in was cancelled.")
     return issued, nonce, _exchange(grant_type="authorization_code", client_id=issued, code=code,
                                      code_verifier=verifier, redirect_uri=redirect_uri)
 
@@ -196,14 +230,134 @@ def _available_models(token):
     return available
 
 
-def _store(path):
+def shared_directory(*, create=False):
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    root = base.expanduser() / "arvex"
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.exists():
+        with _open_directory(root) as directory:
+            info = os.fstat(directory)
+            if info.st_uid != os.getuid():
+                raise ArvexError("The shared Arvex credentials directory must be owned by this user with mode 0700.")
+            if create:
+                os.fchmod(directory, 0o700)
+            elif info.st_mode & 0o077 and (root / "chatgpt.json").exists():
+                raise ArvexError("The shared Arvex credentials directory must use mode 0700.")
+    return root
+
+
+def _read_connections(path):
     try:
-        data = read_json(path)
+        with _open_directory(path.parent) as directory:
+            descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(descriptor, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid()
+                        or info.st_size > 1_000_000):
+                    raise ArvexError("ChatGPT connections must be an owned regular private file.")
+                data = json.loads(stream.read(1_000_001))
     except FileNotFoundError:
+        return None
+    except (OSError, ValueError, UnicodeError) as error:
+        raise ArvexError("The saved ChatGPT connections could not be read securely.") from error
+    if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+        raise ArvexError("The saved ChatGPT connections could not be read.")
+    if any(not isinstance(key, str) or not isinstance(value, dict) for key, value in data["accounts"].items()):
+        raise ArvexError("The saved ChatGPT account records are invalid.")
+    return data
+
+
+def _store(path):
+    data = _read_connections(path)
+    if data is None:
         return {"host_id": "urn:uuid:" + str(uuid.uuid4()), "accounts": {}}
     if not isinstance(data.get("host_id"), str) or not isinstance(data.get("accounts"), dict):
         raise ArvexError("The saved ChatGPT connections could not be read.")
     return data
+
+
+def _location(directory, account):
+    local = _read_connections(Path(directory) / "chatgpt.json") or {}
+    record = local.get("accounts", {}).get(account, {})
+    if record.get("connection"):
+        return shared_directory(), record["connection"]
+    if record:
+        return Path(directory), account
+    return shared_directory(), account
+
+
+def account_record(directory, account):
+    root, key = _location(directory, account)
+    store = _read_connections(root / "chatgpt.json") or {}
+    return store.get("accounts", {}).get(key, {})
+
+
+def saved_accounts(directory):
+    shared = _read_connections(shared_directory() / "chatgpt.json") or {}
+    local = _read_connections(Path(directory) / "chatgpt.json") or {}
+    names = sorted(set(shared.get("accounts", {})) | set(local.get("accounts", {})))
+    return [{"account": name, "email": account_record(directory, name).get("email", ""),
+             "ready": bool(account_record(directory, name).get("access_token"))} for name in names]
+
+
+def set_model(directory, account, model):
+    root, key = _location(directory, account)
+    with _lock(root):
+        store = _store(root / "chatgpt.json")
+        if key not in store["accounts"]:
+            raise ArvexError("Choose a saved ChatGPT connection first.")
+        store["accounts"][key]["model"] = model
+        write_json(root / "chatgpt.json", store)
+
+
+def _link(directory, account, key):
+    if directory.resolve() == shared_directory().resolve():
+        return
+    with _lock(directory):
+        store = _store(directory / "chatgpt.json")
+        store["accounts"][account] = {"connection": key}
+        write_json(directory / "chatgpt.json", store)
+
+
+def _prepare_connection(directory, account):
+    root = shared_directory(create=True)
+    if directory.resolve() == root.resolve():
+        with _lock(root):
+            path = root / "chatgpt.json"
+            if not path.exists():
+                write_json(path, _store(path))
+        return root, account
+    # Migrate only during an explicit connect action. Retain every existing client
+    # ID and its host identity; never mix rotating tokens from different registrations.
+    with _lock(directory):
+        local = _read_connections(directory / "chatgpt.json") or {}
+        previous = local.get("accounts", {}).get(account, {})
+        if previous.get("connection"):
+            return root, previous["connection"]
+        with _lock(root):
+            path = root / "chatgpt.json"
+            store = _store(path)
+            if not path.exists() and local.get("host_id"):
+                store["host_id"] = local["host_id"]
+            key = account
+            if previous:
+                match = next((name for name, record in store["accounts"].items()
+                              if record.get("client_id") == previous.get("client_id")
+                              and record.get("subject") == previous.get("subject")), None)
+                if match is not None:
+                    key = match
+                else:
+                    if key in store["accounts"]:
+                        key = account[:15] + "-" + hashlib.sha256(previous["client_id"].encode()).hexdigest()[:32]
+                        if key in store["accounts"]:
+                            raise ArvexError("A saved ChatGPT connection label conflicts with this registration.")
+                    store["accounts"][key] = {**previous, "host_id": local.get("host_id", store["host_id"])}
+            write_json(path, store)
+        if previous:
+            local["accounts"][account] = {"connection": key}
+            write_json(directory / "chatgpt.json", local)
+    return root, key
 
 
 def _lock(directory):
@@ -218,56 +372,91 @@ def _save_connection(path, account, previous, record):
                 or current.get("subject") != previous.get("subject")):
             raise ArvexError("The saved ChatGPT account changed during sign-in. Run setup again.")
         store["accounts"][account] = record
+        store.get("pending", {}).pop(account, None)
         write_json(path, store)
 
 
-def connect(directory, account, model, show=print):
+def connect(directory, account, model, show=print, *, authorize=None, reconnect=False):
     if not isinstance(account, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,47}", account):
         raise ArvexError("Use a ChatGPT account label of 1–48 letters, digits, underscores, or hyphens.")
-    path = directory / "chatgpt.json"
+    directory = Path(directory)
+    root = shared_directory(create=True)
+    path = root / "chatgpt.json"
     try:
-        with _lock(directory):
-            store = _store(path)
-            if not path.exists():
-                write_json(path, store)
-            previous = store["accounts"].get(account, {})
-        client_id, nonce, tokens = _authorize(store["host_id"], previous, show)
-        claims = _identity(tokens.get("id_token"), client_id, nonce, previous.get("subject"))
-        record = {"client_id": client_id, "subject": claims["sub"], "id_token": tokens["id_token"],
-                  **_token_fields(tokens)}
-        granted = "access_token" in record
-        if granted:
-            try:
+        # Serialize migration and sign-in across projects, while token refresh
+        # continues using the separate short-lived credentials lock.
+        with FileLock(root / "chatgpt-connect.lock", timeout=0, mode=0o600):
+            root, key = _prepare_connection(directory, account)
+            with _lock(root):
+                store = _store(path)
+                previous = store["accounts"].get(key, {})
+            reused = False
+            if not reconnect and previous.get("refresh_token") and _PLAN_SCOPES.issubset(previous.get("scopes", [])):
+                try:
+                    token, selected = credentials(root, key, require_model=False)
+                except ArvexError:
+                    previous = account_record(root, key)
+                    if previous.get("refresh_token"):
+                        raise  # A network/provider failure must not trigger registration.
+                else:
+                    record = account_record(root, key)
+                    reused = True
+                    if model is not None or not selected:
+                        models = _available_models(token)
+                        if model is not None and model not in models:
+                            raise ArvexError("That model is unavailable for this ChatGPT account.")
+                        set_model(root, key, model or models[0])
+            if not reused:
+                pending = store.get("pending", {}).get(key, {})
+                auth_previous = previous or pending
+                host = auth_previous.get("host_id", store["host_id"])
+                def registered(issued):
+                    if previous.get("client_id"):
+                        return
+                    with _lock(root):
+                        current = _store(path)
+                        current.setdefault("pending", {})[key] = {"client_id": issued, "host_id": host}
+                        write_json(path, current)
+                client_id, nonce, tokens = (authorize or _authorize)(host, auth_previous, show, on_registered=registered)
+                claims = _identity(tokens.get("id_token"), client_id, nonce, previous.get("subject"))
+                record = {"client_id": client_id, "host_id": host, "subject": claims["sub"],
+                          "email": claims.get("email", ""), "id_token": tokens["id_token"], **_token_fields(tokens)}
+                if previous.get("model"):
+                    record["model"] = previous["model"]
+                _save_connection(path, key, previous, record)
+                _link(directory, account, key)
+                if "access_token" not in record:
+                    raise ArvexError("ChatGPT plan usage was not granted. Reconnect and approve plan usage in your browser.")
                 models = _available_models(record["access_token"])
                 if model is not None and model not in models:
                     raise ArvexError("That model is unavailable for this ChatGPT account. Available: " + ", ".join(models))
-            except ArvexError:
-                if not previous:
-                    _save_connection(path, account, previous, record)
-                raise
-            selected = model or previous.get("model")
-            record["model"] = selected if selected in models else models[0]
-        _save_connection(path, account, previous, record)
+                selected = model or previous.get("model")
+                set_model(root, key, selected if selected in models else models[0])
+            _link(directory, account, key)
     except Timeout:
         raise ArvexError("The ChatGPT connection is busy. Try again shortly.") from None
-    if not granted:
-        raise ArvexError("ChatGPT plan usage was not granted. Rerun setup and approve plan usage in your browser.")
-    show(f"Connected ChatGPT account {account} using {record['model']}.")
+    show(f"Connected ChatGPT account {account} using {account_record(root, key)['model']}.")
+    return {"account": account, "reused": reused}
 
 
-def credentials(directory, account):
+def credentials(directory, account, *, require_model=True):
+    directory, account = _location(directory, account)
     path = directory / "chatgpt.json"
     reconnect = f"Reconnect with arvex setup --openai {account}."
     try:
         with _lock(directory):
             store = _store(path)
             record = store["accounts"].get(account, {})
+            if record.get("connection"):
+                # Migration can finish between path resolution and taking the
+                # legacy file's lock. Resolve again under its project->shared lock order.
+                return credentials(directory, account, require_model=require_model)
             if "access_token" not in record or not _PLAN_SCOPES.issubset(record.get("scopes", [])):
                 raise ArvexError("ChatGPT plan usage is unavailable. " + reconnect)
-            if not record.get("model"):
+            if require_model and not record.get("model"):
                 raise ArvexError("No ChatGPT model is selected. " + reconnect)
             if record["expires_at"] > time.time() + 60:
-                return record["access_token"], record["model"]
+                return record["access_token"], record.get("model")
             try:
                 tokens = _exchange(grant_type="refresh_token", client_id=record["client_id"],
                                    refresh_token=record["refresh_token"])
@@ -284,6 +473,6 @@ def credentials(directory, account):
             write_json(path, store)
             if "access_token" not in record:
                 raise ArvexError("The ChatGPT connection is no longer authorized. " + reconnect)
-            return record["access_token"], record["model"]
+            return record["access_token"], record.get("model")
     except Timeout:
         raise ArvexError("The ChatGPT connection is busy. Try again shortly.") from None

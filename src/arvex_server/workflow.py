@@ -10,6 +10,7 @@ from .settings import ArvexError
 
 
 ACTIVE = ("queued", "running")
+MAX_SUBAGENTS = 8
 ACTIVITIES = ("chatting", "analysing", "planning", "developing", "supervising", "researching", "testing", "reviewing", "executing")
 
 
@@ -20,9 +21,9 @@ def operation_activity(operation):
         return "supervising"
     if operation == "review_subagent":
         return "reviewing"
-    if operation in ("create", "edit", "delete", "mkdir"):
+    if operation in ("create", "edit", "delete", "mkdir", "patch"):
         return "developing"
-    if operation in ("list", "read", "load_skill"):
+    if operation in ("list", "read", "read_range", "search", "load_skill", "find_tools", "describe_tool", "read_artifact"):
         return "researching"
     if operation in ("execute", "mcp"):
         return "executing"
@@ -59,6 +60,18 @@ class WorkflowStore:
                 CREATE TABLE IF NOT EXISTS task_history (
                     id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, role TEXT NOT NULL,
                     content TEXT NOT NULL, created REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS model_calls (
+                    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, worker TEXT NOT NULL,
+                    created REAL NOT NULL, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS task_requests (
+                    request_id TEXT PRIMARY KEY, signature TEXT NOT NULL, task_id TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS tool_artifacts (
+                    id TEXT PRIMARY KEY, run_id TEXT NOT NULL, worker TEXT NOT NULL,
+                    created REAL NOT NULL, operation TEXT NOT NULL, content TEXT NOT NULL,
+                    original_chars INTEGER NOT NULL, sha256 TEXT NOT NULL
                 );
             ''')
             db.execute("BEGIN IMMEDIATE")

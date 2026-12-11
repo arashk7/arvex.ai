@@ -34,16 +34,20 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 import uvicorn
 
 from arvex_clt import Client
-from arvex_clt.tools.file_manager import FILE_TOOLS, WRITE_OPERATIONS
+from arvex_clt.tools.file_manager import FILE_TOOLS, LEGACY_FILE_OPERATIONS, WRITE_OPERATIONS
 from arvex_clt.tools.permissions import validate_approval_mode
 
 from .agent import agent_names, create_agent, load_agent, project_directory, validate_name
 from .configuration import configuration, update_configuration
-from .project_config import available_models, project_configuration, update_project_configuration
+from .project_config import (available_models, project_configuration, update_project_configuration,
+                             sandbox_configuration, update_sandbox_configuration)
+from .connections import ConnectionManager
 from .skills import available_skills, save_skill
+from .tools.plugins import internet_access
 from .settings import ArvexError, read_json, write_json
 from .remote import RemoteTurn, TurnConflict
-from .workflow import WorkflowStore, project_subagents
+from .workflow import MAX_SUBAGENTS, WorkflowStore, project_subagents
+from .execution import execution_report
 from .delegation import WorkSession, cancel_project_subagents, cancel_subagent, message_subagent
 
 
@@ -181,8 +185,9 @@ class AgentRuntime:
             self.refresh_history_revision()
             if body.message_id in self.client_turns:
                 turn = self.client_turns[body.message_id]
-                if (turn.message, turn.file_access, turn.terminal_access) != (
-                        body.message, body.file_access, body.terminal_access):
+                if (turn.message, turn.file_access, turn.terminal_access, turn.file_operations) != (
+                        body.message, body.file_access, body.terminal_access,
+                        tuple(LEGACY_FILE_OPERATIONS if body.file_operations is None else body.file_operations)):
                     raise TurnConflict("This message ID is already bound to another client request.")
             else:
                 for key, old in list(self.client_turns.items()):
@@ -191,7 +196,7 @@ class AgentRuntime:
                 if len(self.client_turns) >= 100:
                     raise TurnConflict("Too many client turns are pending for this agent.")
                 turn = RemoteTurn(self.agent, body.message, body.message_id,
-                                  body.file_access, body.terminal_access, self.demo)
+                                  body.file_access, body.terminal_access, self.demo, file_operations=body.file_operations)
                 self.client_turns[body.message_id] = turn
                 self.executor.submit(turn.run)
         return turn.response()
@@ -270,6 +275,7 @@ class ClientChatRequest(ChatRequest):
     message_id: str = Field(min_length=1, max_length=200)
     file_access: Literal["none", "read", "write"] = "read"
     terminal_access: bool = False
+    file_operations: list[Literal["list", "read", "create", "edit", "delete", "mkdir", "read_range", "search", "patch"]] | None = Field(default=None, max_length=9)
 
 
 class ClientToolResult(BaseModel):
@@ -288,10 +294,11 @@ class ClientToolResult(BaseModel):
 
 class ClientToolCall(BaseModel):
     id: str
-    operation: Literal["list", "read", "create", "edit", "delete", "mkdir", "execute"]
+    operation: Literal["list", "read", "create", "edit", "delete", "mkdir", "read_range", "search", "patch", "execute"]
     path: str
     content: str
     approval_mode: Literal["ask", "always"] = "ask"
+    internet_access: bool = False
     scope: dict[str, Any] | None = None
 
 
@@ -351,6 +358,7 @@ class AgentUpdate(BaseModel):
     config_dir: str | None = None
     file_access: Literal["none", "read", "write"] | None = None
     approval_mode: Literal["ask", "always"] | None = None
+    internet_access: bool | None = None
     active_channel: Literal["terminal", "telegram"] | None = None
     tools: list[Literal["filesystem", "terminal"]] | None = None
     skills: list[str] | None = None
@@ -358,7 +366,9 @@ class AgentUpdate(BaseModel):
     planning_enabled: bool | None = None
     subagents_enabled: bool | None = None
     subagent_access: Literal["none", "read", "write"] | None = None
-    max_subagents: int | None = Field(default=None, ge=1, le=4)
+    max_subagents: int | None = Field(default=None, ge=1, le=MAX_SUBAGENTS)
+    context_limit: int | None = Field(default=None, ge=16000, le=256000)
+    max_model_calls: int | None = Field(default=None, ge=1, le=32)
 
 
 class SubagentTask(BaseModel):
@@ -369,6 +379,7 @@ class SubagentTask(BaseModel):
     model_tier: Literal["fast", "balanced", "advanced"] = "balanced"
     access: Literal["none", "read", "write"] = "read"
     scope: list[dict[str, str]] = Field(default_factory=list, max_length=8)
+    request_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class SubagentMessage(BaseModel):
@@ -386,11 +397,23 @@ class SubagentReview(BaseModel):
 class ProjectUpdate(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     theme: Literal["light", "dark"] | None = None
-    provider: Literal["openai", "chatgpt", "claude"] | None = None
+    provider: Literal["openai", "chatgpt", "claude", "claude_account"] | None = None
     account: str | None = None
     model: str | None = None
     model_tiers: dict[Literal["fast", "balanced", "advanced"], str] | None = None
     api_key: str | None = None
+
+
+class ConnectionStart(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    provider: Literal["chatgpt", "claude", "claude_account"]
+    account: str = Field(default="default", pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+    reconnect: bool = False
+
+
+class ConnectionInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    value: str = Field(min_length=1, max_length=16000)
 
 
 class SkillUpdate(BaseModel):
@@ -402,6 +425,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     """Build the project's FastAPI application; lifespan owns agent/MCP sessions."""
     project = project_directory(project).resolve()
     runtime = ProjectRuntime(project, demo, interactive=gui)
+    connections = ConnectionManager(project)
     security = HTTPBearer(auto_error=False)
     show_api_docs = not gui or client_token is not None
 
@@ -427,6 +451,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
             await to_thread.run_sync(runtime.initialize)
             yield
         finally:
+            await to_thread.run_sync(connections.close)
             await to_thread.run_sync(runtime.close)
 
     app = FastAPI(title="Arvex project API", version="1", lifespan=lifespan,
@@ -435,6 +460,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                   responses={400: {"model": ErrorResponse}, 401: {"model": ErrorResponse},
                              404: {"model": ErrorResponse}, 503: {"model": ErrorResponse}})
     app.state.runtime = runtime
+    app.state.connections = connections
 
     @app.middleware("http")
     async def guard_requests(request: APIRequest, call_next):
@@ -446,7 +472,11 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
             if error := authorization_error(request.headers.get("Authorization"), request.url.path):
                 return JSONResponse({"error": error[1]}, status_code=error[0],
                                     headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"})
-        if (request.method == "PATCH" and path.endswith("/config")) or (
+        if (request.method == "PATCH" and path == "/v1/sandbox") or (
+            request.method == "POST" and (path == "/v1/connections" or path.startswith("/v1/connections/") and path.endswith("/input"))
+        ) or (
+            request.method == "PATCH" and path.endswith("/config")
+        ) or (
             request.method == "PUT" and "/skills/" in path
         ) or (
             request.method == "POST" and path.rstrip("/").endswith(("/chat", "/results", "/agents", "/subagents", "/messages", "/review"))
@@ -540,6 +570,10 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     def agent_work(agent=Depends(selected_agent)):
         return WorkflowStore(agent).snapshot()
 
+    @app.get("/v1/agents/{name}/execution")
+    def agent_execution(agent=Depends(selected_agent)):
+        return execution_report(agent)
+
     @app.post("/v1/agents/{name}/subagents", status_code=201)
     def delegate_task(body: SubagentTask, agent=Depends(selected_agent)):
         # Admin requests explicitly grant this task's paths. Client chat still
@@ -584,6 +618,40 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     @app.get("/v1/models")
     def project_models():
         return available_models(project / ".arvex")
+
+    @app.get("/v1/sandbox")
+    def sandbox_config():
+        return sandbox_configuration(project)
+
+    @app.patch("/v1/sandbox")
+    def edit_sandbox(body: dict[str, Any]):
+        return update_sandbox_configuration(project, body)
+
+    @app.get("/v1/connections")
+    def saved_connections():
+        from .chatgpt import saved_accounts
+        from .claude import saved_profiles
+        from .claude_account import saved_accounts as claude_accounts
+        return {"chatgpt": saved_accounts(project / ".arvex"), "claude": saved_profiles(), "claude_account": claude_accounts()}
+
+    @app.post("/v1/connections", status_code=202)
+    def connect_provider(body: ConnectionStart):
+        identifier = connections.start(body.provider, body.account, reconnect=body.reconnect)
+        return connections.status(identifier)
+
+    @app.get("/v1/connections/{identifier}")
+    def connection_status(identifier: str):
+        return connections.status(identifier)
+
+    @app.post("/v1/connections/{identifier}/input")
+    def complete_connection(identifier: str, body: ConnectionInput):
+        connections.submit(identifier, body.value)
+        return connections.status(identifier)
+
+    @app.delete("/v1/connections/{identifier}")
+    def cancel_connection(identifier: str):
+        connections.cancel(identifier)
+        return connections.status(identifier)
 
     @app.get("/v1/agents/{name}/models")
     def agent_models(agent=Depends(selected_agent)):
@@ -658,7 +726,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return runtime.runtime(agent).clear_history()
 
     @client_api.get("/agents/{name}/tools")
-    def client_tools(agent=Depends(selected_agent)):
+    def client_tools(file_tools: str = "legacy", agent=Depends(selected_agent)):
         # Only portable tool definitions cross this boundary, never server paths,
         # MCP launch commands, instructions, or credentials.
         data = read_json(agent.path / "agent.json")
@@ -668,12 +736,14 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         tools = []
         if access != "none":
             tools.append({"name": "filesystem", "executor": "builtin", "version": 1,
-                          "operations": [op for op in FILE_TOOLS if op not in WRITE_OPERATIONS or access == "write"]})
+                          "operations": [op for op in (FILE_TOOLS if file_tools == "precise" else LEGACY_FILE_OPERATIONS)
+                                         if op not in WRITE_OPERATIONS or access == "write"]})
         if data.get("terminal_access") is True:
             tools.append({"name": "terminal", "executor": "builtin", "version": 1, "operations": ["execute"]})
         return {"protocol_version": 1, "execution": "client", "tools": tools,
+                "file_tools": "precise" if file_tools == "precise" else "legacy",
                 "file_access": access, "terminal_access": data.get("terminal_access") is True,
-                "approval_mode": mode}
+                "approval_mode": mode, "internet_access": internet_access(data)}
 
     @client_api.post("/agents/{name}/chat", response_model=ClientToolResponse | ClientFinalResponse)
     def client_chat(body: ClientChatRequest, agent=Depends(selected_agent)):

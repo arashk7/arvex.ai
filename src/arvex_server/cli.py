@@ -13,6 +13,7 @@ from .channels import register_commands
 from .tools.file_manager import FILE_ACCESS
 from .models import MODEL_TIERS
 from arvex_clt.tools.permissions import console_approval
+from arvex_clt.sandbox.cli import register_commands as register_sandbox_commands, run as run_sandbox
 
 
 def choose_agent():
@@ -85,7 +86,11 @@ def main(argv=None):
                       help="Sign in to OpenAI with your ChatGPT account")
     auth.add_argument("--claude", nargs="?", const="default", metavar="PROFILE",
                       help="Sign in to Claude Console with Anthropic's ant CLI")
+    auth.add_argument("--claude-account", nargs="?", const="default", metavar="ACCOUNT",
+                      help="Use your Claude plan through the official Claude Code runtime")
     auth.add_argument("--use-api-key", action="store_true", help="Use the configured or environment OpenAI API key")
+    setup_parser.add_argument("--reconnect", action="store_true",
+                              help="Explicitly reauthorize the selected saved ChatGPT or Claude connection")
     create = commands.add_parser("create-agent", help="Create an agent in agents/NAME")
     create.add_argument("name")
     create.add_argument("--config-dir")
@@ -94,6 +99,8 @@ def main(argv=None):
     create.add_argument("--instructions", default=argparse.SUPPRESS)
     create.add_argument("--file-access", choices=FILE_ACCESS, default="write")
     create.add_argument("--approval-mode", choices=("ask", "always"), default="ask")
+    create.add_argument("--internet", dest="internet_access", action=argparse.BooleanOptionalAction, default=False,
+                        help="Allow internet tools and request sandbox networking within the executing machine's policy")
     config = commands.add_parser("config", help="View and edit an agent in the current project")
     config.add_argument("name", nargs="?", help="Agent name; optional when exactly one exists here")
     config.add_argument("--show", action="store_true", help="Display settings without interactive editing")
@@ -105,8 +112,10 @@ def main(argv=None):
     config.add_argument("--config-dir", help="Shared settings and credentials directory")
     config.add_argument("--file-access", choices=FILE_ACCESS, help="Configure filesystem tools: none/read/write")
     config.add_argument("--approval-mode", choices=("ask", "always"), help="Approve protected operations per call or always")
+    config.add_argument("--internet", dest="internet_access", action=argparse.BooleanOptionalAction, default=None,
+                        help="Allow or disable internet tools and sandbox networking for this agent")
     config.add_argument("--tools", nargs="*", choices=("filesystem", "terminal"),
-                        help="Enable these local plugins; no names disables all. Terminal runs host shell commands")
+                        help="Enable these local plugins; no names disables all. Terminal follows the local sandbox policy")
     config.add_argument("--skills", nargs="*", help="Enable local skill names; pass no names to disable all")
     config.add_argument("--active-channel", choices=("terminal", "telegram"))
     config.add_argument("--planning", dest="planning_enabled", action=argparse.BooleanOptionalAction, default=None)
@@ -121,6 +130,7 @@ def main(argv=None):
     add_service_options(gui, 9000, inherit=True)
     gui.add_argument("--no-browser", action="store_true", help="Print the address without opening the browser")
     register_commands(commands)
+    register_sandbox_commands(commands)
     args = parser.parse_args(argv)
 
     if args.command is not None and (args.terminal_agent or args.message is not None):
@@ -137,16 +147,20 @@ def main(argv=None):
     try:
         if args.command != "setup" and is_agent_directory(Path.cwd()):
             raise ArvexError("Run this command from the project directory containing the agent folders.")
-        if args.command == "setup":
+        if args.command == "sandbox":
+            run_sandbox(args)
+        elif args.command == "setup":
             key = getpass.getpass("OpenAI API key: ") if args.prompt_key else None
             openai = False if args.use_api_key else (True if args.openai else None)
             print(setup(args.config_dir, api_key=key, model=args.model, openai=openai,
-                        claude=args.claude is not None, account=args.claude or args.openai or "default"))
+                        claude=args.claude is not None, account=args.claude_account or args.claude or args.openai or "default",
+                        reconnect=args.reconnect, **({"claude_account": True} if args.claude_account else {})))
         elif args.command == "create-agent":
             options = {"instructions": args.instructions} if hasattr(args, "instructions") else {}
             agent = create_agent(args.name, config_dir=args.config_dir, model=args.model,
                                  model_tier=args.model_tier,
-                                 file_access=args.file_access, approval_mode=args.approval_mode, **options)
+                                 file_access=args.file_access, approval_mode=args.approval_mode,
+                                 internet_access=args.internet_access, **options)
             print(agent.path)
         elif args.command == "agents":
             for name in agent_names():

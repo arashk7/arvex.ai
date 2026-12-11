@@ -30,7 +30,7 @@ class Client:
     """Use a server's agents. No agent creation, editing, or server tool execution API is exposed."""
 
     def __init__(self, server, token, directory=None, *, file_access="write", terminal_access=True,
-                 protected_directory=None, confirm_tool_access=None, approval_mode="ask"):
+                 protected_directory=None, confirm_tool_access=None, approval_mode="ask", sandbox=None):
         if not isinstance(server, str):
             raise ClientError("Provide an http:// or https:// server address.")
         parsed = urlsplit(server)
@@ -50,7 +50,7 @@ class Client:
         self.terminal_access = terminal_access
         self.tools = LocalTools(self.directory, file_access=file_access, terminal_access=terminal_access,
                                 protected_directory=protected_directory, confirm=confirm_tool_access,
-                                approval_mode=approval_mode)
+                                approval_mode=approval_mode, sandbox=sandbox)
         self.approval_mode = approval_mode
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 
@@ -108,16 +108,21 @@ class Client:
     def history(self, agent):
         return self._request(f"/v1/client/agents/{_name(agent)}/history")["messages"]
 
+    def work(self, agent):
+        """Read the selected agent's plan and delegated-task progress with a client token."""
+        return self._request(f"/v1/client/agents/{_name(agent)}/work")
+
     def clear_history(self, agent):
         """Clear the agent's shared transcript while retaining its saved memory."""
         return self._request(f"/v1/client/agents/{_name(agent)}/history", method="DELETE")
 
     def agent_tools(self, agent):
         """Obtain portable tool definitions; execute only supported local implementations."""
-        manifest = self._request(f"/v1/client/agents/{_name(agent)}/tools")
+        manifest = self._request(f"/v1/client/agents/{_name(agent)}/tools?file_tools=precise")
         if (manifest.get("protocol_version") != 1 or manifest.get("execution") != "client"
                 or manifest.get("file_access") not in ("none", "read", "write")
                 or not isinstance(manifest.get("terminal_access"), bool)
+                or type(manifest.get("internet_access", False)) is not bool
                 or manifest.get("approval_mode") not in ("ask", "always")
                 or not isinstance(manifest.get("tools"), list)):
             raise ClientError("The server returned an incompatible client tool manifest.")
@@ -134,6 +139,12 @@ class Client:
 
     def chat(self, agent, message, *, message_id=None):
         """Chat and fulfill the agent's tool requests directly on this machine."""
+        try:
+            return self._chat(agent, message, message_id=message_id)
+        finally:
+            self.tools.checkpoint()
+
+    def _chat(self, agent, message, *, message_id=None):
         if not isinstance(message, str) or not message.strip() or len(message) > 12_000:
             raise ClientError("Enter a message of 1–12,000 characters.")
         name = _name(agent)
@@ -141,10 +152,13 @@ class Client:
         levels = ("none", "read", "write")
         access = levels[min(levels.index(self.file_access), levels.index(manifest["file_access"]))]
         operations = {op for tool in manifest["tools"] for op in tool["operations"]}
-        response = self._request(f"/v1/client/agents/{name}/chat", {
+        request = {
             "message": message, "message_id": message_id or uuid4().hex,
             "file_access": access, "terminal_access": self.terminal_access and manifest["terminal_access"],
-        }, retry=True)
+        }
+        if manifest.get("file_tools") == "precise":
+            request["file_operations"] = list(FILE_OPERATIONS)
+        response = self._request(f"/v1/client/agents/{name}/chat", request, retry=True)
         results = {}
         turn_id = response.get("turn_id")
         if not isinstance(turn_id, str) or re.fullmatch(r"[a-f0-9]{32}", turn_id) is None:
@@ -158,11 +172,12 @@ class Client:
                     or re.fullmatch(r"[a-f0-9]{32}", call["id"]) is None
                     or call["operation"] not in operations
                     or call.get("approval_mode", "ask") not in ("ask", "always")
+                    or type(call.get("internet_access", False)) is not bool
                     or len(call["path"]) > 4096 or len(call["content"]) > 12_000):
                 raise ClientError("The server returned an invalid tool request.")
             scope = call.get("scope")
             signature = (call["operation"], call["path"], call["content"], call.get("approval_mode", "ask"),
-                         json.dumps(scope, sort_keys=True))
+                         json.dumps(scope, sort_keys=True), call.get("internet_access", False))
             if call["id"] in results:
                 previous, result = results[call["id"]]
                 if previous != signature:
@@ -170,7 +185,9 @@ class Client:
             else:
                 try:
                     mode = "ask" if manifest["approval_mode"] == "ask" else signature[3]
-                    result = {"call_id": call["id"], "result": self.tools.execute(*signature[:3], approval_mode=mode, scope=scope)}
+                    result = {"call_id": call["id"], "result": self.tools.execute(
+                        *signature[:3], approval_mode=mode, scope=scope,
+                        internet_access=manifest.get("internet_access", False) and signature[5])}
                 except (ArvexError, OSError, UnicodeError) as error:
                     result = {"call_id": call["id"], "error": str(error)[:12_000]}
                 results[call["id"]] = (signature, result)
@@ -178,6 +195,15 @@ class Client:
             if response.get("turn_id") != turn_id:
                 raise ClientError("The server changed the active turn ID.")
         raise ClientError("The server exceeded the client tool request limit.")
+
+    def close(self):
+        self.tools.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, traceback):
+        self.close()
 
 
 def initialize(server, token, directory=None, *, file_access="write", terminal_access=True,

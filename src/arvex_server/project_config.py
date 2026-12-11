@@ -1,5 +1,7 @@
 """Credential-free project settings and models available to the active connection."""
 
+from dataclasses import asdict
+import json
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener
@@ -11,22 +13,44 @@ from .models import connection_key, model_tiers as effective_model_tiers, openai
 from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json
 
 
+def sandbox_configuration(project):
+    from arvex_clt.sandbox import load_config
+    return asdict(load_config(project))
+
+
+def update_sandbox_configuration(project, changes):
+    from arvex_clt.sandbox import SandboxConfig, load_config
+    from arvex_clt.sandbox.review import write_private
+    from arvex_clt.tools.file_manager import _open_directory
+    root = project / ".arvex"
+    root.mkdir(mode=0o700, exist_ok=True)
+    with _open_directory(root), FileLock(root / "sandbox.lock", mode=0o600):
+        proposed = {**asdict(load_config(project)), **changes}
+        config = SandboxConfig.parse(proposed)
+        if len(json.dumps(asdict(config)).encode()) > 64000:
+            raise ArvexError("Sandbox configuration must be below 64 KB.")
+        write_private(root / "sandbox.json", asdict(config))
+    return asdict(config)
+
+
 def project_configuration(project):
     root = config_directory(project / ".arvex")
     data = shared_settings(root)
     provider, account, model = "openai", "", data["model"]
     connected = bool(load_credentials(root).get("openai_api_key"))
-    if data.get("claude_profile"):
+    if data.get("claude_account"):
+        from .claude_account import DEFAULT_MODEL
+        provider, account, model = "claude_account", data["claude_account"], data.get("claude_account_model", DEFAULT_MODEL)
+        connected = True
+    elif data.get("claude_profile"):
         from .claude import DEFAULT_MODEL
         provider, account, model = "claude", data["claude_profile"], data.get("claude_model", DEFAULT_MODEL)
         connected = True
     elif data.get("chatgpt_account"):
+        from .chatgpt import account_record
         provider, account = "chatgpt", data["chatgpt_account"]
-        try:
-            record = read_json(root / "chatgpt.json").get("accounts", {}).get(account, {})
-        except FileNotFoundError:
-            record = {}
-        model, connected = record.get("model"), bool(record)
+        record = account_record(root, account)
+        model, connected = record.get("model"), bool(record.get("access_token"))
     tiers = effective_model_tiers(root, data, fallback=model)
     return {"provider": provider, "account": account, "model": tiers["balanced"],
             "model_tiers": tiers, "default_model_tier": "balanced", "connected": connected,
@@ -55,31 +79,26 @@ def update_project_configuration(project, *, model=None, model_tiers=None, api_k
             return project_configuration(project)
         current = project_configuration(project)
         provider = provider or current["provider"]
-        if provider not in ("openai", "chatgpt", "claude"):
-            raise ArvexError("Choose openai, chatgpt, or claude.")
+        if provider not in ("openai", "chatgpt", "claude", "claude_account"):
+            raise ArvexError("Choose openai, chatgpt, claude_account, or claude (Console).")
         if api_key is not None and provider != "openai":
             raise ArvexError("API keys here are for the OpenAI API connection.")
         if provider == "chatgpt":
+            from .chatgpt import account_record, set_model
             selected = account or data.get("chatgpt_account") or "default"
-            try:
-                saved = read_json(root / "chatgpt.json")
-                record = saved.get("accounts", {}).get(selected)
-            except FileNotFoundError:
-                record = None
+            record = account_record(root, selected)
             if not record:
-                raise ArvexError("Connect this account first with arvex setup --openai " + selected)
+                raise ArvexError("Connect this ChatGPT account in General settings, or run arvex setup --openai " + selected)
             if model is not None:
                 # Preserve credentials during model edits and serialize with token refresh.
                 from .chatgpt import _available_models, credentials
                 token, _ = credentials(root, selected)
                 if model.strip() not in _available_models(token):
                     raise ArvexError("That model is unavailable for this ChatGPT connection.")
-                with FileLock(root / "chatgpt.lock", mode=0o600):
-                    saved = read_json(root / "chatgpt.json")
-                    saved["accounts"][selected]["model"] = model.strip()
-                    write_json(root / "chatgpt.json", saved)
+                set_model(root, selected, model.strip())
             data["chatgpt_account"] = selected
             data.pop("claude_profile", None)
+            data.pop("claude_account", None)
         elif provider == "claude":
             selected = account or data.get("claude_profile") or "default"
             from .claude import _access_token, DEFAULT_MODEL
@@ -87,9 +106,20 @@ def update_project_configuration(project, *, model=None, model_tiers=None, api_k
             data["claude_profile"] = selected
             data["claude_model"] = model.strip() if model else data.get("claude_model", DEFAULT_MODEL)
             data.pop("chatgpt_account", None)
+            data.pop("claude_account", None)
+        elif provider == "claude_account":
+            from .claude_account import account_status, DEFAULT_MODEL
+            selected = account or data.get("claude_account") or "default"
+            if not account_status(selected)["ready"]:
+                raise ArvexError("Connect your Claude account in General settings first.")
+            data["claude_account"] = selected
+            data["claude_account_model"] = model.strip() if model else data.get("claude_account_model", DEFAULT_MODEL)
+            data.pop("claude_profile", None)
+            data.pop("chatgpt_account", None)
         else:
             data.pop("chatgpt_account", None)
             data.pop("claude_profile", None)
+            data.pop("claude_account", None)
             if api_key is not None:
                 data["credentials"]["openai_api_key"] = api_key.strip()
             if model is not None:
@@ -112,6 +142,12 @@ def update_project_configuration(project, *, model=None, model_tiers=None, api_k
 
 def available_models(directory, *, settings=None):
     data = shared_settings(directory) if settings is None else settings
+    if account := data.get("claude_account"):
+        from .claude_account import account_status, MODEL_ALIASES
+        if not account_status(account)["ready"]:
+            raise ArvexError("Reconnect your Claude account in General settings.")
+        return {"provider": "claude_account", "models": list(MODEL_ALIASES), "discovery": "runtime_aliases",
+                "note": "Claude Code model aliases; access and usage limits depend on your Claude plan. No Console API discovery is used."}
     if profile := data.get("claude_profile"):
         from .claude import _access_token
         provider, token = "claude", _access_token(profile)

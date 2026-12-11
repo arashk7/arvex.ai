@@ -12,15 +12,17 @@ from .tools.file_manager import validate_file_access
 from .models import MODEL_TIERS, model_tiers, selected_model, uses_custom_model
 from arvex_clt.tools.permissions import validate_approval_mode
 from .tools.mcp_client import validate_mcp_servers
-from .tools.plugins import connected_tools
+from .tools.plugins import connected_tools, internet_access
 from .skills import available_skills, skill_catalog, skill_instructions
+from .execution import DEFAULT_CONTEXT_LIMIT
+from .workflow import MAX_SUBAGENTS
 
 
 def configuration(agent):
     """Return agent settings and a credential-free description of effective settings."""
     data = read_json(agent.path / "agent.json")
     shared = shared_settings(agent.config_dir)
-    provider = "claude" if shared.get("claude_profile") else "chatgpt" if shared.get("chatgpt_account") else "openai"
+    provider = "claude_account" if shared.get("claude_account") else "claude" if shared.get("claude_profile") else "chatgpt" if shared.get("chatgpt_account") else "openai"
     custom = uses_custom_model(data, shared)
     source = "agent" if custom else "shared"
     tiers = model_tiers(agent.config_dir, shared)
@@ -30,10 +32,13 @@ def configuration(agent):
             "name": agent.name, "instructions": read_instructions(agent.path, data),
             "config_dir": str(agent.config_dir), "file_access": access, "skills": data.get("skills", []),
             "active_channel": data.get("active_channel", "terminal"),
+            "internet_access": internet_access(data),
             "planning_enabled": data.get("planning_enabled", False),
             "subagents_enabled": data.get("subagents_enabled", True),
             "subagent_access": data.get("subagent_access", "read"),
             "max_subagents": data.get("max_subagents", 3),
+            "context_limit": data.get("context_limit", DEFAULT_CONTEXT_LIMIT),
+            "max_model_calls": data.get("max_model_calls", 32),
             "tools": connected_tools(data),
             "mcp_servers": data.get("mcp_servers", {}),
             "available_tools": ["filesystem", "terminal"],
@@ -44,7 +49,7 @@ def configuration(agent):
 
 def update_configuration(agent, **changes):
     """Validate settings together, save atomically, and return a freshly loaded agent."""
-    allowed = {"name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents"}
+    allowed = {"name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "skills", "active_channel", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"}
     if changes.keys() - allowed:
         raise ArvexError("Unknown agent setting: " + ", ".join(sorted(changes.keys() - allowed)))
     name = changes.pop("name", agent.name)
@@ -93,13 +98,16 @@ def update_configuration(agent, **changes):
                     raise ArvexError(f"{key} must be a nonempty string.")
             validate_file_access(data.get("file_access", "none"))
             validate_approval_mode(data.get("approval_mode", "ask"))
-            for flag in ("planning_enabled", "subagents_enabled"):
+            for flag in ("planning_enabled", "subagents_enabled", "internet_access"):
                 if flag in changes and not isinstance(changes[flag], bool):
                     raise ArvexError(flag + " must be a boolean.")
             if "subagent_access" in changes:
                 validate_file_access(changes["subagent_access"])
-            if "max_subagents" in changes and (type(changes["max_subagents"]) is not int or not 1 <= changes["max_subagents"] <= 4):
-                raise ArvexError("max_subagents must be between 1 and 4.")
+            if "max_subagents" in changes and (type(changes["max_subagents"]) is not int or not 1 <= changes["max_subagents"] <= MAX_SUBAGENTS):
+                raise ArvexError(f"max_subagents must be between 1 and {MAX_SUBAGENTS}.")
+            for key, low, high in (("context_limit", 16_000, 256_000), ("max_model_calls", 1, 32)):
+                if key in changes and (type(changes[key]) is not int or not low <= changes[key] <= high):
+                    raise ArvexError(f"{key} must be an integer between {low:,} and {high:,}.")
             if "model" in changes:
                 data["model"] = data["model"].strip()
                 data["model_source"] = "agent"
@@ -169,8 +177,8 @@ def update_configuration(agent, **changes):
 
 def configure_command(agent, args):
     changes = {key: getattr(args, key) for key in
-               ("model", "model_tier", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents")
-               if getattr(args, key) is not None}
+               ("model", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents")
+               if getattr(args, key, None) is not None}
     if args.rename is not None:
         changes["name"] = args.rename
     if changes:
@@ -178,7 +186,7 @@ def configure_command(agent, args):
     if args.show or args.json or changes or not sys.stdin.isatty():
         print(json.dumps(configuration(agent), ensure_ascii=False, indent=2))
         return
-    fields = ["name", "model_tier", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents"]
+    fields = ["name", "model_tier", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "internet_access"]
     while True:
         data = configuration(agent)
         print(f"\nConfiguration for {agent.name} ({agent.path})")
@@ -199,13 +207,14 @@ def configure_command(agent, args):
         hint = {"model_tier": "fast/balanced/advanced; balanced is the default",
                 "file_access": "none/read/write; controls filesystem tools",
                 "approval_mode": "ask/always; hazardous terminal commands always require approval",
+                "internet_access": "true/false; enable internet tools and request sandbox networking within local policy",
                 "skills": "comma-separated local skill names; empty disables all",
                 "tools": "comma-separated filesystem, terminal; empty disables all; terminal runs host commands",
                 "active_channel": "terminal/telegram"}.get(choice, "Enter to keep current")
         value = input(f"New {choice} ({hint}): ")
         if choice in ("skills", "tools"):
             value = [name.strip() for name in value.split(",") if name.strip()]
-        elif choice in ("planning_enabled", "subagents_enabled") and value.lower() in ("true", "false"):
+        elif choice in ("planning_enabled", "subagents_enabled", "internet_access") and value.lower() in ("true", "false"):
             value = value.lower() == "true"
         elif choice == "max_subagents" and value.isdigit():
             value = int(value)

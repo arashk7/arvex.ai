@@ -9,9 +9,10 @@ from anyio.from_thread import start_blocking_portal
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 from arvex_clt.tools.permissions import ApprovalRequest
+from arvex_clt.sandbox import ToolRouter
 
 from ..settings import ArvexError, read_json
-from .plugins import PluginServices
+from .plugins import PluginServices, internet_access
 
 
 def validate_mcp_servers(servers):
@@ -21,7 +22,7 @@ def validate_mcp_servers(servers):
         if not isinstance(name, str) or not name or '/' in name or not isinstance(config, dict):
             raise ArvexError("Each MCP service needs a name without slashes and a connection object.")
         transport = config.get("transport", "stdio")
-        allowed = {"transport", "command", "args", "cwd"} if transport == "stdio" else {"transport", "url"}
+        allowed = {"transport", "command", "args", "cwd"} if transport == "stdio" else {"transport", "url", "execution"}
         if config.keys() - allowed:
             raise ArvexError(f"Unknown connection settings for MCP service {name}.")
         if transport == "stdio":
@@ -32,6 +33,8 @@ def validate_mcp_servers(servers):
             if "cwd" in config and (not isinstance(config["cwd"], str) or not config["cwd"].strip()):
                 raise ArvexError("MCP cwd must be a nonempty directory path.")
         elif transport == "http":
+            if "execution" in config and config["execution"] != "server":
+                raise ArvexError("HTTP MCP execution must be server when specified.")
             if not isinstance(config.get("url"), str) or urlparse(config["url"]).scheme not in ("http", "https") or not urlparse(config["url"]).netloc:
                 raise ArvexError(f"MCP service {name} needs an HTTP or HTTPS URL.")
         else:
@@ -107,10 +110,20 @@ class ToolConnections:
         self.plugins = PluginServices(agent, confirm)
         self.clients = {}
 
-    def start(self):
-        servers = validate_mcp_servers(read_json(self.agent.path / "agent.json").get("mcp_servers", {}))
+    def start(self, *, internet_only=False):
+        data = read_json(self.agent.path / "agent.json")
+        servers = validate_mcp_servers(data.get("mcp_servers", {}))
+        online = internet_access(data)
+        sandboxed = self.plugins.tools.sandbox_policy().enabled
         try:
             for name, config in servers.items():
+                internet = ToolRouter.internet_service(config)
+                if internet and not online:
+                    continue
+                if internet_only and not internet:
+                    continue
+                if sandboxed and not internet:
+                    raise ArvexError("Sandbox sessions only allow HTTP internet MCP services with execution: server; host stdio tools are forbidden.")
                 client = self.clients.setdefault(name, MCPConnection(name, config, self.agent.project))
                 client.start()
         except BaseException:
@@ -118,37 +131,67 @@ class ToolConnections:
             raise
 
     def catalog(self):
+        online = internet_access(read_json(self.agent.path / "agent.json"))
         return {f"{name}/{tool}": definition for name, client in self.clients.items()
+                if online or not ToolRouter.internet_service(client.config)
                 for tool, definition in client.tools.items()}
 
-    def call_mcp(self, target, content):
-        if self.cancelled:
-            raise ArvexError("The agent session was cancelled.")
-        current = validate_mcp_servers(read_json(self.agent.path / "agent.json").get("mcp_servers", {}))
-        name, _, tool = target.partition("/")
-        client = self.clients.get(name)
-        if client is None or current.get(name) != client.config or tool not in client.tools:
-            raise ArvexError("This MCP tool is unavailable. Reopen the agent session after changing connections.")
+    def call_mcp(self, target, content, *, internet_grant=False):
+        client, tool = self._available(target)
+        data = read_json(self.agent.path / "agent.json")
+        if self.plugins.tools.sandbox_policy().enabled:
+            ToolRouter().route("mcp", internet=ToolRouter.internet_service(client.config))
         try:
             arguments = json.loads(content)
         except ValueError:
             raise ArvexError("MCP arguments must be a JSON object.") from None
         if not isinstance(arguments, dict):
             raise ArvexError("MCP arguments must be a JSON object.")
-        mode = read_json(self.agent.path / "agent.json").get("approval_mode", "ask")
-        if mode != "always":
+        mode = data.get("approval_mode", "ask")
+        # execution: server is the administrator's explicit grant to remote client
+        # tokens for this internet service. It never grants a host/stdio route.
+        granted = internet_grant and ToolRouter.internet_service(client.config)
+        if not granted and (mode != "always" or self.plugins.tools.sandbox_policy().enabled):
             request = ApprovalRequest("mcp", self.agent.project, content,
                                       f"Call external MCP tool {target} with arguments {content}?")
             if self.confirm is None or self.confirm(request) is not True:
                 raise ArvexError("External MCP tool access requires explicit confirmation.")
         return client.call(tool, arguments)
 
+    def describe_mcp(self, target):
+        client, tool = self._available(target)
+        return client.tools[tool]
+
+    def _available(self, target):
+        if self.cancelled:
+            raise ArvexError("The agent session was cancelled.")
+        data = read_json(self.agent.path / "agent.json")
+        current = validate_mcp_servers(data.get("mcp_servers", {}))
+        name, _, tool = target.partition("/")
+        client = self.clients.get(name)
+        if client is None or current.get(name) != client.config or tool not in client.tools:
+            raise ArvexError("This MCP tool is unavailable. Reopen the agent session after changing connections.")
+        if ToolRouter.internet_service(client.config) and not internet_access(data):
+            raise ArvexError("Internet access is disabled for this agent.")
+        return client, tool
+
     def execute(self, operation, path, content):
         if self.cancelled:
             raise ArvexError("The agent session was cancelled.")
         return self.plugins.execute(operation, path, content)
 
+    def execute_scoped(self, operation, path, content, scope, **options):
+        if self.cancelled:
+            raise ArvexError("The agent session was cancelled.")
+        return self.plugins.execute(operation, path, content, scope=scope)
+
+    def checkpoint(self):
+        self.plugins.tools.checkpoint()
+
     def close(self):
-        for client in reversed(list(self.clients.values())):
-            client.close()
-        self.clients.clear()
+        try:
+            for client in reversed(list(self.clients.values())):
+                client.close()
+            self.clients.clear()
+        finally:
+            self.plugins.close()

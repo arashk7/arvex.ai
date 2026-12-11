@@ -9,6 +9,7 @@ import sys
 
 from . import Client, ArvexError, initialize
 from .tools.permissions import console_approval
+from .sandbox.cli import register_commands as register_sandbox_commands, run as run_sandbox
 
 
 def main(argv=None):
@@ -29,8 +30,13 @@ def main(argv=None):
     chat = commands.add_parser("chat", help="Chat with a remote agent using this directory's tools")
     chat.add_argument("agent")
     chat.add_argument("--message", "-m")
+    register_sandbox_commands(commands)
     args = parser.parse_args(argv)
+    client = None
     try:
+        if args.command == "sandbox":
+            run_sandbox(args, client=True)
+            return 0
         if args.command == "init":
             token = args.token or os.environ.get("ARVEX_CLIENT_TOKEN")
             if not token:
@@ -65,4 +71,7 @@ def main(argv=None):
         return 1
     except (EOFError, KeyboardInterrupt):
         print()
+    finally:
+        if client is not None:
+            client.close()
     return 0

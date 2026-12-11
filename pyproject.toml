@@ -8,6 +8,10 @@ version = "0.6.0"
 description = "Local-first agent workbench with terminal chat, a web UI, and a project API"
 readme = "README.md"
 requires-python = ">=3.11"
+# Claude Console sign-in also requires Anthropic's standalone `ant` executable
+# on the Arvex host's PATH. It is installed separately, not through pip/uv;
+# the PyPI packages `anthropic` and `anthropic-cli` do not supply this executable.
+# See the "Claude CLI installation" project URL below for official instructions.
 dependencies = [
     "PyJWT[crypto]>=2.10.1,<3",
     "anyio>=4.5,<5",
@@ -19,8 +23,15 @@ dependencies = [
     "uvicorn>=0.30,<1",
 ]
 
+[project.optional-dependencies]
+# Official SDK wheels bundle Claude Code, used for Claude account sign-in.
+claude-account = ["claude-agent-sdk>=0.2.191,<0.3"]
+
 [project.scripts]
 arvex = "arvex_server.cli:main"
+
+[project.urls]
+"Claude CLI installation" = "https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart"
 
 [tool.uv.workspace]
 members = ["packages/arvex-clt"]
@@ -32,5 +43,5 @@ arvex-clt = { workspace = true }
 packages = ["src/arvex", "src/arvex_server"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/web", "/demo", "/README.md", "/VERSIONS.md"]
+include = ["/src", "/web", "/demo", "/docs", "/README.md", "/VERSIONS.md"]
 exclude = ["/web/node_modules"]

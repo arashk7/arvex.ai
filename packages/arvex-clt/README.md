@@ -47,6 +47,7 @@ client = initialize("http://SERVER_IP:8000", "CLIENT_TOKEN", "/path/to/local/wor
                     file_access="read", terminal_access=False)
 print(client.agents())
 print(client.chat("aras", "Summarize notes.txt"))
+print(client.work("aras"))  # plan and delegated-task progress through the client API
 
 # In a later process in that same directory:
 client = Client.from_directory()
@@ -56,12 +57,19 @@ print(client.history("aras"))
 The model and chat memory stay on the server. Tool requests travel over HTTP,
 execute in the client's directory, and return their results to the model.
 Only requested tool results are sent; the directory is not uploaded.
+Updated clients negotiate bounded literal search, ranged reads, paginated
+directory listings and digest-checked patches. These use the same local
+permissions, approvals and sandbox policy as the original file tools. Older
+servers and clients retain their original tool set. Server-side context limits
+and private, bounded result retention are documented in
+[efficient execution](../../docs/efficiency.md).
 Project dotfiles are supported; file tools protect private Arvex state and refuse
-links. Outside paths require per-operation approval. Server project tools are
-never executed by client chat.
+links. Outside paths require per-operation approval in legacy host mode. Project
+tools stay on the client; explicitly registered HTTP internet MCP services run
+on the server, without adding an MCP dependency here.
 
-Terminal commands start inside the initialized directory and run with the
-client user's permissions; this is not an operating-system sandbox. Each prompt
+Unless sandboxing is enabled, terminal commands start inside the initialized
+directory with the client user's host permissions. Each prompt
 shows the exact operation, absolute path, and command or proposed contents.
 Potentially hazardous commands always show a warning and require confirmation.
 Only simple literal shell builtins are classified as known safe; arbitrary
@@ -84,3 +92,40 @@ Each child request carries specific file or directory grants; this client
 enforces them locally and refuses delegated shell commands, hidden paths,
 known credential/key files, links, and private configuration. No MCP support
 is added to this package.
+
+## Optional rootless Docker sandbox
+
+After provisioning Linux rootless Docker with cgroup v2, systemd delegation,
+seccomp, and a trusted Python image in its local image store:
+
+```sh
+arvex-clt sandbox init --image python:3.12-slim
+arvex-clt sandbox check
+arvex-clt chat aras -m "Run the project's tests"
+arvex-clt sandbox list
+arvex-clt sandbox diff SESSION_ID
+arvex-clt sandbox apply SESSION_ID
+```
+
+This writes machine-local `.arvexclient/sandbox.json`. Local policy caps every
+server request; a remote `always` setting cannot bypass local approval or
+enable disabled tools. Each agent's Configuration **Internet access** switch
+(also `arvex config NAME --internet` / `--no-internet`) requests connectivity;
+this client's `network: none` limit still forces its sandbox offline. To permit
+an enabled agent to request sandbox internet, set local `network: bridge`;
+starting that network-enabled sandbox still requires local approval.
+Files, commands, code and tests execute in filtered
+copies with networking off, bounded CPU/memory/PIDs/time, no capabilities,
+and no credential or Docker socket mounts. HTTP communication stays on the
+host, outside the sandbox. Enabled sandboxing fails closed if Docker cannot
+enforce its controls; it never falls back to host execution.
+
+Changes remain in the copy until explicitly reviewed and approved for application.
+Sessions reuse their container and checkpoint changed small text into private
+`.arvex-sandbox/changes/` bundles. Logs omit command bodies and contents.
+Normal close cleans resources, container lifetimes are bounded after crashes,
+and `arvex-clt sandbox cleanup` reclaims stale copied workspaces. In Python,
+use `with Client(...) as client:` or `client.close()` for deterministic cleanup.
+
+See [architecture and configuration](../../docs/sandbox.md), including exact
+limits, trusted-image requirements, server internet grants and security tests.

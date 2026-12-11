@@ -281,6 +281,7 @@ function ModelTierSettings({ api, revision, values, onChange, disabled }) {
     <div><h2>Three model choices</h2><p className="field-note">Assign a model to each tier. Agents use Balanced by default and follow changes made here.</p></div>
     <div className="flex items-center justify-between gap-3"><p className="field-note" role="status">{listing.loading ? "Loading models from the current connection…" : listing.error || `${models.length} models available to this connection.`}</p>
       <button type="button" className="quiet-button" disabled={disabled || listing.loading} onClick={() => setRefresh((value) => value + 1)}>Refresh models</button></div>
+    {listing.data?.note && <p className="field-note">{listing.data.note}</p>}
     {modelTiers.map(([tier, label, description]) => <div key={tier} className="model-field"><label htmlFor={`model-${tier}`}>{label}</label>
       <select id={`model-${tier}`} value={values[tier] || ""} disabled={disabled || listing.loading || !listing.data} onChange={(event) => onChange({ ...values, [tier]: event.target.value })}>
         {!values[tier] && <option value="">Select a model</option>}
@@ -289,6 +290,100 @@ function ModelTierSettings({ api, revision, values, onChange, disabled }) {
       </select><p className="field-note">{description}</p>
     </div>)}
   </section>;
+}
+
+function ProviderSignIn({ api, provider, account, onConnected, onPending }) {
+  const [revision, setRevision] = useState(0);
+  const saved = useData(api, "/v1/connections", revision);
+  const [id, setId] = useState("");
+  const [polling, setPolling] = useState(false);
+  const [value, setValue] = useState("");
+  const [error, setError] = useState("");
+  const [starting, setStarting] = useState(false);
+  const live = useLiveData(api, id && polling ? `/v1/connections/${id}` : null, 750);
+  const job = live.data?.id === id ? live.data : null;
+  const popup = useRef(null), opened = useRef(""), current = useRef(""), finished = useRef("");
+  const pending = starting || Boolean(id && (!job || ["starting", "waiting", "cancelling"].includes(job.status)));
+  useEffect(() => { onPending(pending); }, [pending, onPending]);
+  useEffect(() => () => {
+    if (current.current && finished.current !== current.current) api(`/v1/connections/${current.current}`, { method: "DELETE" }).catch(() => {});
+    popup.current?.close();
+    onPending(false);
+  }, [api, onPending]);
+  useEffect(() => {
+    if (!job) return;
+    if (job.url && opened.current !== job.url) {
+      opened.current = job.url;
+      if (popup.current && !popup.current.closed) popup.current.location.replace(job.url);
+    }
+    if (["complete", "failed", "cancelled"].includes(job.status) && finished.current !== id) {
+      finished.current = id; setValue(""); popup.current?.close(); popup.current = null;
+      setPolling(false); setRevision((value) => value + 1);
+      if (job.status === "complete") api("/v1/config").then(onConnected).catch((failure) => setError(failure.message));
+    }
+  }, [job, id, api, onConnected]);
+  async function start(reconnect = false) {
+    setError(""); setStarting(true); setValue("");
+    const known = (saved.data?.[provider] || []).some((entry) => entry.account === account && entry.ready);
+    if (reconnect || !known) popup.current = window.open("about:blank", "arvex-provider-sign-in");
+    try {
+      const next = await api("/v1/connections", { method: "POST", data: { provider, account: account || "default", reconnect } });
+      current.current = next.id; finished.current = ""; opened.current = ""; setId(next.id); setPolling(true);
+    } catch (failure) { setError(failure.message); popup.current?.close(); } finally { setStarting(false); }
+  }
+  async function submit() {
+    setError("");
+    try { await api(`/v1/connections/${id}/input`, { method: "POST", data: { value: value.trim() } }); setValue(""); }
+    catch (failure) { setError(failure.message); }
+  }
+  return <section className="provider-sign-in fields" aria-label="Provider sign-in">
+    <datalist id={`saved-${provider}-accounts`}>{(saved.data?.[provider] || []).map((entry) => <option key={entry.account} value={entry.account}>{entry.email || entry.account}</option>)}</datalist>
+    <div className="flex flex-wrap gap-2">
+      <button type="button" className="primary" disabled={pending} onClick={() => start()}>{pending ? "Connecting…" : provider === "chatgpt" ? "Continue with ChatGPT" : "Connect Claude"}<ArrowRight size={15} /></button>
+      {!pending && <button type="button" className="quiet-button" onClick={() => start(true)}>Reconnect</button>}
+      {pending && id && <button type="button" className="quiet-button" onClick={() => api(`/v1/connections/${id}`, { method: "DELETE" }).catch((failure) => setError(failure.message))}>Cancel sign-in</button>}
+    </div>
+    <p className="field-note">{provider === "chatgpt" ? "Arvex reuses saved ChatGPT connections across projects. The app name is arvex; OpenAI may request consent for a first registration." : provider === "claude_account" ? "Use your Claude plan through the official Claude Code runtime. The default label reuses your host's existing Claude account across projects. Install support once with uv sync --extra claude-account. No Console API fallback is used." : "Connect to Claude Console in your browser for API billing. The official ant CLI must be installed on the Arvex host."}</p>
+    {job && <p className="field-note" role="status">{job.message}</p>}
+    {pending && job?.url && <a className="quiet-button self-start" href={job.url} target="_blank" rel="noreferrer">Open {provider === "chatgpt" ? "ChatGPT" : "Claude"} sign-in <ArrowRight size={14} /></a>}
+    {pending && job?.input_kind && <details open={job.input_kind === "code"}>
+      <summary className="field-note">{job.input_kind === "code" ? "Paste the authorization code from Claude" : "Browser callback could not reach Arvex?"}</summary>
+      <div className="fields mt-3"><p className="field-note">{job.input_kind === "code" ? "Complete browser authorization and paste its code here." : "If Arvex runs on another machine, paste the full callback URL from the browser address bar here. No terminal is needed."}</p>
+        <label>{job.input_kind === "code" ? "Authorization code" : "Callback URL"}<input type="password" autoComplete="off" value={value} onChange={(event) => setValue(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); submit(); } }} /></label>
+        <button type="button" className="quiet-button self-start" disabled={!value.trim()} onClick={submit}>Complete sign-in</button></div>
+    </details>}
+    {(error || live.error || job?.error) && <p className="error" role="alert">{error || live.error || job.error}</p>}
+  </section>;
+}
+
+function SandboxSettings({ api }) {
+  const config = useData(api, "/v1/sandbox");
+  if (config.loading) return <p className="status">Loading sandbox settings…</p>;
+  if (config.error) return <p className="error" role="alert">{config.error}</p>;
+  return <SandboxForm api={api} config={config.data} />;
+}
+
+function SandboxForm({ api, config }) {
+  const [fields, setFields] = useState(config);
+  const [busy, setBusy] = useState(false), [error, setError] = useState(""), [notice, setNotice] = useState("");
+  const change = (key, value) => { setFields((current) => ({ ...current, [key]: value })); setNotice(""); };
+  async function save(event) {
+    event.preventDefault(); setBusy(true); setError(""); setNotice("");
+    try { setFields(await api("/v1/sandbox", { method: "PATCH", data: fields })); setNotice("Sandbox settings saved"); }
+    catch (failure) { setError(failure.message); } finally { setBusy(false); }
+  }
+  return <form className="editor-form mt-6" aria-label="Sandbox settings" onSubmit={save}>
+    <div className="editor-title"><h2>Project sandbox</h2><p>Isolate local project tools in rootless Docker. These settings apply to agents working on this machine.</p></div>
+    <fieldset disabled={busy} className="fields">
+      <label className="check-label"><input type="checkbox" aria-label="Enable sandboxing" checked={fields.enabled} onChange={(event) => change("enabled", event.target.checked)} /><span>Enable sandboxing<span className="field-note">Enabled sandboxes fail closed when Docker is unavailable. Provision a trusted image in rootless Docker before running tools.</span></span></label>
+      <label>Sandbox image<input required value={fields.image} onChange={(event) => change("image", event.target.value)} /></label>
+      <label>Sandbox internet limit<select aria-label="Sandbox internet limit" value={fields.network} onChange={(event) => change("network", event.target.value)}><option value="none">Offline</option><option value="bridge">Permit agent internet requests with local approval</option></select><span className="field-note">Each agent’s Internet access switch must also be on. Remote clients enforce their own local policy.</span></label>
+      <div className="form-grid">{[["cpus", "CPU limit (core equivalents)", .1, 16, .1], ["memory_mb", "Memory (MiB)", 64, 16384, 1], ["timeout", "Tool timeout (seconds)", .1, 120, .1]].map(([key, label, min, max, step]) => <label key={key}>{label}<input type="number" required min={min} max={max} step={step} value={fields[key]} onChange={(event) => change(key, Number(event.target.value))} /></label>)}</div>
+      <details><summary className="field-note">Advanced workspace limits</summary><div className="form-grid mt-3">{[["workspace_mb", "Workspace (MiB)", 16, 4096], ["project_mb", "Maximum copied project (MiB)", 1, 1024], ["session_seconds", "Session lifetime (seconds)", 1, 3600], ["pids", "Process limit", 16, 1024]].map(([key, label, min, max]) => <label key={key}>{label}<input type="number" required min={min} max={max} value={fields[key]} onChange={(event) => change(key, Number(event.target.value))} /></label>)}</div><p className="field-note mt-3">Copied project size must not exceed workspace size; workspace size must be below the memory limit.</p></details>
+    </fieldset>
+    {error && <p className="error" role="alert">{error}</p>}
+    <div className="save-row"><button className="primary" disabled={busy}>{busy ? "Saving…" : "Save sandbox settings"}</button><span className="save-notice" role="status">{notice}</span></div>
+  </form>;
 }
 
 function GeneralSettings({ api }) {
@@ -310,6 +405,10 @@ function GeneralForm({ api, config }) {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [revision, setRevision] = useState(0);
+  const [authBusy, setAuthBusy] = useState(false);
+  const connected = React.useCallback((updated) => {
+    setSaved(updated); setFields((current) => ({ ...updated, theme: current.theme })); setApiKey(""); setRevision((value) => value + 1); setNotice("Connected");
+  }, []);
   const change = (key, value) => { setFields((current) => ({ ...current, [key]: value })); setNotice(""); };
   async function save(event) {
     event.preventDefault(); setBusy(true); setError(""); setNotice("");
@@ -327,13 +426,14 @@ function GeneralForm({ api, config }) {
       <label>Theme<select aria-label="Theme" value={fields.theme} onChange={(event) => { change("theme", event.target.value); setTheme(event.target.value); }}>
         <option value="light">Light</option><option value="dark">Dark</option>
       </select><span className="field-note">Preview changes immediately. Save general settings to remember the theme for this project.</span></label>
-      <label>LLM connection<select value={fields.provider} onChange={(event) => change("provider", event.target.value)}>
-        <option value="openai">OpenAI API key</option><option value="chatgpt">ChatGPT account</option><option value="claude">Claude Console</option>
+      <label>LLM connection<select disabled={authBusy} aria-label="LLM connection" value={fields.provider} onChange={(event) => { const provider = event.target.value; setFields((current) => ({ ...current, provider, account: provider === saved.provider ? saved.account : "default" })); setNotice(""); }}>
+        <option value="openai">OpenAI API key</option><option value="chatgpt">ChatGPT account</option><option value="claude_account">Claude account · subscription</option><option value="claude">Claude Console · API billing</option>
       </select></label>
       {fields.provider === "openai" ? <label>API key<input type="password" autoComplete="off" placeholder={saved.connected && saved.provider === "openai" ? "Key configured · enter a new key to replace" : "Enter your API key"}
         value={apiKey} onChange={(event) => setApiKey(event.target.value)} /></label> :
-        <label>Connected account / profile<input value={fields.account} onChange={(event) => change("account", event.target.value)} />
-          <span className="field-note">Connect an account using {fields.provider === "chatgpt" ? "arvex setup --openai" : "arvex setup --claude"}, then select its name here.</span></label>}
+        <><label>Saved account / profile<input disabled={authBusy} list={`saved-${fields.provider}-accounts`} value={fields.account || "default"} onChange={(event) => change("account", event.target.value)} />
+          <span className="field-note">Use default for your usual connection. Choose a different label only to add another account or workspace.</span></label>
+        <ProviderSignIn key={fields.provider} api={api} provider={fields.provider} account={fields.account || "default"} onConnected={connected} onPending={setAuthBusy} /></>}
       <p className="field-note">{saved.connected ? `Active connection: ${saved.provider}${saved.account ? ` / ${saved.account}` : ""}` : "No LLM connected yet."} Save a new connection before refreshing its model list.</p>
       <ModelTierSettings api={api} revision={revision} values={fields.model_tiers} onChange={(tiers) => change("model_tiers", tiers)}
         disabled={fields.provider !== saved.provider || (fields.provider !== "openai" && fields.account !== saved.account) || Boolean(apiKey)} />
@@ -341,8 +441,8 @@ function GeneralForm({ api, config }) {
       <p className="field-note">Filesystem and terminal plugins are available locally. Enable access separately for each agent. External MCP services are connected in each agent’s configuration.</p>
     </div></fieldset>
     {error && <p className="error" role="alert">{error}</p>}
-    <div className="save-row"><button className="primary" disabled={busy}>{busy ? "Saving…" : "Save general settings"}</button><span role="status">{notice}</span></div>
-  </form></div>;
+    <div className="save-row"><button className="primary" disabled={busy || authBusy}>{busy ? "Saving…" : "Save general settings"}</button><span role="status">{notice}</span></div>
+  </form><SandboxSettings api={api} /></div>;
 }
 
 function MCPSettings({ servers, onChange }) {
@@ -352,12 +452,14 @@ function MCPSettings({ servers, onChange }) {
   const [args, setArgs] = useState("");
   const [cwd, setCwd] = useState("");
   const [url, setUrl] = useState("");
+  const [internetService, setInternetService] = useState(false);
   const [editing, setEditing] = useState("");
   const [error, setError] = useState("");
-  function reset() { setName(""); setCommand(""); setArgs(""); setCwd(""); setUrl(""); setEditing(""); setError(""); }
+  function reset() { setName(""); setCommand(""); setArgs(""); setCwd(""); setUrl(""); setInternetService(false); setEditing(""); setError(""); }
   function edit(key, service) {
     setEditing(key); setName(key); setTransport(service.transport || "stdio");
     setCommand(service.command || ""); setArgs((service.args || []).join("\n")); setCwd(service.cwd || ""); setUrl(service.url || "");
+    setInternetService(service.execution === "server");
   }
   function add() {
     const key = name.trim();
@@ -366,10 +468,10 @@ function MCPSettings({ servers, onChange }) {
     }
     if (key !== editing && Object.hasOwn(servers, key)) { setError("That service name already exists."); return; }
     const next = { ...servers }; if (editing) delete next[editing];
-    next[key] = transport === "http" ? { transport, url } : { transport, command: command.trim(), args: args.split("\n").filter(Boolean), ...(cwd ? { cwd } : {}) };
+    next[key] = transport === "http" ? { transport, url, ...(internetService ? { execution: "server" } : {}) } : { transport, command: command.trim(), args: args.split("\n").filter(Boolean), ...(cwd ? { cwd } : {}) };
     onChange(next); reset();
   }
-  return <div className="fields plugin-settings"><div><h3>External MCP services</h3><p className="field-note">Arvex connects as an MCP client. Calls use this agent’s approval policy. External MCP tools are available in Arvex chat; arvex-clt uses local plugins.</p></div>
+  return <div className="fields plugin-settings"><div><h3>External MCP services</h3><p className="field-note">Arvex connects as an MCP client. Project tools run on the executing machine; trusted HTTP internet services can run on the server for local and remote chats.</p></div>
     {Object.entries(servers).map(([key, service]) => <div key={key} className="service-row"><div><strong>{key}</strong><p className="field-note">{service.transport === "http" ? service.url : service.command}</p></div>
       <button type="button" className="quiet-button" onClick={() => edit(key, service)}>Edit</button>
       <button type="button" className="quiet-button" onClick={() => { const next = { ...servers }; delete next[key]; onChange(next); if (editing === key) reset(); }}>Remove</button></div>)}
@@ -378,7 +480,9 @@ function MCPSettings({ servers, onChange }) {
     {transport === "stdio" ? <><label>Command<input value={command} onChange={(event) => setCommand(event.target.value)} placeholder="Executable path or command" /></label>
       <label>Arguments (one per line)<textarea rows={3} value={args} onChange={(event) => setArgs(event.target.value)} /></label>
       <label>Working directory<input value={cwd} onChange={(event) => setCwd(event.target.value)} placeholder="Project directory" /></label></> :
-      <label>Service URL<input type="url" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://example.com/mcp" /></label>}
+      <><label>Service URL<input type="url" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://example.com/mcp" /></label>
+      <label className="check-label"><input type="checkbox" aria-label="Server internet service" checked={internetService} onChange={(event) => setInternetService(event.target.checked)} />
+        <span>Server internet service<span className="field-note">Trust this service for web/search tools in local and remote chats. Requires this agent’s Internet access setting.</span></span></label></>}
     {error && <p className="error" role="alert">{error}</p>}
     <div className="flex gap-3"><button type="button" className="quiet-button" onClick={add}>{editing ? "Update service" : "Add service"}</button>
       {editing && <button type="button" className="quiet-button" onClick={reset}>Cancel edit</button>}</div>
@@ -433,7 +537,7 @@ function EditorForm({ path, config, api, tab, onSaved }) {
     setNotice("");
     setFields((current) => ({ ...current, [key]: value }));
   };
-  const keys = instructions ? ["instructions"] : ["name", "model_tier", "file_access", "approval_mode", "active_channel", "config_dir", "tools", "skills", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents"];
+  const keys = instructions ? ["instructions"] : ["name", "model_tier", "file_access", "approval_mode", "internet_access", "active_channel", "config_dir", "tools", "skills", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"];
   const changes = Object.fromEntries(keys.filter((key) => JSON.stringify(fields[key]) !== JSON.stringify(saved[key]))
     .map((key) => [key, fields[key]]));
 
@@ -496,11 +600,15 @@ function EditorForm({ path, config, api, tab, onSaved }) {
             <label className="check-label"><input type="checkbox" aria-label="Enable planning" checked={fields.planning_enabled} onChange={(event) => change("planning_enabled", event.target.checked)} /><span>Plan complex tasks first<span className="field-note">Create steps, ask for missing details when needed, then work through the plan.</span></span></label>
             <label className="check-label"><input type="checkbox" aria-label="Enable subagents" checked={fields.subagents_enabled} onChange={(event) => change("subagents_enabled", event.target.checked)} /><span>Parallel subagents<span className="field-note">Delegate focused tasks with explicit file grants and a fast, balanced, or advanced model.</span></span></label>
             <div className="form-grid"><label>Subagent file limit<select value={fields.subagent_access} onChange={(event) => change("subagent_access", event.target.value)}><option value="none">No files</option><option value="read">Read only (default)</option><option value="write">Allow scoped writes with approval</option></select></label>
-            <label>Parallel worker limit<select value={fields.max_subagents} onChange={(event) => change("max_subagents", Number(event.target.value))}>{[1,2,3,4].map((count) => <option key={count} value={count}>{count} workers</option>)}</select></label></div>
+            <label>Parallel worker limit<select value={fields.max_subagents} onChange={(event) => change("max_subagents", Number(event.target.value))}>{Array.from({ length: 8 }, (_, index) => index + 1).map((count) => <option key={count} value={count}>{count} workers</option>)}</select></label></div>
             <p className="scope-note"><ShieldCheck size={15} /> Subagents cannot use shell or MCP, access private state, or create more subagents.</p>
+            <div className="form-grid"><label>Context character limit<input type="number" min="16000" max="256000" required value={fields.context_limit ?? 64000} onChange={(event) => change("context_limit", Number(event.target.value))} /><span className="field-note">Includes instructions and selected evidence. Token counts depend on the model.</span></label>
+            <label>Maximum model calls per turn<input type="number" min="1" max="32" required value={fields.max_model_calls ?? 32} onChange={(event) => change("max_model_calls", Number(event.target.value))} /><span className="field-note">Each worker also has its own smaller limit. This does not set a billing limit.</span></label></div>
           </div>
+          <label className="check-label"><input type="checkbox" aria-label="Internet access" checked={fields.internet_access ?? false} onChange={(event) => change("internet_access", event.target.checked)} />
+            <span>Internet access<span className="field-note">Allow web tools and sandbox networking when local policy permits. Model and client connections stay available.</span></span></label>
           <label className="check-label"><input type="checkbox" checked={fields.tools.includes("terminal")} onChange={(event) => terminal(event.target.checked)} />
-            <span>Terminal tool<span className="field-note">Runs shell commands with the host user’s permissions.</span></span></label>
+            <span>Terminal tool<span className="field-note">Runs shell commands under the executing machine’s permissions and sandbox policy.</span></span></label>
           <label>Shared settings directory<input required value={fields.config_dir} onChange={(event) => change("config_dir", event.target.value)} /></label>
           <div><p className="field-label">Skills</p><div className="skill-list">
             {fields.available_skills.map((skill) => <label key={skill} className="check-label">
@@ -550,10 +658,21 @@ function Workbench({ api, onDisconnect }) {
   const refresh = () => setRevision((value) => value + 1);
   function open(agent = "", tab = "general", childId = "") {
     setWindows((current) => {
-      const existing = current.find((item) => item.agent === agent && item.tab === tab);
-      if (existing) return [...current.filter((item) => item.id !== existing.id), { ...existing, minimised: false, childId }];
-      return [...current, { id: ++nextWindow.current, agent, tab, childId, minimised: false, busy: false, offset: current.filter((item) => !item.minimised).length % 5 }];
+      const existing = current.find((item) => item.agent === agent);
+      if (existing) return [...current.filter((item) => item.id !== existing.id), {
+        ...existing, tab, minimised: false,
+        childId: tab === "activity" ? childId : existing.childId,
+        openedTabs: existing.openedTabs.includes(tab) ? existing.openedTabs : [...existing.openedTabs, tab],
+      }];
+      return [...current, { id: ++nextWindow.current, agent, tab, openedTabs: [tab], childId, minimised: false, busy: false, offset: current.filter((item) => !item.minimised).length % 5 }];
     });
+  }
+  function navigateTabs(event, agent, index) {
+    const next = { ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    event.currentTarget.parentElement.querySelectorAll('[role="tab"]')[next].focus();
+    open(agent, tabs[next][0]);
   }
   function focus(id) { setWindows((current) => current.at(-1)?.id === id ? current : [...current.filter((item) => item.id !== id), current.find((item) => item.id === id)]); }
   function minimise(id) { setWindows((current) => current.map((item) => item.id === id ? { ...item, minimised: true } : item)); }
@@ -570,13 +689,16 @@ function Workbench({ api, onDisconnect }) {
     {listing.loading && <p className="canvas-notice" role="status">Connecting your constellation…</p>}
     {(listing.error || health.error || liveWork.error) && <p className="canvas-notice error" role="alert">{listing.error || health.error || liveWork.error}</p>}
     <div className="workspace-windows">{windows.map((item, index) => {
-      const [, label = "General settings", Icon = Settings2] = tabs.find(([key]) => key === item.tab) || [];
+      const [, , Icon = Settings2] = tabs.find(([key]) => key === item.tab) || [];
       const state = states.find((entry) => entry.agent === item.agent);
-      const title = item.agent ? `${item.agent} · ${label}` : "General settings";
+      const title = item.agent || "General settings";
       return <div key={item.id} className="workspace-window-layer" style={{ zIndex: 30 + index }}><WorkspaceWindow window={item} title={title} icon={Icon} status={item.agent ? state?.status : undefined} activity={state?.activity}
         onFocus={() => focus(item.id)} onClose={() => close(item.id)} onMinimise={() => minimise(item.id)}
-        actions={item.agent && tabs.map(([value, name, ActionIcon]) => <button key={value} aria-current={item.tab === value ? "page" : undefined} onClick={() => open(item.agent, value)}><ActionIcon size={14} />{name}</button>)}>
-        {item.tab === "general" ? <GeneralSettings api={api} /> : item.tab === "chat" ? <Chat key={item.agent} name={item.agent} api={api} compact onBusyChange={(busy) => busyChanged(item.id, busy)} /> : item.tab === "activity" ? <div className="editor-pane activity-view"><WorkPanel key={item.agent} name={item.agent} api={api} initialSelected={item.childId} expanded /></div> : item.tab === "skills" ? <SkillsEditor key={item.agent} name={item.agent} api={api} /> : <Editor key={item.agent + item.tab} name={item.agent} api={api} tab={item.tab} onSaved={(agent) => saved(item.agent, agent)} />}
+        actions={item.agent && tabs.map(([value, name, ActionIcon], tabIndex) => <button key={value} role="tab" id={`window-${item.id}-tab-${value}`} aria-controls={`window-${item.id}-panel-${value}`} aria-selected={item.tab === value} tabIndex={item.tab === value ? 0 : -1} onKeyDown={(event) => navigateTabs(event, item.agent, tabIndex)} onClick={() => open(item.agent, value)}><ActionIcon size={14} />{name}</button>)}>
+        {item.agent ? tabs.map(([value]) => <div key={value} role="tabpanel" id={`window-${item.id}-panel-${value}`} aria-labelledby={`window-${item.id}-tab-${value}`} hidden={item.tab !== value} tabIndex={0} className="window-tab-panel">
+          {/* Keep visited tabs mounted so drafts and active chats survive navigation. */}
+          {item.openedTabs.includes(value) && (value === "chat" ? <Chat key={item.agent} name={item.agent} api={api} compact onBusyChange={(busy) => busyChanged(item.id, busy)} /> : value === "activity" ? <div className="editor-pane activity-view"><WorkPanel key={item.agent} name={item.agent} api={api} initialSelected={item.childId} expanded /></div> : value === "skills" ? <SkillsEditor key={item.agent} name={item.agent} api={api} /> : <Editor key={item.agent + value} name={item.agent} api={api} tab={value} onSaved={(agent) => saved(item.agent, agent)} />)}
+        </div>) : <GeneralSettings api={api} />}
       </WorkspaceWindow></div>;
     })}</div>
     {!!windows.length && <nav className="constellation-dock" aria-label="Open windows">{windows.map((item) => { const [, label = "General settings", Icon = Settings2] = tabs.find(([key]) => key === item.tab) || []; return <button key={item.id} aria-label={`Restore ${item.agent ? item.agent + " " : ""}${label}`} aria-pressed={!item.minimised && focused?.id === item.id} onClick={() => { setWindows((current) => [...current.filter((entry) => entry.id !== item.id), { ...item, minimised: false }]); }}><Icon size={15} /><span>{item.agent || "Project"}<small>{label}</small></span>{item.busy && <span className="live-dot" />}</button>; })}</nav>}

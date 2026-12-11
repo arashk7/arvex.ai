@@ -32,6 +32,7 @@ function DelegateDialog({ name, api, capabilities, onClose }) {
   const [templates, setTemplates] = useState([]);
   const [fields, setFields] = useState({ task: "", name: "helper", template: name, model_tier: "balanced", access: "read", paths: "" });
   const [busy, setBusy] = useState(false), [error, setError] = useState("");
+  const request = useRef({ signature: "", id: "" });
   useEffect(() => { dialog.current.showModal(); const controller = new AbortController(); api("/v1/agents", { signal: controller.signal }).then((data) => setTemplates(data.agents)).catch((failure) => { if (!controller.signal.aborted) setError(failure.message); }); return () => controller.abort(); }, [api]);
   const change = (key, value) => setFields((current) => ({ ...current, [key]: value }));
   async function submit(event) {
@@ -39,7 +40,10 @@ function DelegateDialog({ name, api, capabilities, onClose }) {
     const scope = fields.paths.split("\n").map((path) => path.trim()).filter(Boolean).map((path) => ({ path: path.endsWith("/") ? path.slice(0, -1) : path, kind: path.endsWith("/") ? "directory" : "file" }));
     if (fields.access === "write" && scope.length && !window.confirm(`Allow this one subagent task to write only these paths?\n${scope.map((item) => item.path).join("\n")}`)) return;
     setBusy(true);
-    try { await api(`/v1/agents/${encodeURIComponent(name)}/subagents`, { method: "POST", data: { task: fields.task, name: fields.name, template: fields.template, model_tier: fields.model_tier, access: fields.access, scope } }); onClose(); }
+    const data = { task: fields.task, name: fields.name, template: fields.template, model_tier: fields.model_tier, access: fields.access, scope };
+    const signature = JSON.stringify(data);
+    if (request.current.signature !== signature) request.current = { signature, id: Array.from(crypto.getRandomValues(new Uint8Array(16)), (value) => value.toString(16).padStart(2, "0")).join("") };
+    try { await api(`/v1/agents/${encodeURIComponent(name)}/subagents`, { method: "POST", data: { ...data, request_id: request.current.id } }); onClose(); }
     catch (failure) { setError(failure.message); setBusy(false); }
   }
   return <dialog ref={dialog} className="delegate-dialog" aria-labelledby="delegate-title" onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }}><form onSubmit={submit} className="fields">
@@ -55,12 +59,28 @@ function DelegateDialog({ name, api, capabilities, onClose }) {
   </form></dialog>;
 }
 
+function ExecutionUsage({ name, api }) {
+  const { data, error } = useLiveData(api, `/v1/agents/${encodeURIComponent(name)}/execution`, 5000);
+  const totals = data?.totals;
+  const format = (value) => Number(value || 0).toLocaleString();
+  return <div className="execution-usage">
+    {error && <p className="error" role="alert">{error}</p>}
+    {!data && !error && <p>Loading usage…</p>}
+    {totals && <><p>{format(totals.calls)} model calls · {totals.duration_seconds}s in model requests</p>
+      <p>{format(totals.input_tokens)} input · {format(totals.output_tokens)} output · {format(totals.cached_input_tokens)} cached input · {format(totals.cache_creation_input_tokens)} cache creation tokens</p>
+      <p className="field-note">Provider usage available for {format(totals.usage_reported_calls)} of {format(totals.calls)} calls. OpenAI cached tokens are included in input; Claude cache reads and creation are separate counters. Shows up to 2,000 calls over {data.retention_days} days. These are usage counters, not a bill.</p>
+      {!!data.calls.length && <div className="execution-calls"><table><caption>Recent model requests</caption><thead><tr><th>Model / worker</th><th>Duration</th><th>Context characters</th><th>Omitted messages</th></tr></thead><tbody>{data.calls.slice(0, 10).map((call, index) => <tr key={`${call.run_id}-${index}`}><td>{call.model}<small>{call.provider || "unknown"} · {call.context.phase === "memory_recap" ? "Memory recap" : call.worker === "main" ? "Main agent" : "Subagent"} · {call.status}</small></td><td>{call.duration_seconds}s</td><td>{format(call.context.selected_characters)} / {format(call.context.limit_characters)}</td><td>{format(call.context.omitted_messages)}</td></tr>)}</tbody></table></div>}
+    </>}
+  </div>;
+}
+
 export function WorkPanel({ name, api, expanded = false, initialSelected = "", onSelectedChange }) {
   const path = `/v1/agents/${encodeURIComponent(name)}`;
   const live = useLiveData(api, path + "/work");
   const data = live.data;
   const [selected, setSelected] = useState(initialSelected), [creating, setCreating] = useState(false), [message, setMessage] = useState(""), [error, setError] = useState("");
   const [evidence, setEvidence] = useState(""), [notice, setNotice] = useState(""), [reviewed, setReviewed] = useState(null);
+  const [showUsage, setShowUsage] = useState(false);
   useEffect(() => { setSelected(initialSelected); }, [initialSelected]);
   useEffect(() => { setEvidence(""); setNotice(""); setError(""); setReviewed(null); }, [selected]);
   function selectChild(id) { setSelected(id); onSelectedChange?.(id); }
@@ -81,6 +101,7 @@ export function WorkPanel({ name, api, expanded = false, initialSelected = "", o
   return <aside className={`work-panel ${expanded ? "work-expanded" : ""}`} aria-label="Agent live activity">
     <div className="work-panel-head"><div><span className="eyebrow">MISSION CONTROL</span><h2><Activity size={18} /> Live activity</h2></div><Status value={data?.status} activity={data?.activity} /></div>
     {live.error && <p className="error" role="alert">{live.error}</p>}
+    <details className="execution-section" onToggle={(event) => setShowUsage(event.currentTarget.open)}><summary><Zap size={15} /> Usage and context</summary>{showUsage && <ExecutionUsage name={name} api={api} />}</details>
     <section className="plan-section"><div className="panel-section-title"><h3><ListChecks size={16} /> Task plan</h3>{plan && <span>{completed}/{plan.steps.length}</span>}</div>
       {plan ? <><progress value={completed} max={plan.steps.length} aria-label="Plan completion" /><ol className="plan-steps">{plan.steps.map((step, index) => <li key={index} data-status={step.status}><span className="step-mark">{step.status === "completed" ? <Check size={13} /> : step.status === "in_progress" ? <Loader2 className="spin" size={13} /> : index + 1}</span><div><span>{step.title}</span><small>{step.status.replaceAll("_", " ")}</small></div></li>)}</ol>{plan.question && <p className="waiting-question"><MessageSquare size={15} />{plan.question}</p>}</> : <div className="plan-empty"><svg viewBox="0 0 160 65" fill="none" aria-hidden="true"><path d="M20 33H140" stroke="var(--line)" strokeDasharray="4 5" />{[25,80,135].map((x, i) => <g key={x}><path d={`M${x} 19l14 14-14 14-14-14Z`} fill="var(--surface)" stroke="var(--accent)" opacity={1 - i * .2} /><circle cx={x} cy="33" r="3" fill="var(--accent)" /></g>)}</svg><p>{data?.capabilities?.planning ? "Complex tasks start with a plan. Steps appear here as your agent works." : "Enable planning in Configuration to break complex tasks into clear steps."}</p></div>}
     </section>

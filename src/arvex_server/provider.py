@@ -6,6 +6,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .settings import ArvexError
+from .execution import usage_counts
 from .tools.file_manager import FILE_OPERATIONS
 
 
@@ -38,10 +39,12 @@ class NoRedirect(HTTPRedirectHandler):
 class OpenAIProvider:
     def __init__(self, model, token, *, chatgpt=False):
         self.model = model
+        self.provider = "chatgpt" if chatgpt else "openai"
         self._token = token
         self._chatgpt = chatgpt
 
     def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
+        self.last_usage = {}
         if draft is not None:
             instructions += "\nReview the last assistant message as a draft for the latest user request."
             messages = [*messages, {"role": "assistant", "content": draft}]
@@ -74,6 +77,7 @@ class OpenAIProvider:
         except (URLError, OSError, ValueError):
             raise ArvexError("Could not complete the OpenAI request.") from None
         try:
+            self.last_usage = usage_counts(data.get("usage") if isinstance(data, dict) else None)
             if data["status"] != "completed":
                 raise ArvexError("The model did not complete its response.")
             parts = [part for item in data["output"] if item["type"] == "message" for part in item["content"]]
@@ -117,7 +121,13 @@ def _completed_stream(response):
                     if error.get("code") == "subscription_sharing_usage_limit_exceeded":
                         raise ArvexError("ChatGPT plan usage is limited. Check ChatGPT Settings → Usage.")
                     raise ArvexError("The ChatGPT model request failed.")
-                if kind in {"error", "response.incomplete"}:
+                if kind == "error":
+                    error = event.get("error") or event
+                    if error.get("code") == "subscription_sharing_usage_limit_exceeded":
+                        raise ArvexError("ChatGPT Subscription Sharing usage limit reached. Wait for the limit to reset "
+                                         "or explicitly select another connection in General settings.")
+                    raise ArvexError("The ChatGPT model request failed.")
+                if kind == "response.incomplete":
                     raise ArvexError("The ChatGPT model did not complete its response.")
             except (AttributeError, KeyError, TypeError, ValueError):
                 raise ArvexError("The ChatGPT stream contained an invalid event.") from None

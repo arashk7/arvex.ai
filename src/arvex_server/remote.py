@@ -9,6 +9,10 @@ from uuid import uuid4
 from .settings import ArvexError, read_json
 from .tools.file_manager import WRITE_OPERATIONS, validate_file_access
 from arvex_clt.tools.permissions import validate_approval_mode
+from arvex_clt.sandbox import ToolRouter
+from .tools.mcp_client import ToolConnections
+from .tools.plugins import internet_access
+from arvex_clt.tools.file_manager import LEGACY_FILE_OPERATIONS
 
 
 class TurnConflict(ArvexError):
@@ -20,11 +24,12 @@ class ClientDisconnected(Exception):
 
 
 class RemoteTurn:
-    def __init__(self, agent, message, message_id, file_access, terminal_access, demo):
+    def __init__(self, agent, message, message_id, file_access, terminal_access, demo, *, file_operations=None):
         self.id = uuid4().hex
         self.agent, self.demo = agent, demo
         self.message, self.message_id = message, message_id
         self.file_access, self.terminal_access = file_access, terminal_access
+        self.file_operations = tuple(LEGACY_FILE_OPERATIONS if file_operations is None else file_operations)
         self.condition = Condition()
         self.tool_lock = Lock()
         self.pending = None
@@ -35,9 +40,12 @@ class RemoteTurn:
         self.answer = None
         self.cancelled = False
         self.created = time.monotonic()
+        self.internet = None
 
     def run(self):
         try:
+            self.internet = ToolConnections(self.agent)
+            self.internet.start(internet_only=True)
             if self.cancelled:
                 raise ClientDisconnected("The client turn was cancelled.")
             # Receipts for remote-client turns cannot collide with normal chat requests.
@@ -50,9 +58,32 @@ class RemoteTurn:
             with self.condition:
                 self.error = ArvexError(str(error)) if isinstance(error, ClientDisconnected) else error
         finally:
+            try:
+                if self.internet is not None:
+                    self.internet.close()
+            except Exception as error:
+                if self.error is None:
+                    self.error = error
             with self.condition:
                 self.finished = True
                 self.condition.notify_all()
+
+    def catalog(self):
+        return self.internet.catalog() if self.internet is not None else {}
+
+    def describe_mcp(self, target):
+        if self.internet is None or self.cancelled:
+            raise ArvexError("Server internet tools are unavailable for this turn.")
+        return self.internet.describe_mcp(target)
+
+    def call_mcp(self, target, content):
+        if self.internet is None or self.cancelled:
+            raise ArvexError("Server internet tools are unavailable for this turn.")
+        # Remote client tokens grant no host/stdio tool route. Only admin-configured internet services are visible.
+        name = target.partition("/")[0]
+        client = self.internet.clients.get(name)
+        ToolRouter().route("mcp", remote=True, internet=client is not None and ToolRouter.internet_service(client.config))
+        return self.internet.call_mcp(target, content, internet_grant=True)
 
     def permissions(self):
         self.agent.check_identity()
@@ -62,7 +93,7 @@ class RemoteTurn:
         levels = ("none", "read", "write")
         access = levels[min(levels.index(data.get("file_access", "none")), levels.index(self.file_access))]
         return {"file_access": access, "terminal_access": data.get("terminal_access") is True and self.terminal_access,
-                "approval_mode": data.get("approval_mode", "ask")}
+                "approval_mode": data.get("approval_mode", "ask"), "internet_access": internet_access(data)}
 
     def execute(self, operation, path, content):
         with self.tool_lock:
@@ -75,6 +106,9 @@ class RemoteTurn:
             return self._execute(operation, path, content, scope=scope, cancelled=cancelled)
 
     def _execute(self, operation, path, content, scope=None, cancelled=None):
+        ToolRouter().route(operation, remote=True)
+        if operation != "execute" and operation not in self.file_operations:
+            raise ArvexError("The client does not support this file operation.")
         permissions = self.permissions()
         if operation == "execute":
             allowed = permissions["terminal_access"]
@@ -86,7 +120,7 @@ class RemoteTurn:
             if self.cancelled:
                 raise ClientDisconnected("The client turn was cancelled.")
             self.pending = {"id": uuid4().hex, "operation": operation, "path": path, "content": content,
-                            "approval_mode": permissions["approval_mode"]}
+                            "approval_mode": permissions["approval_mode"], "internet_access": permissions["internet_access"]}
             if scope is not None:
                 self.pending["scope"] = scope
             self.reply = None
