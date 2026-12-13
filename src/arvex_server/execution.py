@@ -12,6 +12,7 @@ from .workflow import WorkflowStore
 
 DEFAULT_CONTEXT_LIMIT = 64_000
 _ARTIFACT_LIMIT = 128_000
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens", "cache_creation_input_tokens", "total_tokens")
 
 
 def usage_counts(data, *, claude=False):
@@ -19,7 +20,7 @@ def usage_counts(data, *, claude=False):
     if not isinstance(data, dict):
         return {}
     result = {}
-    for key in ("input_tokens", "output_tokens"):
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
         value = data.get(key)
         if type(value) is int and value >= 0:
             result[key] = value
@@ -33,24 +34,97 @@ def usage_counts(data, *, claude=False):
     return result
 
 
+def _call_usage(call):
+    usage = call["usage"]
+    fields = ("input_tokens", "output_tokens")
+    if call.get("provider") in {"claude", "claude_account"}:
+        fields += ("cached_input_tokens", "cache_creation_input_tokens")
+    tokens = usage.get("total_tokens", sum(usage.get(key, 0) for key in fields))
+    reported = "total_tokens" in usage or any(key in usage for key in fields)
+    return {"total_tokens": tokens, "calls": 1, "usage_reported_calls": int(reported)}
+
+
+def _record_token_usage(db, worker, usage):
+    db.execute("""INSERT INTO token_usage(worker, total_tokens, calls, usage_reported_calls) VALUES (?, ?, 1, ?)
+        ON CONFLICT(worker) DO UPDATE SET total_tokens = total_tokens + excluded.total_tokens,
+        calls = calls + 1, usage_reported_calls = usage_reported_calls + excluded.usage_reported_calls""",
+               (worker, usage["total_tokens"], usage["usage_reported_calls"]))
+
+
+def _initialize_token_usage(db):
+    lookup = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'token_usage'"
+    if db.execute(lookup).fetchone():
+        return
+    db.execute("BEGIN IMMEDIATE")
+    if db.execute(lookup).fetchone():
+        return
+    db.execute("""CREATE TABLE token_usage (
+        worker TEXT PRIMARY KEY, total_tokens INTEGER NOT NULL,
+        calls INTEGER NOT NULL, usage_reported_calls INTEGER NOT NULL
+    )""")
+    for worker, value in db.execute("SELECT worker, value FROM model_calls"):
+        _record_token_usage(db, worker, _call_usage(json.loads(value)))
+
+
+def _empty_token_usage():
+    return {"total_tokens": 0, "calls": 0, "usage_reported_calls": 0}
+
+
+def _add_token_usage(total, usage):
+    for key in total:
+        total[key] += usage[key]
+
+
+def agent_token_usage(agent):
+    own, subagents, total = _empty_token_usage(), _empty_token_usage(), _empty_token_usage()
+    workers = {}
+    store = WorkflowStore(agent)
+    if store.path.exists():
+        with store.connect() as db:
+            _initialize_token_usage(db)
+            rows = db.execute("""SELECT usage.*, tasks.id AS task_id FROM token_usage AS usage
+                LEFT JOIN tasks ON tasks.id = usage.worker""").fetchall()
+        for row in rows:
+            _add_token_usage(own if row["worker"] == "main" else subagents, row)
+            if row["task_id"] is not None:
+                workers[row["task_id"]] = {key: row[key] for key in total}
+    _add_token_usage(total, own)
+    _add_token_usage(total, subagents)
+    return {"own": own, "subagents": subagents, "total": total, "workers": workers}
+
+
+def project_token_usage(project):
+    from .agent import agent_names, load_agent
+
+    agents = {}
+    total = _empty_token_usage()
+    for name in agent_names(project):
+        usage = agent_token_usage(load_agent(name, project))
+        agents[name] = usage
+        _add_token_usage(total, usage["total"])
+    return {"total": total, "agents": agents}
+
+
 class ExecutionTrace:
-    def __init__(self, agent, *, worker="main", max_calls=32):
+    def __init__(self, agent, *, worker="main", max_calls=32, on_usage=None):
         self.store = WorkflowStore(agent)
         self.id, self.worker = uuid4().hex, worker
         if type(max_calls) is not int or not 1 <= max_calls <= 32:
             raise ArvexError("max_model_calls must be between 1 and 32.")
         self.max_calls, self.calls = max_calls, 0
+        self.on_usage = on_usage
 
     def artifact(self, operation, result):
         text = json.dumps(result, ensure_ascii=False)
         identifier = uuid4().hex
         with self.store.connect() as db:
-            db.execute("INSERT INTO tool_artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                       (identifier, self.id, self.worker, time.time(), operation, text[:_ARTIFACT_LIMIT],
-                        len(text), sha256(text.encode()).hexdigest()))
+            saved = db.execute("""INSERT INTO tool_artifacts
+                SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ? = 'main' OR EXISTS (SELECT 1 FROM tasks WHERE id = ?)""",
+                               (identifier, self.id, self.worker, time.time(), operation, text[:_ARTIFACT_LIMIT],
+                                len(text), sha256(text.encode()).hexdigest(), self.worker, self.worker))
             db.execute("DELETE FROM tool_artifacts WHERE created < ? OR id NOT IN "
                        "(SELECT id FROM tool_artifacts ORDER BY created DESC, id DESC LIMIT 128)", (time.time() - 86400,))
-        return identifier, text
+        return identifier if saved.rowcount else None, text
 
     def read(self, identifier, content):
         try:
@@ -91,11 +165,16 @@ class ExecutionTrace:
                      "provider": source[:80] if isinstance(source, str) else "unknown",
                      "duration_seconds": round(time.monotonic() - started, 4), "context": context,
                      "usage": {key: count for key, count in usage.items()
-                               if key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_creation_input_tokens")
+                               if key in _TOKEN_FIELDS
                                and type(count) is int and count >= 0} if isinstance(usage, dict) else {}}
+            totals = _call_usage(value)
+            if self.on_usage is not None:
+                self.on_usage(totals)
             with self.store.connect() as db:
+                _initialize_token_usage(db)
                 db.execute("INSERT INTO model_calls(run_id, worker, created, value) VALUES (?, ?, ?, ?)",
                            (self.id, self.worker, time.time(), json.dumps(value)))
+                _record_token_usage(db, self.worker, totals)
                 db.execute("DELETE FROM model_calls WHERE created < ? OR id NOT IN "
                            "(SELECT id FROM model_calls ORDER BY id DESC LIMIT 2000)", (time.time() - 30 * 86400,))
 
@@ -111,6 +190,11 @@ class ContextBuilder:
     def append(self, message, *, pinned=False, artifact=None):
         self.entries.append((message, pinned, artifact))
 
+    @staticmethod
+    def text_fields(message):
+        # Images have their own upload limits and are counted in provider usage.
+        return {key: value for key, value in message.items() if key != "images"}
+
     def build(self, instructions, draft=None, *, schema=None):
         overhead = len(instructions) + len(draft or "") + len(json.dumps(schema or {}, ensure_ascii=False)) + 2048
         chosen = {index for index, (_, pinned, _) in enumerate(self.entries) if pinned}
@@ -125,7 +209,7 @@ class ContextBuilder:
             if index in chosen:
                 continue
             message, _, artifact = self.entries[index]
-            length = len(json.dumps(message, ensure_ascii=False))
+            length = len(json.dumps(self.text_fields(message), ensure_ascii=False))
             if size + length <= self.limit:
                 chosen.add(index)
                 size += length
@@ -136,7 +220,7 @@ class ContextBuilder:
             note = "Earlier tool evidence omitted to fit the context budget. Read using read_artifact: " + ", ".join(omitted[:20])
             # The fixed reserve covers this bounded index and message framing.
             messages.insert(0, {"role": "user", "content": note})
-        selected = len(instructions) + len(draft or "") + len(json.dumps(schema or {}, ensure_ascii=False)) + len(json.dumps(messages, ensure_ascii=False))
+        selected = overhead - 2048 + len(json.dumps([self.text_fields(message) for message in messages], ensure_ascii=False))
         if selected > self.limit:
             raise ArvexError("Context framing exceeds context_limit; increase the limit.")
         return messages, {"limit_characters": self.limit, "selected_characters": selected,

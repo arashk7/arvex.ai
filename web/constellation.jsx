@@ -1,15 +1,34 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowUpRight, Command, FileText, Focus, FolderOpen, GitBranch, Maximize2, MessageSquare, Minus, MoreHorizontal, Plus, Search, Settings2, Sparkles, X, ZoomIn, ZoomOut } from "lucide-react";
-import { Status } from "./workflow";
+import { Activity, ArrowUpRight, Command, FileText, Focus, FolderOpen, GitBranch, Laptop, Maximize2, MessageSquare, Minus, MoreHorizontal, Plus, Search, Settings2, Sparkles, Trash2, X, ZoomIn, ZoomOut } from "lucide-react";
+import { Status, TokenCount, workerUsage } from "./workflow";
 
 const isActive = (task) => ["queued", "running"].includes(task.status);
 const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
+const agentSize = { width: 212, height: 84 };
+const workerSize = { width: 132, height: 68 };
 const agentActions = [["chat", "Chat", MessageSquare], ["settings", "Configuration", Settings2], ["instructions", "Instructions", FileText], ["skills", "Skills", Sparkles], ["activity", "Activity & subagents", Activity]];
+const skillColors = ["#f3a83b", "#37c79a", "#55a9f5", "#b28afb", "#ef77ad", "#39c6d6", "#f2806b", "#97bd52"];
 
-function ContextMenu({ menu, onClose, onSelect, onSelectChild, onCreate, onSettings, onFit }) {
+function SkillLights({ skills, onSelect }) {
+  if (!skills.length) return null;
+  return <div className="agent-skill-lights" role="group" aria-label="Enabled skills">
+    {skills.map((skill, index) =>
+      <button key={skill.id} type="button" className="agent-skill-light" style={{ "--skill-light": skillColors[index % skillColors.length] }}
+        onClick={onSelect} aria-label={`Skill: ${skill.name}`}>
+        <span className="skill-light-diode" aria-hidden="true" /><span className="skill-light-label" aria-hidden="true">{skill.name}</span>
+      </button>)}
+  </div>;
+}
+
+function curvedLink(from, to) {
+  const middleX = (from.x + to.x) / 2;
+  return `M${from.x} ${from.y} C${middleX} ${from.y} ${middleX} ${to.y} ${to.x} ${to.y}`;
+}
+
+function ContextMenu({ menu, onClose, onSelect, onSelectChild, onDeleteChild, onCreate, onSettings, onFit }) {
   const ref = useRef(null);
   const [position, setPosition] = useState({ left: menu.x, top: menu.y });
-  const actions = menu.child ? [["activity", "Activity & messages", Activity]] : menu.agent ? agentActions : [["create", "New agent here", Plus], ["general", "General settings", Settings2], ["fit", "Fit constellation", Focus]];
+  const actions = menu.child ? [["activity", "Activity & messages", Activity], ["delete", "Delete subagent", Trash2]] : menu.agent ? agentActions : [["create", "New agent here", Plus], ["general", "Project settings", Settings2], ["fit", "Fit constellation", Focus]];
   useLayoutEffect(() => {
     const box = ref.current.getBoundingClientRect();
     setPosition({ left: clamp(menu.x, 10, innerWidth - box.width - 10), top: clamp(menu.y, 10, innerHeight - box.height - 10) });
@@ -26,7 +45,8 @@ function ContextMenu({ menu, onClose, onSelect, onSelectChild, onCreate, onSetti
     if (action === "create") onCreate(menu.point);
     else if (action === "general") onSettings();
     else if (action === "fit") onFit();
-    else if (menu.child) onSelectChild(menu.agent, menu.child.id);
+    else if (action === "delete") onDeleteChild(menu.agent, menu.child);
+    else if (menu.child) onSelectChild(menu.agent, menu.child);
     else onSelect(menu.agent, action);
   }
   return <div ref={ref} className="constellation-menu" style={position} role="menu" aria-label={`${menu.child?.name || menu.agent || "Project"} actions`} onContextMenu={(event) => event.preventDefault()} onKeyDown={(event) => {
@@ -39,53 +59,88 @@ function ContextMenu({ menu, onClose, onSelect, onSelectChild, onCreate, onSetti
   </div>;
 }
 
-function layoutFamilies(agents, states, placements) {
-  const placed = [{ x: -145, y: -115, width: 290, height: 265 }];
-  return agents.map((name, index) => {
+function layoutGraph(agents, states, clients, placements) {
+  const placed = [{ x: -160, y: -115, width: 320, height: 265 }];
+  const overlaps = (box) => placed.some((other) => box.x < other.x + other.width && box.x + box.width > other.x && box.y < other.y + other.height && box.y + box.height > other.y);
+  const bounds = (x, y, { width, height }, margin) => ({
+    x: x - margin, y: y - margin, width: width + margin * 2, height: height + margin * 2,
+  });
+  const families = agents.map((name, index) => {
     const state = states.find((item) => item.agent === name);
-    const allChildren = state?.subagents || [];
-    const working = allChildren.filter(isActive);
-    const children = working.length ? working : allChildren.slice(0, 2);
-    const height = 88 + children.length * 52 + (allChildren.length > children.length ? 32 : 0);
+    const skills = state?.skills || [];
+    const size = { ...agentSize, height: agentSize.height + (skills.length ? 7 + Math.ceil(skills.length / 8) * 20 : 0) };
     const angle = agents.length === 1 ? -Math.PI * .83 : -Math.PI * .85 + index * Math.PI * 2 / Math.max(agents.length, 2);
     let distance = 355 + Math.floor(index / 8) * 130;
     let x, y, box;
     const custom = placements[name];
     do {
-      x = Math.cos(angle) * distance - 106; y = Math.sin(angle) * distance * .73 - height / 2;
-      box = { x: x - 25, y: y - 25, width: 262, height: height + 50 };
+      x = Math.cos(angle) * distance - agentSize.width / 2;
+      y = Math.sin(angle) * distance * .73 - agentSize.height / 2;
+      box = bounds(x, y, size, 25);
       distance += 55;
-    } while (placed.some((other) => box.x < other.x + other.width && box.x + box.width > other.x && box.y < other.y + other.height && box.y + box.height > other.y) && distance < 5000);
+    } while (overlaps(box) && distance < 5000);
     if (custom && Number.isFinite(custom.x) && Number.isFinite(custom.y)) { x = custom.x; y = custom.y; }
-    placed.push({ x: x - 25, y: y - 25, width: 262, height: height + 50 });
-    return { name, state, children, allChildren, x, y, height };
+    placed.push(bounds(x, y, size, 25));
+    return { name, state, skills, working: ["running", "delegating"].includes(state?.status), x, y, angle,
+      center: { x: x + agentSize.width / 2, y: y + agentSize.height / 2 } };
   });
+  const peers = clients.map((client, index) => {
+    const angle = -.26 + index * 2.4;
+    let distance = 240, x, y, box;
+    do {
+      x = Math.cos(angle) * distance;
+      y = Math.sin(angle) * distance * .84;
+      box = { x: x - 68, y: y - 68, width: 136, height: 136 };
+      distance += 66;
+    } while (overlaps(box) && distance < 5000);
+    placed.push(box);
+    return { ...client, x, y };
+  });
+  for (const family of families) {
+    const directions = [0, -.62, .62, -1.24, 1.24];
+    family.children = (family.state?.subagents || []).map((worker, index) => {
+      const direction = family.angle + directions[index % directions.length];
+      let distance = 175 + Math.floor(index / directions.length) * 120;
+      let center, x, y, box;
+      do {
+        center = { x: family.center.x + Math.cos(direction) * distance,
+                   y: family.center.y + Math.sin(direction) * distance };
+        x = center.x - workerSize.width / 2;
+        y = center.y - workerSize.height / 2;
+        box = bounds(x, y, workerSize, 12);
+        distance += 36;
+      } while (overlaps(box) && distance < 5000);
+      placed.push(box);
+      return { ...worker, x, y, center };
+    });
+  }
+  return { families, peers, placed };
 }
 
-export function Constellation({ agents, states, project, selectedAgent, placementRequest, onSelect, onSelectChild, onCreate, onSettings }) {
+export function Constellation({ treeOpen, onToggleTree, agents, states, clients, usage, project, selectedAgent, placementRequest, onSelect, onSelectChild, onSelectClient, onDeleteChild, onCreate, onSettings }) {
   const ref = useRef(null), gesture = useRef(null), suppressClick = useRef(false), fitted = useRef(false);
   const [size, setSize] = useState({ width: 1200, height: 800 });
   const [camera, setCamera] = useState({ x: 600, y: 400, scale: 1 });
   const [placements, setPlacements] = useState({});
   const [menu, setMenu] = useState(null), [query, setQuery] = useState("");
-  const families = useMemo(() => layoutFamilies(agents, states, placements), [agents, states, placements]);
+  const { families, peers, placed } = useMemo(() => layoutGraph(agents, states, clients, placements), [agents, states, clients, placements]);
   const projectName = project?.split(/[\\/]/).filter(Boolean).at(-1) || "Project";
   const workers = states.flatMap((state) => state.subagents || []);
-  const busy = states.some((state) => state.status === "running" || state.subagents?.some(isActive));
+  const busy = clients.some((client) => client.status === "running") || families.some((family) => family.working || family.children.some(isActive));
   useEffect(() => {
     const observer = new ResizeObserver(([entry]) => setSize({ width: entry.contentRect.width, height: entry.contentRect.height }));
     observer.observe(ref.current); return () => observer.disconnect();
   }, []);
   const fit = React.useCallback(() => {
-    const left = Math.min(-155, ...families.map((family) => family.x - 24));
-    const right = Math.max(155, ...families.map((family) => family.x + 236));
-    const top = Math.min(-125, ...families.map((family) => family.y - 20));
-    const bottom = Math.max(155, ...families.map((family) => family.y + family.height + 24));
+    const left = Math.min(...placed.map((box) => box.x));
+    const right = Math.max(...placed.map((box) => box.x + box.width));
+    const top = Math.min(...placed.map((box) => box.y));
+    const bottom = Math.max(...placed.map((box) => box.y + box.height));
     const scale = clamp(Math.min((size.width - 64) / (right - left), (size.height - 210) / (bottom - top)), .25, 1.15);
     setCamera({ x: size.width / 2 - (left + right) / 2 * scale, y: (size.height + 30) / 2 - (top + bottom) / 2 * scale, scale });
     setMenu(null);
-  }, [families, size]);
-  useEffect(() => { if (!fitted.current && size.width && agents.length) { fitted.current = true; fit(); } }, [agents.length, size, fit]);
+  }, [placed, size]);
+  useEffect(() => { if (!fitted.current && size.width && (agents.length || clients.length)) { fitted.current = true; fit(); } }, [agents.length, clients.length, size, fit]);
   const previousSize = useRef(size);
   useEffect(() => { const previous = previousSize.current; setCamera((current) => ({ ...current, x: current.x + (size.width - previous.width) / 2, y: current.y + (size.height - previous.height) / 2 })); previousSize.current = size; }, [size]);
   useEffect(() => { if (placementRequest) { setPlacements((current) => ({ ...current, [placementRequest.name]: placementRequest.point })); } }, [placementRequest]);
@@ -121,9 +176,9 @@ export function Constellation({ agents, states, project, selectedAgent, placemen
     else setCamera({ ...drag.camera, x: drag.camera.x + dx, y: drag.camera.y + dy });
   }
   function stop(event) { if (gesture.current?.pointer === event.pointerId) { suppressClick.current = Boolean(gesture.current.family && gesture.current.moved); gesture.current = null; } }
-  function focusFamily(family) { setCamera({ scale: 1, x: size.width / 2 - (family.x + 106), y: size.height / 2 - (family.y + 44) }); setQuery(""); ref.current.querySelector(`[data-agent-index="${agents.indexOf(family.name)}"] .graph-agent-button`)?.focus(); }
+  function focusFamily(family) { setCamera({ scale: 1, x: size.width / 2 - family.center.x, y: size.height / 2 - family.center.y }); setQuery(""); ref.current.querySelector(`[data-agent-index="${agents.indexOf(family.name)}"] .graph-agent-button`)?.focus(); }
   function keyboardMenu(event, agent, child) { if (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey) openMenu(event, agent, child); }
-  const searchResults = families.filter((family) => family.name.toLowerCase().includes(query.trim().toLowerCase()) || family.allChildren.some((child) => child.name.toLowerCase().includes(query.trim().toLowerCase())));
+  const searchResults = families.filter((family) => family.name.toLowerCase().includes(query.trim().toLowerCase()) || family.children.some((child) => child.name.toLowerCase().includes(query.trim().toLowerCase())));
   return <section ref={ref} className={`constellation-canvas ${busy ? "has-live-work" : ""}`} aria-label="Live agent constellation" tabIndex={0}
     onPointerDown={(event) => start(event)} onPointerMove={move} onPointerUp={stop} onPointerCancel={stop}
     onContextMenu={(event) => openMenu(event)} onKeyDown={(event) => {
@@ -137,19 +192,34 @@ export function Constellation({ agents, states, project, selectedAgent, placemen
     <div className="constellation-world" style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.scale})` }}>
       <svg className="graph-lines" aria-hidden="true"><defs><radialGradient id="project-aura"><stop stopColor="var(--accent)" stopOpacity=".15" /><stop offset="1" stopColor="var(--accent)" stopOpacity="0" /></radialGradient></defs>
         <circle r="480" fill="url(#project-aura)" /><g className="graph-orbits" fill="none"><ellipse rx="330" ry="235" /><ellipse rx="490" ry="355" /><ellipse rx="185" ry="310" transform="rotate(-35)" /><path d="M-750 0H750M0-600V600" strokeDasharray="3 14" /></g>
-        {families.map((family) => <g key={family.name} className={`graph-edge ${family.state?.status === "running" || family.allChildren.some(isActive) ? "is-live" : ""}`}><path d={`M0 0 C${family.x / 2} 0 ${family.x + 106} ${family.y / 2} ${family.x + 106} ${family.y + 42}`} /><circle cx={family.x + 106} cy={family.y + 42} r="4" /></g>)}
+        {families.map((family) => <React.Fragment key={family.name}>
+          <path className={`graph-edge graph-agent-edge ${family.working ? "is-live" : ""}`} d={curvedLink({ x: 0, y: 0 }, family.center)} />
+          {family.children.map((child) => <path key={child.id} className={`graph-edge graph-worker-edge ${isActive(child) ? "is-live" : ""}`} d={curvedLink(family.center, child.center)} />)}
+        </React.Fragment>)}
+        {peers.map((peer) => <path key={peer.id} className={`graph-edge graph-client-edge ${peer.status === "running" ? "is-live" : ""}`} d={`M0 0 L${peer.x} ${peer.y}`} />)}
         {[[240,-190],[-235,170],[410,110],[-420,-90],[40,380]].map(([x,y]) => <path key={x} className="graph-star" d={`M${x-4} ${y}h8m-4-4v8`} />)}
       </svg>
-      <div className="project-core" onContextMenu={(event) => openMenu(event)}><span className="project-core-ring" aria-hidden="true" /><button className="project-node" onClick={onSettings} onKeyDown={(event) => keyboardMenu(event)} aria-label={`${projectName} project settings`} title={project}>
+      <div className="project-core" onContextMenu={(event) => openMenu(event)}><span className="project-core-ring" aria-hidden="true" /><button className="project-node" onClick={onToggleTree} onKeyDown={(event) => keyboardMenu(event)} aria-label={`${projectName} project files`} aria-expanded={treeOpen} aria-controls="project-files-tree" title={project}>
         <FolderOpen size={22} /><span className="eyebrow">PROJECT</span><strong>{projectName}</strong><small>{agents.length} agents connected</small>
-      </button><button className="project-add" onClick={() => onCreate()} aria-label="Add agent to project" title="Add agent"><Plus size={19} /></button></div>
-      {families.map((family, index) => <article key={family.name} className={`graph-agent ${selectedAgent === family.name ? "is-selected" : ""}`} data-agent-index={index} aria-label={`${family.name} and its subagents`} style={{ left: family.x, top: family.y }}>
+      </button><button className="project-add" onClick={() => onCreate()} aria-label="Add agent to project" title="Add agent"><Plus size={19} /></button>
+      </div>
+      {peers.map((peer) => <button key={peer.id} type="button" className="graph-client" aria-label={`${peer.name} connection`} aria-haspopup="dialog" style={{ left: peer.x, top: peer.y }} onClick={() => onSelectClient(peer)}>
+        <Laptop size={18} /><strong>{peer.name}</strong><Status value={peer.status} /><TokenCount usage={peer.usage} label={peer.name} />
+      </button>)}
+      {families.map((family, index) => <React.Fragment key={family.name}><article className={`graph-agent ${selectedAgent === family.name ? "is-selected" : ""} ${family.working ? "is-working" : ""}`} data-agent-index={index} aria-label={family.name} style={{ left: family.x, top: family.y }}>
         <button className="graph-agent-button" onPointerDown={(event) => start(event, family)} onClick={() => { if (suppressClick.current) { suppressClick.current = false; return; } onSelect(family.name, "chat"); }} onContextMenu={(event) => openMenu(event, family.name)} onKeyDown={(event) => keyboardMenu(event, family.name)} aria-label={`Chat with ${family.name}`}>
-          <span className="graph-agent-glyph"><Sparkles size={20} /></span><span className="graph-agent-copy"><strong>{family.name}</strong><Status value={family.state?.status} activity={family.state?.activity} /></span>
+          <span className="graph-agent-glyph"><Sparkles size={20} /></span><span className="graph-agent-copy"><strong>{family.name}</strong><Status value={family.state?.status} activity={family.state?.activity} /><TokenCount usage={usage?.[family.name]?.total} label="Agent and subagents" /></span>
         </button><button className="graph-node-menu" aria-label={`Actions for ${family.name}`} aria-haspopup="menu" onClick={(event) => openMenu(event, family.name)}><MoreHorizontal size={17} /></button>
-        {!!family.children.length && <ul className="graph-children" aria-label={`${family.name}'s subagents`}>{family.children.map((child) => <li key={child.id}><button className="graph-child" onClick={() => onSelectChild(family.name, child.id)} onContextMenu={(event) => openMenu(event, family.name, child)} onKeyDown={(event) => keyboardMenu(event, family.name, child)} title={child.name}><GitBranch size={13} /><span><strong>{child.name}</strong><Status value={child.status} activity={child.activity} /></span></button><button className="graph-child-menu" aria-label={`Actions for ${child.name}`} aria-haspopup="menu" onClick={(event) => openMenu(event, family.name, child)}><MoreHorizontal size={13} /></button></li>)}</ul>}
-        {family.allChildren.length > family.children.length && <button className="graph-more" onClick={() => onSelect(family.name, "activity")}>+{family.allChildren.length - family.children.length} more workers <ArrowUpRight size={11} /></button>}
-      </article>)}
+        <SkillLights skills={family.skills} onSelect={() => onSelect(family.name, "skills")} />
+      </article>
+        {family.children.map((child) => <div key={child.id} className={`graph-worker-node ${child.status === "running" ? "is-working" : ""}`} style={{ left: child.x, top: child.y }}>
+          <button className="graph-child" aria-label={`Subagent ${child.name} created by ${family.name}`} onClick={() => onSelectChild(family.name, child)} onContextMenu={(event) => openMenu(event, family.name, child)} onKeyDown={(event) => keyboardMenu(event, family.name, child)} title={child.name}>
+            <span className="graph-agent-glyph"><GitBranch size={13} /></span><span className="graph-agent-copy">
+              <strong>{child.name}</strong><Status value={child.status} activity={child.activity} /><TokenCount usage={workerUsage(usage?.[family.name], child.id)} />
+            </span>
+          </button><button className="graph-child-menu" aria-label={`Actions for ${child.name}`} aria-haspopup="menu" onClick={(event) => openMenu(event, family.name, child)}><MoreHorizontal size={13} /></button>
+        </div>)}
+      </React.Fragment>)}
     </div>
     <div className="canvas-heading"><span className="eyebrow"><span className="live-dot" /> LIVE CONSTELLATION</span><p>{agents.length ? "A shared orbit. Independent minds." : "Your next idea starts with one agent."}</p></div>
     <div className="graph-search"><Search size={16} /><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Find an agent" placeholder="Find an agent…" onKeyDown={(event) => { if (event.key === "Escape") setQuery(""); if (event.key === "Enter" && searchResults[0]) { event.preventDefault(); focusFamily(searchResults[0]); } }} />
@@ -159,29 +229,20 @@ export function Constellation({ agents, states, project, selectedAgent, placemen
     <div className="canvas-legend"><span className="live-dot" />{workers.filter(isActive).length} workers active<span>·</span><span>Scoped by default</span></div>
     <div className="canvas-controls" aria-label="Canvas controls"><button aria-label="Zoom out" onClick={() => zoom(1 / 1.2)}><ZoomOut size={17} /></button><output aria-label="Canvas zoom">{Math.round(camera.scale * 100)}%</output><button aria-label="Zoom in" onClick={() => zoom(1.2)}><ZoomIn size={17} /></button><span /><button aria-label="Fit constellation" title="Fit constellation (Home)" onClick={fit}><Focus size={17} /></button></div>
     <div className="canvas-help">Drag to explore<span>·</span>Scroll to zoom<span>·</span>Right-click a node for actions</div>
-    {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} onSelect={onSelect} onSelectChild={onSelectChild} onCreate={onCreate} onSettings={onSettings} onFit={fit} />}
+    {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} onSelect={onSelect} onSelectChild={onSelectChild} onDeleteChild={onDeleteChild} onCreate={onCreate} onSettings={onSettings} onFit={fit} />}
   </section>;
 }
 
-export function WorkspaceWindow({ window: item, title, icon: Icon = Command, status, activity, onFocus, onClose, onMinimise, children, actions }) {
-  const ref = useRef(null), drag = useRef(null);
-  const [bounds, setBounds] = useState(() => {
-    const width = Math.min(item.agent ? 980 : 780, innerWidth - 16);
-    const height = Math.max(200, Math.min(710, innerHeight - (innerWidth <= 640 ? 220 : 170)));
-    return { x: clamp(110 + item.offset * 25, 8, innerWidth - width - 8), y: clamp(92 + item.offset * 22, 76, innerHeight - height - (innerWidth <= 640 ? 125 : 70)), width, height };
-  });
+export function WorkspaceWindow({ window: item, active, title, icon: Icon = Command, status, activity, onClose, onMinimise, children, actions }) {
+  const ref = useRef(null);
   const [maximised, setMaximised] = useState(false);
   const titleId = React.useId();
-  useEffect(() => { if (!item.minimised) ref.current.focus({ preventScroll: true }); }, [item.minimised]);
-  useEffect(() => { const resize = () => setBounds((current) => ({ ...current, x: clamp(current.x, 8, innerWidth - Math.min(current.width, innerWidth - 16) - 8), y: clamp(current.y, 76, innerHeight - 110), width: Math.min(current.width, innerWidth - 16), height: Math.min(current.height, innerHeight - (innerWidth <= 640 ? 220 : 150)) })); window.addEventListener("resize", resize); return () => window.removeEventListener("resize", resize); }, []);
-  function start(event, resizing = false) { if (event.button !== 0 || !resizing && event.target.closest("button")) return; event.preventDefault(); event.currentTarget.setPointerCapture(event.pointerId); drag.current = { resizing, x: event.clientX, y: event.clientY, bounds }; }
-  function move(event) { const current = drag.current; if (!current) return; const dx = event.clientX - current.x, dy = event.clientY - current.y; setBounds(current.resizing ? { ...current.bounds, width: clamp(current.bounds.width + dx, Math.min(360, innerWidth - 16), innerWidth - current.bounds.x - 8), height: clamp(current.bounds.height + dy, 260, innerHeight - current.bounds.y - (innerWidth <= 640 ? 130 : 54)) } : { ...current.bounds, x: clamp(current.bounds.x + dx, 8, innerWidth - current.bounds.width - 8), y: clamp(current.bounds.y + dy, 76, innerHeight - current.bounds.height - (innerWidth <= 640 ? 125 : 70)) }); }
-  const style = maximised ? { left: 12, top: 82, width: "calc(100vw - 24px)", height: "calc(100dvh - 146px)" } : { left: bounds.x, top: bounds.y, width: bounds.width, height: bounds.height };
-  return <section ref={ref} role="dialog" aria-labelledby={titleId} tabIndex={-1} hidden={item.minimised} className={`constellation-window ${maximised ? "is-maximised" : ""}`} style={style} onPointerDownCapture={onFocus}>
-    <header className="constellation-window-bar" onPointerDown={(event) => { if (!maximised) start(event); }} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} onDoubleClick={(event) => { if (!event.target.closest("button")) setMaximised(!maximised); }}>
+  useEffect(() => { if (active && !item.minimised) ref.current.focus({ preventScroll: true }); }, [active, item.minimised]);
+  return <section ref={ref} role="dialog" aria-labelledby={titleId} tabIndex={-1} hidden={!active || item.minimised} className={`constellation-window ${maximised ? "is-maximised" : ""}`}>
+    <header className="constellation-window-bar" onDoubleClick={(event) => { if (!event.target.closest("button")) setMaximised(!maximised); }}>
       <span className="window-icon"><Icon size={17} /></span><h2 id={titleId}>{title}</h2>{status && <Status value={status} activity={activity} />}<div className="window-actions"><button aria-label={`Minimise ${title}`} onClick={onMinimise}><Minus size={16} /></button><button aria-label={`${maximised ? "Restore" : "Maximise"} ${title}`} onClick={() => setMaximised(!maximised)}><Maximize2 size={14} /></button><button aria-label={`Close ${title}`} onClick={onClose}><X size={17} /></button></div>
     </header>
-    {actions && <nav className="window-shortcuts" role="tablist" aria-label={`${item.agent} tabs`}>{actions}</nav>}
-    <div className="constellation-window-content">{children}</div>{!maximised && <button className="window-resize" aria-label={`Resize ${title}`} onPointerDown={(event) => start(event, true)} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} onKeyDown={(event) => { if (["ArrowRight", "ArrowLeft", "ArrowUp", "ArrowDown"].includes(event.key)) { event.preventDefault(); setBounds((current) => ({ ...current, width: clamp(current.width + (event.key === "ArrowRight" ? 25 : event.key === "ArrowLeft" ? -25 : 0), Math.min(360, innerWidth - 16), innerWidth - current.x - 8), height: clamp(current.height + (event.key === "ArrowDown" ? 25 : event.key === "ArrowUp" ? -25 : 0), 260, innerHeight - current.y - (innerWidth <= 640 ? 130 : 54)) })); } }} />}
+    {actions && <nav className="window-shortcuts" role="tablist" aria-label={`${item.agent || "Project settings"} tabs`}>{actions}</nav>}
+    <div className="constellation-window-content">{children}</div>
   </section>;
 }

@@ -1,0 +1,44 @@
+<section id="arvex-codex-benchmark" data-viz-composition>
+  <div data-viz-container></div>
+  <script type="application/json" data-viz-chart>
+    {
+      "id": "arvex-codex-benchmark-times",
+      "title": "Arvex vs. Codex benchmark",
+      "description": "GPT-6 Luna · Prior and latest runs · All displayed trials passed",
+      "summary": "Updated Arvex was faster on inventory repair. Codex was faster on the CSV report and the five-program task. Arvex completed five delegated assignments in both runs. The Codex event streams for these runs showed direct execution.",
+      "spec": {
+        "type": "horizontalBar",
+        "x": "seconds",
+        "y": "Task",
+        "series": "Agent",
+        "xLabel": "Wall time in seconds · shorter is faster",
+        "showValues": true,
+        "showLegend": true,
+        "tooltipFields": [{"field": "workers", "label": "Workers completed"}],
+        "xDomain": [0, 60]
+      },
+      "height": 380,
+      "columns": ["Task", "Agent", "seconds", "workers"],
+      "rows": [
+        ["Inventory repair", "Arvex updated", 20.53, 0],
+        ["Inventory repair", "Codex latest", 25.46, "None recorded"],
+        ["Inventory repair", "Arvex prior", 17.56, 0],
+        ["Inventory repair", "Codex prior", 17.94, "None recorded"],
+        ["CSV report", "Arvex updated", 45.69, 0],
+        ["CSV report", "Codex latest", 35.56, "None recorded"],
+        ["CSV report", "Arvex prior", 39.19, 0],
+        ["CSV report", "Codex prior", 34.65, "None recorded"],
+        ["Five programs", "Arvex updated", 36.53, 5],
+        ["Five programs", "Codex latest", 21.77, "None recorded"],
+        ["Five programs", "Arvex prior", 50.91, 5],
+        ["Five programs", "Codex prior", 19.02, "None recorded"]
+      ]
+    }
+  </script>
+</section>
+<script type="module">
+  import { mountChart } from "https://persistent.oaistatic.com/plugins/visualize/charts/1.10.3/element.js";
+  const root = document.getElementById("arvex-codex-benchmark");
+  const data = JSON.parse(root.querySelector("[data-viz-chart]").textContent);
+  mountChart(root.querySelector("[data-viz-container]"), data);
+</script>

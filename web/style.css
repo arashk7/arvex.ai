@@ -11,6 +11,13 @@
 .execution-calls caption { text-align: left; padding: 8px 0; }
 .execution-calls th, .execution-calls td { padding: 8px; border-bottom: 1px solid var(--line); }
 .execution-calls small { display: block; opacity: .7; }
+.token-count { color: var(--muted); font-variant-numeric: tabular-nums; }
+.token-count > small { font-size: .85em; font-weight: 400; }
+.agent-token-usage { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 8px; margin: 4px 0 0; }
+.agent-token-usage > div { background: var(--paper); border: 1px solid var(--line); border-radius: 9px; padding: 8px 11px; }
+.agent-token-usage dt { color: var(--muted); font-size: 11px; }
+.agent-token-usage dd { margin-top: 2px; font-size: 14px; font-weight: 650; }
+.agent-token-usage .token-count { color: var(--ink); }
 
 :root {
   color-scheme: light;
@@ -142,7 +149,35 @@ button, input, textarea, select { transition: background-color 140ms, border-col
 .message-assistant { border-color: var(--assistant-border); background: var(--assistant); }
 .message h3 { font-weight: 750; font-size: 13px; margin-bottom: 4px; }
 .message p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.65; }
+.message-body { flex: 1; min-width: 0; }
+.message-content { display: grid; gap: 9px; }
+.message-content code { font-family: ui-monospace, monospace; font-size: .92em; }
+.message-content p code, .chat-table code { padding: 1px 4px; border-radius: 4px; background: var(--tint); }
+.chat-code, .chat-table { min-width: 0; overflow-x: auto; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); }
+.chat-code > span { display: block; padding: 5px 9px; background: var(--paper); color: var(--muted); font-size: 11px; }
+.chat-code pre { padding: 9px; margin: 0; overflow: auto; font-size: 13px; line-height: 1.5; tab-size: 4; }
+.chat-table table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.chat-table th, .chat-table td { min-width: 76px; padding: 7px 9px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.chat-table th { background: var(--paper); }
+.chat-table tr:last-child td { border-bottom: 0; }
+.chat-attachments { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin-top: 8px; }
+.chat-image { min-width: 0; max-width: 100%; margin: 0; }
+.chat-image img { display: block; max-width: 100%; max-height: 300px; object-fit: contain; border-radius: 8px; background: var(--paper); }
+.chat-image figcaption { margin-top: 4px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.chat-file { min-width: 0; overflow-wrap: anywhere; }
+.chat-file > button { border: 1px solid var(--control-border); border-radius: 6px; padding: 4px 8px; }
+.composer-tools { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 7px; }
+.composer-attachments { display: flex; flex-wrap: wrap; gap: 5px; margin: 0 0 7px; padding: 0; list-style: none; }
+.composer-attachments li { display: flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; padding: 2px 6px; border: 1px solid var(--control-border); border-radius: 7px; font-size: 12px; }
+.composer-attachments img { width: 26px; height: 26px; object-fit: contain; }
+.composer-attachments li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-attachments button { flex: none; }
 .composer-wrap { padding: 12px 31px 17px; max-width: 1012px; }
+.chat-approval { border: 1px solid var(--control-border); background: var(--surface); border-radius: 10px; padding: 9px 12px; margin-bottom: 8px; }
+.chat-approval > p[role="status"] { display: flex; align-items: center; gap: 7px; color: var(--accent-dark); font-size: 13px; font-weight: 700; }
+.chat-approval pre { margin: 6px 0; max-height: min(8rem, 18vh); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+.chat-approval-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.chat-approval-actions .primary { padding: 6px 11px; font-size: 12px; }
 .composer { background: var(--surface); display: flex; gap: 12px; align-items: flex-end; padding: 9px; border: 1px solid var(--control-border); border-radius: 12px; box-shadow: 0 4px 12px #242b5011; }
 .composer textarea { flex: 1; min-width: 0; font-size: 14px; padding: 4px 6px; resize: none; border: 0; border-radius: 5px; background: transparent; }
 .composer:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--focus); }
@@ -250,8 +285,10 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 .worker-orbit { display: grid; place-items: center; width: 26px; height: 26px; flex: none; border-radius: 50%; color: var(--accent-dark); background: var(--tint); }
 .worker-copy { min-width: 0; flex: 1; }
 .worker-copy strong { display: block; font-size: 11px; font-weight: 700; overflow-wrap: anywhere; }
-.worker-copy > span { display: block; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 4px 0 7px; }
+.worker-copy > span:not(.token-count) { display: block; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 4px 0 7px; }
 .worker-copy small { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+.worker-copy > .token-count { display: block; margin-top: 4px; font-size: 11px; }
+.worker-copy .token-count > small { display: inline; font-size: .85em; }
 .worker-card .run-status { padding-top: 4px; max-width: 70px; font-size: 11px; }
 .activity-empty { font-size: 11px; line-height: 1.7; color: var(--muted); padding: 7px 2px; }
 .worker-detail { margin-top: 12px; border: 1px solid var(--selected-border); border-radius: 10px; padding: 13px; background: var(--surface); font-size: 12px; }
@@ -285,12 +322,17 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 .status-chatting, .status-analysing, .status-planning, .status-developing, .status-supervising, .status-researching, .status-testing, .status-reviewing, .status-executing { color: var(--accent-dark); }
 .status-chatting > span, .status-analysing > span, .status-planning > span, .status-developing > span, .status-supervising > span, .status-researching > span, .status-testing > span, .status-reviewing > span, .status-executing > span { box-shadow: 0 0 0 3px var(--tint); }
 .status-waiting { color: var(--accent-dark); }
-.worker-card::before { content: ""; position: absolute; left: -13px; top: 18px; width: 12px; border-top: 1px solid var(--control-border); }
+.worker-tree .worker-card::before { content: ""; position: absolute; left: -13px; top: 18px; width: 12px; border-top: 1px solid var(--control-border); }
 .worker-creator { display: flex; align-items: center; gap: 9px; margin-top: 18px; }
 .worker-creator strong { flex: 1; font-size: 14px; overflow-wrap: anywhere; min-width: 0; }
 .worker-creator small { display: block; font-size: 10px; color: var(--muted); font-weight: 400; margin-top: 3px; }
 .worker-list.worker-tree { border-left: 1px solid var(--control-border); margin: 0 0 0 14px; padding: 13px 0 0 12px; display: grid; grid-template-columns: 1fr; }
 .worker-card { position: relative; padding: 9px; }
+.worker-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: start; }
+.worker-delete { margin-top: 4px; }
+.finished-workers { margin-top: 14px; }
+.finished-workers summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.finished-workers .worker-list { margin-top: 8px; }
 .worker-orbit { width: 21px; height: 21px; }
 .worker-copy .review-state { font-size: 10px; margin-top: 6px; }
 .worker-review { margin-top: 15px; padding-top: 13px; border-top: 1px solid var(--line); display: grid; gap: 10px; }
@@ -308,7 +350,8 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 .constellation-workspace { position: relative; width: 100%; height: 100dvh; min-height: 450px; overflow: hidden; background: var(--paper); }
 .constellation-canvas { position: absolute; inset: 0; overflow: hidden; touch-action: none; cursor: grab; outline-offset: -4px; background: linear-gradient(150deg, var(--surface), color-mix(in srgb, var(--paper) 93%, var(--accent))); }
 .constellation-canvas:active { cursor: grabbing; }
-.canvas-aura { pointer-events: none; position: absolute; inset: -20%; background: radial-gradient(ellipse at 50% 45%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 55%); }
+.canvas-aura { pointer-events: none; position: absolute; inset: -20%; background: radial-gradient(ellipse at 50% 45%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 55%); animation: canvas-drift 54s ease-in-out infinite alternate; }
+@keyframes canvas-drift { from { transform: translate(-1.5%, -.7%); } to { transform: translate(1.7%, 1.2%); } }
 .canvas-grid { position: absolute; inset: 0; pointer-events: none; opacity: .38; background-image: radial-gradient(circle, var(--muted) .7px, transparent .9px); }
 .constellation-world { position: absolute; left: 0; top: 0; width: 1px; height: 1px; transform-origin: 0 0; will-change: transform; }
 .graph-lines { position: absolute; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
@@ -331,28 +374,75 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 .graph-agent-button { position: relative; width: 100%; min-height: 80px; padding: 18px 34px 18px 15px; border: 1px solid var(--control-border); border-radius: 16px; background: linear-gradient(135deg, var(--surface), color-mix(in srgb, var(--surface) 93%, var(--accent))); display: flex; align-items: center; gap: 11px; text-align: left; box-shadow: 0 10px 28px color-mix(in srgb, var(--accent) 6%, transparent), inset 0 1px 0 color-mix(in srgb, var(--ink) 3%, transparent); cursor: grab; }
 .graph-agent-button:hover, .graph-agent.is-selected .graph-agent-button { border-color: var(--accent); background: var(--surface); }
 .graph-agent.is-selected .graph-agent-button { box-shadow: 0 0 0 3px var(--tint), 0 12px 32px color-mix(in srgb, var(--accent) 9%, transparent); }
+.graph-agent.is-working > .graph-agent-button, .graph-worker-node.is-working .graph-child { border-color: var(--accent); box-shadow: 0 0 22px color-mix(in srgb, var(--accent) 30%, transparent); }
+.graph-agent.is-working > .graph-agent-button::after, .graph-worker-node.is-working .graph-child::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; box-shadow: 0 0 24px color-mix(in srgb, var(--accent) 35%, transparent); animation: agent-glow 3.4s ease-in-out infinite alternate; }
+@keyframes agent-glow { from { opacity: .25; } to { opacity: 1; } }
+.graph-agent:has(.agent-skill-light:hover, .agent-skill-light:focus-visible) { z-index: 2; }
+.agent-skill-lights { display: grid; grid-template-columns: repeat(8, 17px); gap: 3px; width: max-content; margin: -1px 12px 0; padding: 3px 8px; border: 1px solid var(--control-border); border-radius: 0 0 9px 9px; background: var(--surface); }
+.agent-skill-light { position: relative; display: grid; place-items: center; width: 17px; height: 17px; border-radius: 5px; cursor: pointer; }
+.skill-light-diode { width: 7px; height: 7px; border-radius: 50%; background: var(--skill-light); box-shadow: 0 0 6px color-mix(in srgb, var(--skill-light) 75%, transparent); transition: transform 160ms ease, box-shadow 160ms ease; }
+.agent-skill-light:is(:hover, :focus-visible) .skill-light-diode { transform: scale(1.45); box-shadow: 0 0 11px var(--skill-light); }
+.skill-light-label { position: absolute; bottom: calc(100% + 6px); left: 50%; z-index: 3; width: max-content; max-width: 175px; padding: 5px 8px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); color: var(--ink); font-size: 11px; line-height: 1.3; overflow-wrap: anywhere; pointer-events: none; opacity: 0; transform: translate(-50%, 3px); transition: opacity 160ms ease, transform 160ms ease; }
+.agent-skill-light:is(:hover, :focus-visible) .skill-light-label { opacity: 1; transform: translate(-50%, 0); }
+@media (prefers-reduced-motion: reduce) { .skill-light-diode, .skill-light-label { transition: none; } }
 .graph-agent-glyph { display: grid; place-items: center; flex: none; width: 38px; height: 38px; background: var(--tint); color: var(--accent-dark); border: 1px solid color-mix(in srgb, var(--accent) 10%, transparent); border-radius: 12px; }
-.graph-agent-copy { min-width: 0; display: grid; gap: 8px; }
+.graph-agent-copy { min-width: 0; display: grid; gap: 5px; }
 .graph-agent-copy > strong { font-size: 14px; font-weight: 720; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .graph-agent-copy .run-status { font-size: 11px; }
+.graph-agent-copy .token-count { font-size: 10px; }
 .graph-node-menu { position: absolute; top: 10px; right: 8px; width: 26px; height: 26px; display: grid; place-items: center; color: var(--muted); border-radius: 6px; }
 .graph-node-menu:hover, .graph-child-menu:hover { color: var(--accent-dark); background: var(--tint); }
-.graph-children { margin-left: 22px; border-left: 1px solid var(--control-border); padding: 9px 0 0 12px; display: grid; gap: 7px; }
-.graph-children > li { position: relative; min-width: 0; }
-.graph-children > li::before { content: ""; position: absolute; left: -13px; top: 22px; width: 12px; border-top: 1px solid var(--control-border); }
-.graph-child { width: 100%; height: 45px; display: flex; align-items: center; gap: 8px; padding: 6px 26px 6px 10px; background: var(--glass); border: 1px solid var(--line); border-radius: 9px; text-align: left; }
+.graph-worker-node { position: absolute; width: 132px; height: 68px; }
+.graph-child { width: 100%; height: 100%; display: flex; align-items: center; gap: 6px; padding: 7px 21px 7px 7px; background: linear-gradient(135deg, var(--surface), color-mix(in srgb, var(--surface) 88%, var(--accent))); border: 1px solid var(--control-border); border-radius: 12px; text-align: left; }
 .graph-child:hover { background: var(--surface); border-color: var(--accent); }
-.graph-child > svg { flex: none; color: var(--accent-dark); }
-.graph-child > span { min-width: 0; display: grid; gap: 4px; }
-.graph-child strong { font-size: 10px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.graph-child .run-status { font-size: 9px; }
-.graph-child-menu { position: absolute; right: 4px; top: 8px; width: 24px; height: 27px; display: grid; place-items: center; border-radius: 5px; color: var(--muted); }
-.graph-more { margin: 8px 0 0 35px; display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--accent-dark); }
+.graph-child .graph-agent-glyph { width: 24px; height: 24px; border-radius: 7px; }
+.graph-child .graph-agent-copy { gap: 3px; }
+.graph-child strong { min-width: 0; font-size: 10px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.graph-child .run-status, .graph-child .token-count { font-size: 9px; }
+.graph-child-menu { position: absolute; right: 3px; top: 2px; width: 23px; height: 22px; display: grid; place-items: center; border-radius: 5px; color: var(--muted); }
+.graph-client { position: absolute; width: 110px; height: 110px; transform: translate(-50%, -50%); display: grid; justify-items: center; align-content: center; gap: 5px; border: 1px dashed var(--accent); border-radius: 50%; background: var(--surface); color: var(--ink); }
+.graph-client > svg { color: var(--accent-dark); }
+.graph-client:hover, .graph-client:focus-visible { background: var(--tint); border-style: solid; }
+.graph-client strong { font-size: 12px; }
+.graph-client .run-status, .graph-client .token-count { font-size: 10px; }
+.graph-client-edge { stroke-dasharray: 4 5; }
+.status-connected { color: var(--success); }
+.client-details dt { font-size: 12px; font-weight: 700; color: var(--muted); }
+.project-catalog { display: grid; gap: 6px; }
+.project-catalog-row { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); }
+.project-catalog-row > svg { flex: none; color: var(--accent-dark); }
+.project-catalog-row > div { flex: 1; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
+.project-catalog-row strong { font-size: 13px; }
+.project-catalog-row small { color: var(--muted); font-size: 11px; }
+.client-details dd { margin: 5px 0 16px; overflow-wrap: anywhere; }
+.client-details code { display: block; padding: 9px 11px; border: 1px solid var(--control-border); border-radius: 6px; background: var(--surface); font-size: 13px; white-space: pre-wrap; }
+.client-project-tree { border-top: 1px solid var(--control-border); padding-top: 12px; }
+.client-project-tree h3 { margin: 0 0 7px; font-size: 13px; }
+.project-file-list details[open] > summary > svg:first-child { transform: rotate(90deg); }
+.project-files-tree { position: absolute; z-index: 20; left: 14px; top: var(--panel-top); bottom: var(--panel-bottom); width: min(250px, calc(100vw - 28px)); display: flex; flex-direction: column; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); color: var(--ink); box-shadow: 0 10px 24px color-mix(in srgb, var(--ink) 12%, transparent); }
+.project-files-tree[hidden] { display: none; }
+.project-files-tree header { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); color: var(--accent-dark); }
+.project-files-tree h2 { flex: 1; color: var(--ink); font-size: 13px; font-weight: 700; }
+.project-tree-scroll { overflow: auto; overscroll-behavior: contain; padding: 5px; }
+.project-file-list { margin: 0; padding: 0; list-style: none; }
+.project-file-list .project-file-list { padding-left: 12px; }
+.project-file-row { display: flex; align-items: center; gap: 5px; width: 100%; padding: 4px 6px; border-radius: 4px; text-align: left; font-size: 12px; }
+button.project-file-row, summary.project-file-row { cursor: pointer; }
+.project-file-row > svg { flex: none; color: var(--accent-dark); }
+.project-file-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.project-file-row:hover, summary.project-file-row:hover, .project-file-row:focus-visible { background: var(--tint); }
+.project-file-note { padding: 6px; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.file-preview { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.file-preview-path { padding: 9px 15px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.file-preview > pre { flex: 1; min-height: 0; overflow: auto; margin: 0; padding: 15px; color: var(--ink); font: 13px/1.55 ui-monospace, monospace; tab-size: 4; }
+.file-preview > p { padding: 15px; }
 .constellation-hud { position: absolute; z-index: 200; left: 28px; right: 28px; top: 21px; display: flex; align-items: center; justify-content: space-between; gap: 18px; pointer-events: none; }
 .constellation-hud > * { pointer-events: auto; }
 .constellation-brand { display: flex; align-items: center; gap: 16px; min-width: 0; }
 .constellation-brand > span:first-of-type { height: 22px; width: 1px; flex: none; background: var(--control-border); }
-.constellation-brand > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); max-width: 260px; }
+.project-identity { display: grid; gap: 2px; min-width: 0; }
+.project-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); max-width: 260px; }
+.project-token-usage { font-size: 12px; font-weight: 650; color: var(--muted); }
 .constellation-hud nav { display: flex; align-items: center; gap: 6px; padding: 5px; border: 1px solid var(--line); border-radius: 12px; background: var(--glass); backdrop-filter: blur(16px); box-shadow: 0 5px 25px color-mix(in srgb, var(--accent) 4%, transparent); }
 .hud-icon { width: 35px; height: 34px; display: grid; place-items: center; color: var(--muted); border-radius: 7px; }
 .hud-icon:hover { color: var(--accent-dark); background: var(--tint); }
@@ -387,11 +477,13 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 .constellation-menu button svg:first-child { color: var(--muted); }
 .constellation-menu button svg:last-child { margin-left: auto; color: var(--muted); }
 .constellation-menu button:hover, .constellation-menu button:focus-visible { background: var(--tint); color: var(--accent-dark); outline-offset: -2px; }
+.constellation-workspace { --panel-top: 81px; --panel-bottom: 82px; }
 .workspace-window-layer { position: absolute; inset: 0; pointer-events: none; }
-.constellation-window { position: absolute; display: flex; flex-direction: column; border: 1px solid var(--control-border); border-radius: 17px; background: var(--surface); box-shadow: 0 25px 100px color-mix(in srgb, var(--ink) 18%, transparent), 0 0 0 5px color-mix(in srgb, var(--surface) 35%, transparent); pointer-events: auto; overflow: hidden; max-width: calc(100vw - 16px); max-height: calc(100dvh - 120px); min-width: min(300px, calc(100vw - 16px)); outline: none; }
+.constellation-window { position: absolute; top: var(--panel-top); bottom: var(--panel-bottom); right: 14px; width: min(525px, calc(100vw - 28px)); display: flex; flex-direction: column; border: 1px solid var(--control-border); border-radius: 12px; background: var(--surface); box-shadow: 0 12px 40px color-mix(in srgb, var(--ink) 18%, transparent); pointer-events: auto; overflow: hidden; outline: none; }
+.constellation-window.is-maximised { left: 14px; width: auto; }
 .constellation-window[hidden] { display: none !important; }
 .constellation-window:focus-within { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); }
-.constellation-window-bar { flex: none; display: flex; align-items: center; gap: 10px; padding: 11px 12px 11px 16px; background: linear-gradient(120deg, var(--surface), var(--tint)); border-bottom: 1px solid var(--line); cursor: move; touch-action: none; user-select: none; }
+.constellation-window-bar { flex: none; display: flex; align-items: center; gap: 10px; padding: 11px 12px 11px 16px; background: linear-gradient(120deg, var(--surface), var(--tint)); border-bottom: 1px solid var(--line); user-select: none; }
 .constellation-window-bar h2 { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .window-icon { color: var(--accent-dark); flex: none; display: grid; place-items: center; }
 .window-actions { display: flex; gap: 3px; align-items: center; margin-left: auto; }
@@ -412,7 +504,6 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 .constellation-window-content .composer-wrap { flex: none; padding: 15px 20px; }
 .constellation-window-content .empty-card { min-height: 200px; }
 .constellation-window-content .work-expanded { padding: 0; border: 0; border-radius: 0; background: transparent; }
-.window-resize { position: absolute; bottom: 3px; right: 3px; width: 16px; height: 16px; cursor: nwse-resize; touch-action: none; background: repeating-linear-gradient(135deg, transparent, transparent 3px, var(--control-border) 3px, var(--control-border) 4px); clip-path: polygon(100% 0, 100% 100%, 0 100%); }
 .constellation-dock { position: absolute; z-index: 210; bottom: 17px; left: 50%; transform: translateX(-50%); max-width: calc(100% - 470px); display: flex; gap: 5px; padding: 6px; border: 1px solid var(--control-border); border-radius: 13px; background: var(--glass); backdrop-filter: blur(20px); box-shadow: 0 6px 30px color-mix(in srgb, var(--ink) 9%, transparent); overflow-x: auto; }
 .constellation-dock button { display: flex; gap: 8px; align-items: center; flex: none; padding: 6px 10px; border-radius: 8px; color: var(--muted); border: 1px solid transparent; text-align: left; }
 .constellation-dock button > span:not(.live-dot) { font-size: 11px; max-width: 105px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -423,7 +514,10 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 @media (max-width: 640px) {
   .constellation-hud { left: 12px; right: 12px; top: 12px; gap: 10px; }
   .constellation-hud .brand { font-size: 23px; }
+  .constellation-brand { gap: 8px; }
   .constellation-brand > span { display: none; }
+  .project-identity .project-name { display: none; }
+  .project-token-usage { font-size: 10px; }
   .constellation-hud nav { gap: 1px; padding: 3px; }
   .constellation-hud .hud-icon { width: 30px; height: 33px; }
   .constellation-hud .disconnect, .constellation-hud [aria-label="Refresh project"] { display: none; }
@@ -453,11 +547,11 @@ dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 @media (pointer: coarse) { .graph-node-menu, .graph-child-menu { min-width: 30px; min-height: 30px; } .constellation-menu button { min-height: 44px; } .canvas-controls button, .window-actions button { min-height: 36px; } }
 @media (max-width: 640px) {
   .constellation-hud .disconnect { display: grid; }
-  .constellation-window.is-maximised { height: calc(100dvh - 212px) !important; }
+  .constellation-workspace { --panel-top: 64px; --panel-bottom: 127px; }
+  .constellation-window:not(.is-maximised) { width: min(525px, calc(100vw - 46px)); }
 }
 @media (max-height: 600px) {
-  .constellation-workspace { min-height: 0; }
-  .constellation-window, .constellation-window.is-maximised { top: 72px !important; height: calc(100dvh - 140px) !important; max-height: none; }
+  .constellation-workspace { min-height: 0; --panel-top: 65px; --panel-bottom: 68px; }
   .constellation-dock { bottom: 8px; max-width: calc(100% - 24px); }
   .constellation-workspace:has(.constellation-dock) .canvas-controls { bottom: 72px; }
   .constellation-workspace:has(.constellation-dock) .canvas-legend { display: none; }

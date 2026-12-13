@@ -208,13 +208,13 @@ def chat_context(db, query, *, summary_provider):
     keep = _RECENT_TURNS - 2 if len(newest) > _RECENT_TURNS else _RECENT_TURNS
     recent = []
     remaining = _RECENT_CHARS
-    for _, message, answer in newest[:keep]:
+    for turn_id, message, answer in newest[:keep]:
         remaining -= len(message) + len(answer)
         if remaining < 0:
             if not recent:
-                recent.append((_excerpt(message, _RECENT_CHARS // 2), _excerpt(answer, _RECENT_CHARS // 2)))
+                recent.append((turn_id, _excerpt(message, _RECENT_CHARS // 2), _excerpt(answer, _RECENT_CHARS // 2)))
             break
-        recent.append((message, answer))
+        recent.append((turn_id, message, answer))
 
     if len(newest) > len(recent):
         cutoff = newest[len(recent)][0]
@@ -240,6 +240,8 @@ def clear_history(db):
     db.execute("INSERT OR REPLACE INTO memory_state(id, archived_through, recap) VALUES (1, ?, ?)", (previous, recap))
     if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_receipts'").fetchone():
         db.execute("DELETE FROM message_receipts")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_attachments'").fetchone():
+        db.execute("DELETE FROM chat_attachments")
     removed = db.execute("DELETE FROM turns").rowcount
     db.execute("""CREATE TABLE IF NOT EXISTS history_state (
         id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL

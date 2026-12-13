@@ -59,6 +59,7 @@ def main(argv=None):
         elif args.message is not None:
             print(client.chat(args.agent, args.message))
         else:
+            client.agents()
             print(f"Chat with {args.agent}. Type /exit to leave.")
             while True:
                 message = input("you> ").strip()

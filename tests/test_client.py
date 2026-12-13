@@ -1,28 +1,183 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import ProxyHandler, Request, build_opener
 
+from filelock import FileLock
 import uvicorn
 
 from arvex_clt import ArvexError, Client, ClientError, initialize
 from arvex_server import ArvexError as ServerError, create_agent
 from arvex_server.configuration import update_configuration
-from arvex_server.server import create_app
+from arvex_server.server import _telegram_client_token, create_app
 from arvex_server.tools.mcp_client import ToolConnections
 from arvex_clt.tools import LocalTools
-from arvex_clt.tools.permissions import command_warning
+from arvex_clt.tools.permissions import ApprovalRequest, command_warning
 
 
 class ClientIntegrationTests(unittest.TestCase):
+    def test_workbench_chat_attachments_are_sent_saved_and_cleared(self):
+        admin = Client(self.url, "admin-token", self.local)
+        route = "/v1/agents/aras"
+        image = {"name": "pixel.png", "media_type": "image/png", "data":
+                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO9uDioAAAAASUVORK5CYII="}
+        notes = {"name": "notes.txt", "media_type": "text/plain", "data": "dGVzdCBub3Rl"}
+        self.provider.step.return_value = {"status": "final", "text": "Inspected the attachments."}
+        body = {"message": "Review these.", "message_id": "attachment-turn", "attachments": [image, notes]}
+        self.assertEqual(admin._request(route + "/chat", body)["answer"], "Inspected the attachments.")
+        prompt = self.provider.step.call_args.args[1][-1]
+        self.assertIn("test note", prompt["content"])
+        self.assertEqual(prompt["images"], [{"media_type": image["media_type"], "data": image["data"]}])
+        self.assertEqual(admin._request(route + "/chat", body)["answer"], "Inspected the attachments.")
+        self.assertEqual(self.provider.step.call_count, 1)
+        with self.assertRaisesRegex(ClientError, "400"):
+            admin._request(route + "/chat", {**body, "attachments": [image]})
+        with self.assertRaisesRegex(ClientError, "400"):
+            admin._request(route + "/chat", {"message": "Invalid image.", "attachments": [{**image, "data": notes["data"]}]})
+        admin._request(route + "/chat", {"message": "What about the image?"})
+        self.assertTrue(any(message.get("images") for message in self.provider.step.call_args.args[1]))
+        history = admin._request(route + "/history")["messages"]
+        self.assertEqual(history[0]["content"], "Review these.")
+        self.assertEqual([attachment["name"] for attachment in history[0]["attachments"]], ["pixel.png", "notes.txt"])
+        file_route = route + "/attachments/" + history[0]["attachments"][0]["id"]
+        self.assertEqual(admin._request(file_route), image)
+        with self.assertRaisesRegex(ClientError, "403"):
+            self.client._request(file_route)
+        self.client.chat("aras", "What was attached?")
+        context = self.provider.step.call_args.args[1]
+        self.assertFalse(any(message.get("images") or "test note" in message["content"] for message in context))
+        admin._request(route + "/history", method="DELETE")
+        with self.assertRaisesRegex(ClientError, "404"):
+            admin._request(file_route)
+
+    def test_project_browser_opens_text_and_keeps_private_paths_out(self):
+        admin = Client(self.url, "admin-token", self.local)
+        folder = self.project / "src"
+        folder.mkdir()
+        (folder / "with spaces.txt").write_text("a" * 24_000 + " ☀", encoding="utf-8")
+        (self.project / ".env").write_text("private", encoding="utf-8")
+        (self.project / "link").symlink_to(self.local, target_is_directory=True)
+        route = "/v1/workbench/files"
+        entries = admin._request(route)["entries"]
+        self.assertIn("src/", entries)
+        for hidden in ("agents/", ".env", "link/"):
+            self.assertNotIn(hidden, entries)
+        file_route = "/v1/workbench/file?"
+        preview = admin._request(file_route + urlencode({"path": "src/with spaces.txt"}))
+        self.assertEqual(preview["text"], "a" * 24_000 + " ☀")
+        for path in ("../client/with spaces.txt", str(folder / "with spaces.txt"), "agents/aras/instruction.md", ".env", "link/example.txt"):
+            with self.subTest(path=path), self.assertRaisesRegex(ClientError, "400"):
+                admin._request(file_route + urlencode({"path": path}))
+        with self.assertRaisesRegex(ClientError, "403"):
+            self.client._request(route)
+
+    def test_workbench_separates_connected_clients_and_tracks_remote_usage(self):
+        admin = Client(self.url, "admin-token", self.local)
+        started, release = Event(), Event()
+        self.provider.last_usage = {"total_tokens": 31}
+        parent_calls = 0
+
+        def finish(instructions, *args, **kwargs):
+            nonlocal parent_calls
+            if not instructions.startswith("You are subagent "):
+                parent_calls += 1
+                if parent_calls == 1:
+                    started.set()
+                    release.wait(5)
+                    return {"status": "spawn_subagents", "text": "", "path": "", "content": json.dumps(
+                        {"tasks": [{"task": "Review the request"}], "wait": True})}
+            return {"status": "final", "text": "Complete."}
+
+        self.provider.step.side_effect = finish
+        read_clients = lambda: admin._request("/v1/workbench")["clients"]
+        self.assertEqual(len(read_clients()), 1)
+        second_directory = self.root / "client café"
+        second_directory.mkdir()
+        with Client(self.url, "client-token", second_directory) as second, ThreadPoolExecutor(max_workers=1) as pool:
+            second.agents()
+            before = read_clients()
+            self.assertEqual([client["status"] for client in before], ["connected", "connected"])
+            self.assertEqual([client["directory"] for client in before], [str(self.local), str(second_directory)])
+            with self.assertRaisesRegex(ClientError, "403"):
+                second._request("/v1/workbench")
+            turn = pool.submit(self.client.chat, "aras", "Count my usage.")
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual([client["status"] for client in read_clients()], ["running", "connected"])
+            finally:
+                release.set()
+            self.assertEqual(turn.result(timeout=5), "Complete.")
+            after = read_clients()
+            self.assertEqual([client["usage"]["total_tokens"] for client in after], [93, 0])
+            self.assertEqual([client["status"] for client in after], ["connected", "connected"])
+        self.assertEqual([client["id"] for client in read_clients()], [before[0]["id"]])
+
+    def test_workbench_lists_each_clients_project_with_local_permissions(self):
+        admin = Client(self.url, "admin-token", self.local)
+        (self.project / "server-only.txt").touch()
+        (self.local / ".env").touch()
+        (self.local / "agents").mkdir()
+        (self.local / "server-link").symlink_to(self.project, target_is_directory=True)
+        folder = self.local / "src café"
+        folder.mkdir()
+        names = [f"example-{index:02}.py" for index in range(82)]
+        for name in names:
+            (folder / name).touch()
+        (folder / "nested").mkdir()
+        (folder / "nested" / "example.txt").touch()
+
+        def client_files(directory):
+            connection = next(client for client in admin._request("/v1/workbench")["clients"]
+                              if client["directory"] == str(directory))
+            return f"/v1/workbench/clients/{connection['id']}/files"
+
+        route = client_files(self.local)
+        self.assertEqual(admin._request(route)["entries"], ["src café/"])
+        first_page = admin._request(route + "?" + urlencode({"path": folder.name}))
+        self.assertEqual(first_page["entries"], names[:80])
+        next_page = admin._request(route + "?" + urlencode({"path": folder.name, "after": first_page["next_after"]}))
+        self.assertEqual(next_page["entries"], [*names[80:], "nested/"])
+        nested_page = admin._request(route + "?" + urlencode({"path": f"{folder.name}/nested"}))
+        self.assertEqual(nested_page["entries"], ["example.txt"])
+        with self.assertRaisesRegex(ClientError, "400"):
+            admin._request(route + "?" + urlencode({"path": "../server"}))
+        with self.assertRaisesRegex(ClientError, "403"):
+            self.client._request(route)
+
+        second_directory = self.root / "other client"
+        second_directory.mkdir()
+        (second_directory / "visible.txt").touch()
+        (second_directory / "local-only.txt").touch()
+        sandbox = {"enabled": True, "include": ["visible.txt"]}
+        with Client(self.url, "client-token", second_directory, sandbox=sandbox) as second:
+            second.agents()
+            second_route = client_files(second_directory)
+            self.assertEqual(admin._request(second_route)["entries"], ["visible.txt"])
+            moved = second_directory.rename(self.root / "moved client")
+            second_directory.symlink_to(self.project, target_is_directory=True)
+            try:
+                with self.assertRaisesRegex(ClientError, "400.*client project directory has moved"):
+                    admin._request(second_route)
+            finally:
+                second_directory.unlink()
+                moved.rename(second_directory)
+        with self.assertRaisesRegex(ClientError, "404"):
+            admin._request(second_route)
+        with Client(self.url, "client-token", second_directory, file_access="none") as disabled:
+            disabled.agents()
+            with self.assertRaisesRegex(ClientError, "400.*does not provide directory listings"):
+                admin._request(client_files(second_directory))
+
     def test_gui_claude_account_is_separate_from_console_and_admin_only(self):
         admin = Client(self.url, "admin-token", self.local)
         with self.assertRaisesRegex(ClientError, "403"):
@@ -74,9 +229,9 @@ class ClientIntegrationTests(unittest.TestCase):
             session.futures[task["id"]].result(timeout=5)
         opener = build_opener(ProxyHandler({}))
         route = f"/v1/agents/aras/subagents/{task['id']}"
-        def request(path, data=None, token="admin-token"):
+        def request(path, data=None, token="admin-token", method=None):
             response = opener.open(Request(self.url + path, data=json.dumps(data).encode() if data is not None else None,
-                headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}), timeout=5)
+                headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, method=method), timeout=5)
             with response:
                 return json.load(response)
         self.assertTrue(request(route)["history"])
@@ -93,6 +248,16 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertTrue(request(route + "/review", {"clear_history": True})["history_cleared"])
         self.assertEqual(request(route)["history"], [])
         self.assertEqual(WorkflowStore(self.agent).task(task["id"])["result"], "")
+        with self.assertRaises(HTTPError) as denied_delete:
+            request(route, token="client-token", method="DELETE")
+        self.assertEqual(denied_delete.exception.code, 403)
+        with self.assertRaises(HTTPError) as other_owner:
+            request(route.replace("/aras/", "/other/"), method="DELETE")
+        self.assertEqual(other_owner.exception.code, 404)
+        self.assertEqual(request(route, method="DELETE")["deleted"], task["id"])
+        with self.assertRaises(HTTPError) as deleted:
+            request(route)
+        self.assertEqual(deleted.exception.code, 404)
 
     def setUp(self):
         temporary = TemporaryDirectory()
@@ -124,6 +289,7 @@ class ClientIntegrationTests(unittest.TestCase):
         self.approvals = Mock(return_value=True)
         self.client = initialize(self.url, "client-token", self.local, file_access="write", terminal_access=True,
                                  confirm_tool_access=self.approvals)
+        self.addCleanup(self.client.close)
 
     def stop(self):
         self.server.should_exit = True
@@ -207,6 +373,73 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertIn("review.md", config["available_skills"])
         self.assertNotIn("Private workflow instructions.", json.dumps(config))
 
+    def test_project_channel_controls_apply_to_each_chat_entry_point(self):
+        admin = Client(self.url, "admin-token", self.local)
+        path = "/v1/project/channels"
+        agent_path = "/v1/agents/aras"
+
+        def ids(state):
+            return {channel["id"] for channel in state["channels"]}
+
+        self.assertEqual(ids(admin._request(path)), {"terminal", "workbench", "client"})
+        self.assertEqual(admin._request(agent_path + "/config")["disabled_channels"], [])
+        self.assertIn("telegram", ids(admin._request(path, {"id": "telegram", "name": "Team Telegram"})))
+        channels = admin._request(path + "/telegram", {"name": "Support bot"}, method="PATCH")["channels"]
+        self.assertIn({"id": "telegram", "name": "Support bot"}, channels)
+        with self.assertRaisesRegex(ClientError, "403"):
+            self.client._request(path)
+
+        self.provider.step.return_value = {"status": "final", "text": "Received."}
+        with FileLock(self.agent.path / "telegram.lock", timeout=0):
+            admin._request(agent_path + "/config", {"disabled_channels": ["client"]}, method="PATCH")
+        with self.assertRaisesRegex(ClientError, "400.*Remote client is disabled"):
+            self.client.chat("aras", "This channel is disabled.")
+        self.assertEqual(admin._request(agent_path + "/chat", {"message": "Workbench is enabled."})["answer"], "Received.")
+        with Client(self.url, _telegram_client_token("admin-token"), self.local) as telegram:
+            self.assertEqual(telegram.chat("aras", "Telegram is enabled."), "Received.")
+            with self.assertRaisesRegex(ClientError, "403"):
+                telegram._request(path)
+            self.assertNotIn("telegram", ids(admin._request(path + "/telegram", method="DELETE")))
+            with self.assertRaisesRegex(ClientError, "400.*Telegram is disabled"):
+                telegram.chat("aras", "Project removed this channel.")
+        admin._request(path + "/workbench", method="DELETE")
+        with self.assertRaisesRegex(ClientError, "400.*Workbench chat is disabled"):
+            admin._request(agent_path + "/chat", {"message": "Disabled across the project."})
+
+    def test_shared_project_skill_is_selectable_and_leaves_graph_when_deleted(self):
+        admin = Client(self.url, "admin-token", self.local)
+        create_agent("second", self.project)
+        path = "/v1/project/skills"
+        filename = "qa notes.md"
+        skill_path = path + "/qa%20notes.md"
+        skill_id = "project/" + filename
+        markdown = "---\nname: Quality checks\ndescription: Check the result.\n---\n\nReview the output for missing rows."
+        admin._request(path, {"name": filename, "content": markdown})
+        self.assertEqual((self.project / "agents" / "skills" / filename).read_text(), markdown + "\n")
+        with self.assertRaisesRegex(ClientError, "400.*already has"):
+            admin._request(path, {"name": filename, "content": "Different content"})
+        with self.assertRaisesRegex(ClientError, "403"):
+            self.client._request(skill_path)
+        self.assertIn(skill_id, admin._request("/v1/agents/second/config")["available_skills"])
+        self.assertEqual(admin._request("/v1/agents/second/config")["skills"], [])
+
+        markdown = markdown.replace("Quality checks", "Output checks")
+        admin._request(skill_path, {"content": markdown}, method="PUT")
+        self.assertEqual(admin._request(skill_path)["content"], markdown + "\n")
+        agent_path = "/v1/agents/aras"
+        admin._request(agent_path + "/config", {"skills": [skill_id]}, method="PATCH")
+        self.assertEqual(admin._request("/v1/workbench")["agents"][0]["skills"], [{"id": skill_id, "name": "Output checks"}])
+        self.provider.step.side_effect = [
+            {"status": "load_skill", "text": "", "path": skill_id, "content": ""},
+            {"status": "final", "text": "Checked."},
+        ]
+        self.assertEqual(admin._request(agent_path + "/chat", {"message": "Check the output."})["answer"], "Checked.")
+        self.assertIn("missing rows", str(self.provider.step.call_args.args[1]))
+        admin._request(skill_path, method="DELETE")
+        self.assertEqual(admin._request(path)["skills"], [])
+        self.assertEqual(admin._request(agent_path + "/config")["skills"], [])
+        self.assertEqual(admin._request("/v1/workbench")["agents"][0]["skills"], [])
+
     def test_client_chat_never_opens_external_mcp_connections(self):
         update_configuration(self.agent, mcp_servers={"external": {"command": "nonexistent-fixture-service"}})
         self.provider.step.return_value = {"status": "final", "text": "Client chat works.", "path": "", "content": ""}
@@ -238,10 +471,15 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertEqual(self.approvals.call_args.args[0].operation, "patch")
         with self.assertRaisesRegex(ClientError, "403"):
             self.client._request("/v1/agents/aras/execution")
+        with self.assertRaisesRegex(ClientError, "403"):
+            self.client._request("/v1/workbench/usage")
         admin = Client(self.url, "admin-token", self.local)
         report = admin._request("/v1/agents/aras/execution")
         self.assertEqual(report["totals"]["calls"], 4)
         self.assertEqual(report["totals"]["input_tokens"], 120)
+        usage = admin._request("/v1/workbench/usage")
+        self.assertEqual(usage["total"], {"total_tokens": 136, "calls": 4, "usage_reported_calls": 4})
+        self.assertEqual(usage["agents"]["aras"]["own"], usage["total"])
         self.assertNotIn("client line 1400", str(report))
         config = admin._request("/v1/agents/aras/config", {"context_limit": 24000, "max_model_calls": 5}, method="PATCH")
         self.assertEqual(config["context_limit"], 24000)
@@ -281,6 +519,7 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertNotIn("SERVER SECRET", str(child.step.call_args_list))
         self.assertEqual(WorkflowStore(self.agent).tasks()[0]["status"], "completed")
         self.assertEqual(WorkflowStore(self.agent).tasks()[0]["tier"], "fast")
+        self.assertEqual(self.client.work("aras")["subagents"], [])
 
     def test_client_tokens_cannot_create_unrestricted_server_subagents(self):
         import json
@@ -533,6 +772,35 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertEqual((self.project / "approved.txt").read_text(), "approved")
         self.assertFalse((self.project / "blocked.txt").exists())
         self.assertFalse((self.local / "approved.txt").exists())
+
+    def test_browser_keeps_concurrent_tool_approvals_independent(self):
+        admin = Client(self.url, "admin-token", self.local)
+        runtime = self.app.state.runtime.runtime(self.agent)
+        runtime.local_message_id = "parallel-review"
+        endpoint = "/v1/agents/aras/approvals"
+        parent = ApprovalRequest("delegate_write", self.project, reason="Parent grant")
+        child = ApprovalRequest("create", self.project / "sample.py", reason="Worker write")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            parent_answer = executor.submit(runtime.request_approval, parent)
+            child_answer = executor.submit(runtime.request_approval, child)
+            try:
+                deadline = time.monotonic() + 3
+                while True:
+                    pending = admin._request(endpoint + "?message_id=parallel-review")["approvals"]
+                    if len(pending) == 2 or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(len(pending), 2)
+                ids = {request["message"]: request["id"] for request in pending}
+                self.assertEqual(admin._request(endpoint + "?message_id=other")["approvals"], [])
+                admin._request(endpoint + "/" + ids[child.message], {"message_id": "parallel-review", "approved": False})
+                self.assertFalse(child_answer.result(timeout=3))
+                self.assertFalse(parent_answer.done())
+                admin._request(endpoint + "/" + ids[parent.message], {"message_id": "parallel-review", "approved": True})
+                self.assertTrue(parent_answer.result(timeout=3))
+                self.assertEqual(admin._request(endpoint + "?message_id=parallel-review")["approvals"], [])
+            finally:
+                runtime.cancel_client_turns()
 
 
 class ClientPermissionTests(unittest.TestCase):

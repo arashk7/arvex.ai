@@ -41,8 +41,11 @@ def print_history(agent):
 
 
 def local_chat(agent, args):
+    from .channels.catalog import require_channel
+
     with agent.chat_session(confirm_tool_access=console_approval) as chat:
         if args.message is not None:
+            require_channel(agent, "terminal")
             print(chat(args.message))
             return
         print(f"Chat with {agent.name}. Use /history to read the transcript or /exit to leave.")
@@ -54,6 +57,7 @@ def local_chat(agent, args):
                 print_history(agent)
             elif message:
                 try:
+                    require_channel(agent, "terminal")
                     print(f"{agent.name}> {chat(message)}")
                 except ArvexError as error:
                     print(f"Error: {error}", file=sys.stderr)
@@ -169,7 +173,7 @@ def main(argv=None):
                 state = store.snapshot()
                 label = state.get("activity") or state["status"]
                 print(f"{name} [{label}]")
-                for child in reversed(store.tasks()):
+                for child in reversed(store.tasks(archived=False)):
                     label = child.get("activity") or child["status"]
                     print(f"  {child['name']} [{label}] model={child['tier']} template={child['template']}")
         elif args.command == "history":

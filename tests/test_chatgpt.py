@@ -9,10 +9,86 @@ from urllib.request import ProxyHandler, build_opener
 
 from arvex_server import ArvexError
 from arvex_server.chatgpt import _authorize
-from arvex_server.provider import _completed_stream
+from arvex_server.provider import FILE_STEP_SCHEMA, OpenAIProvider, _completed_stream
 
 
 class ChatGPTStreamTests(unittest.TestCase):
+    def test_openai_sends_images_as_native_input(self):
+        response = {"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": '{"status":"final","text":"Done"}'},
+        ]}]}
+        with patch("arvex_server.provider.build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(json.dumps(response).encode())
+            provider = OpenAIProvider("fixture-model", "fixture-token")
+            provider.step("", [{"role": "user", "content": "Describe it.",
+                                "images": [{"media_type": "image/png", "data": "aW1hZ2U="}]}], None)
+            payload = json.loads(opener.return_value.open.call_args.args[0].data)
+        self.assertEqual(payload["input"], [{"role": "user", "content": [
+            {"type": "input_text", "text": "Describe it."},
+            {"type": "input_image", "image_url": "data:image/png;base64,aW1hZ2U="},
+        ]}])
+
+    def test_multiple_assistant_messages_return_only_the_first_step(self):
+        first = {"status": "execute", "text": "", "path": ".", "content": "python3 sample.py"}
+        later = {"status": "final", "text": "The command worked.", "path": "", "content": ""}
+        text = json.dumps(first)
+        event = {"type": "response.completed", "response": {"status": "completed", "usage": {"output_tokens": 30}, "output": [
+            {"type": "reasoning"},
+            {"type": "message", "content": [{"type": "output_text", "text": text[:20]},
+                                             {"type": "output_text", "text": text[20:]}]},
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(later)}]},
+        ]}}
+        response = io.BytesIO(("data: " + json.dumps(event) + "\n\n").encode())
+        with patch("arvex_server.provider.build_opener") as opener:
+            opener.return_value.open.return_value = response
+            provider = OpenAIProvider("fixture-model", "fixture-token", chatgpt=True)
+            self.assertEqual(provider.step("", [{"role": "user", "content": "Run it."}], None, schema=FILE_STEP_SCHEMA), first)
+        self.assertEqual(provider.last_usage, {"output_tokens": 30})
+
+    def test_stream_returns_the_first_completed_step_before_followup_output(self):
+        first = {"type": "message", "status": "completed", "content": [{"type": "output_text", "text": '{"status":"list_subagents"}'}]}
+        events = [{"type": "response.output_item.done", "item": first},
+                  {"type": "response.output_item.added", "item": {"type": "reasoning"}},
+                  {"type": "response.completed", "response": {"status": "completed", "output": []}}]
+        stream = io.BytesIO("".join("data: " + json.dumps(event) + "\n\n" for event in events).encode())
+        self.assertEqual(_completed_stream(stream), {"status": "completed", "output": [first]})
+        self.assertIn(b"response.completed", stream.read())
+
+    def test_chatgpt_commentary_can_append_prose_to_a_structured_action(self):
+        action = {"status": "list", "path": ".", "content": "", "text": ""}
+        message = {"type": "message", "role": "assistant", "status": "completed", "phase": "commentary",
+                   "content": [{"type": "output_text", "text": json.dumps(action) + "\nI will inspect the project."}]}
+        events = [{"type": "response.output_item.done", "item": message},
+                  {"type": "response.output_item.added", "item": {"type": "reasoning"}}]
+        stream = io.BytesIO("".join("data: " + json.dumps(event) + "\n\n" for event in events).encode())
+        with patch("arvex_server.provider.build_opener") as opener:
+            opener.return_value.open.return_value = stream
+            provider = OpenAIProvider("fixture-model", "fixture-token", chatgpt=True)
+            self.assertEqual(provider.step("", [{"role": "user", "content": "Inspect the project."}],
+                                           None, schema=FILE_STEP_SCHEMA), action)
+
+    def test_chatgpt_skips_prose_commentary_before_a_structured_action(self):
+        action = {"status": "list", "path": ".", "content": "", "text": ""}
+        commentary = {"type": "message", "role": "assistant", "status": "completed", "phase": "commentary",
+                      "content": [{"type": "output_text", "text": "I will inspect the project."}]}
+        message = {**commentary, "phase": "final_answer",
+                   "content": [{"type": "output_text", "text": json.dumps(action)}]}
+        incomplete = {**commentary, "content": [{"type": "output_text", "text": '{"status":"list"}'}]}
+        events = [{"type": "response.output_item.done", "item": commentary},
+                  {"type": "response.output_item.added", "item": {"type": "reasoning"}},
+                  {"type": "response.output_item.done", "item": incomplete},
+                  {"type": "response.output_item.added", "item": {"type": "message"}},
+                  {"type": "response.output_item.done", "item": message}]
+        complete = {"type": "response.completed", "response": {"status": "completed", "output": [commentary, incomplete, message]}}
+        next_item = {"type": "response.output_item.added", "item": {"type": "reasoning"}}
+        for last in (complete, next_item):
+            with self.subTest(event=last["type"]), patch("arvex_server.provider.build_opener") as opener:
+                body = "".join("data: " + json.dumps(event) + "\n\n" for event in [*events, last])
+                opener.return_value.open.return_value = io.BytesIO(body.encode())
+                provider = OpenAIProvider("fixture-model", "fixture-token", chatgpt=True)
+                self.assertEqual(provider.step("", [{"role": "user", "content": "Inspect the project."}],
+                                               None, schema=FILE_STEP_SCHEMA), action)
+
     def test_subscription_sharing_limit_in_error_event_is_actionable(self):
         for event in ({"type": "error", "code": "subscription_sharing_usage_limit_exceeded"},
                       {"type": "error", "error": {"code": "subscription_sharing_usage_limit_exceeded"}}):

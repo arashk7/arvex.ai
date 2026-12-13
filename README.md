@@ -10,6 +10,9 @@ retrievable tool evidence reduce repeated payloads across local and remote
 execution. See [efficient execution](docs/efficiency.md) for configuration,
 security boundaries, retention and compatibility.
 
+Run the [Arvex and Codex benchmark](benchmarks/README.md) to compare coding
+workflows on the same tasks and model.
+
 ## Start in a project directory
 
 Create or enter a directory, then run Arvex there. The current directory
@@ -55,6 +58,18 @@ adds any missing templates and cache directory.
 
 ## Open the browser workbench
 
+Click the project node to toggle **Project files** on the left. Double-click
+a file or press Enter while it has focus to open its read-only preview.
+The browser hides the `agents/` directory and private project state.
+
+Remote clients appear as circular nodes linked to the project. Each node shows
+the current connection status and reported tokens for that client’s turns,
+including delegated work. Select a client node to browse an expandable tree of
+files and folders in that client's project. The tree follows the client's local
+file access and sandbox settings and hides private paths and symbolic links.
+Subagents appear as smaller nodes linked to their creator while they remain in
+live activity.
+
 ```sh
 arvex gui
 ```
@@ -68,13 +83,30 @@ create an agent at that position.
 
 Click an agent to open chat. Right-click it, press **Shift+F10**, or use its
 menu button to open configuration, instructions, skills, or activity as tabs
-in the same agent window. Switching tabs preserves drafts, unsaved edits, and
-running chats. Each agent has one window and one dock entry.
-Windows can be moved, resized, maximised, or minimised
-and restored from the dock. **Show constellation** minimises all windows.
+in the same panel on the right. Switching tabs or panels preserves drafts,
+unsaved edits, and running chats. Each agent has one panel and one dock entry.
+Panels can be maximised or minimised and restored from the dock.
+**Show constellation** minimises all panels.
 An active chat keeps running when minimised, including when its close button
-is used while it is busy. Smaller child nodes remain attached to their creator;
-their menus open activity and messages. The project center opens general settings.
+is used while it is busy. Click a subagent to open its details and messages in
+a dedicated panel. Working agents glow. The canvas background moves slowly,
+and reduced-motion preferences turn off the animation.
+
+Right-click the project node and choose **Project settings**. Use **Channels**
+to add, rename, or remove supported chat integrations. Every project channel
+is available to every agent by default. Change availability in the agent’s
+**Configuration** tab. Telegram still uses per-agent bot pairing.
+
+Use the project **Skills** tab to add, edit, or delete Markdown files in
+`agents/skills/`. Choose enabled skills in each agent’s **Skills** tab.
+Colored lights under the agent show its enabled skills. Hover or focus a
+light to see its name.
+
+Use **Attach files** to add up to three PNG, JPEG, WebP, or UTF-8 text files
+to a chat message. Images appear inline. Images can be up to 4 MiB each, all
+attachments can total up to 6 MiB, and text files can total up to 8,000 bytes.
+Use **Table** and **Code block** to insert Markdown templates. Chat renders
+tables and fenced code in both messages and replies.
 
 General settings configure
 the LLM connection and three model choices: **Fast** for simple tasks,
@@ -322,9 +354,11 @@ filesystem or terminal MCP servers are bundled. `arvex-clt` has no MCP dependenc
 its HTTP chat executes project tools locally. Administrators may explicitly grant
 server HTTP internet tools with `execution: server`; see [tool placement](docs/sandbox.md#isolation-and-placement).
 
-Install skills as Markdown files in `agents/assistant/skills/`, or as directories
-containing `SKILL.md`. The config view lists available skills. Enable them
-by their file or directory names. Only each enabled skill's name and short
+Install shared Markdown skills in `agents/skills/`. Agent-local skills can
+also live in `agents/assistant/skills/` as Markdown files or directories
+containing `SKILL.md`. Enable project skills by their `project/FILENAME.md`
+IDs in the CLI and local skills by their file or directory names.
+Only each enabled skill's name and short
 description enter the initial prompt. The agent explicitly loads a skill's full
 Markdown instructions when relevant. Skills do not grant additional tool permissions.
 Use YAML-style front matter for the catalog:
@@ -340,11 +374,11 @@ description: Review changes for bugs and missing validation.
 Read the changes, check behavior, and report actionable findings.
 ```
 
-The browser Skills view can add or edit these files. Enable them in the
-agent's Configuration view.
+The Project settings Skills tab manages shared Markdown files. Enable them
+in the agent’s Skills tab.
 
 ```sh
-arvex config assistant --skills writing.md code-review
+arvex config assistant --skills project/writing.md code-review
 arvex config assistant --skills  # Disable all skills
 ```
 
@@ -362,7 +396,7 @@ arvex config aras --subagents --subagent-access read --max-subagents 3
 arvex agents
 ```
 
-Each regular agent can delegate independent work to multiple subagents. A child
+Each regular agent can launch independent subagents together in one model call. A child
 inherits instructions, enabled skills, and the LLM connection from a named agent
 template in this project. The parent chooses **Fast**, **Balanced**, or **Advanced**
 for the task and can also switch its own model tier for the current turn.
@@ -373,9 +407,12 @@ The **Activity** tab and the panel beside chat show plans, child names, model
 tiers, status, results, messages, and file grants. Use **Delegate a task** to start
 a child manually. Enter one relative path per line; directories end in `/`.
 Leave the paths empty for a reasoning-only worker with no file access.
-Select a child to send guidance, inspect its result, or cancel it.
-Subagents appear as smaller children under their creator in the constellation
-and activity view, even when they inherit a different agent's template.
+Select a child to send guidance, inspect its result, or cancel it. Subagents
+appear under their creator in the constellation and Activity, including when
+they inherit a different agent's template. The Activity tab shows the current
+worker count. Use **Delete subagent** from a node's menu or the trash button
+beside a worker in Activity. Deleting a running worker cancels its work and
+removes its transcript, messages, and tool evidence.
 Root agents and children display their live status.
 While running, they show activities such as **Chatting**, **Analysing**,
 **Planning**, **Developing**, **Researching**, **Testing**, **Reviewing**,
@@ -386,15 +423,18 @@ this only changes the display and grants no permissions. The GUI and
 current `activity` separate. Waiting, completed, failed, cancelled, and
 interrupted tasks retain their lifecycle labels.
 
-Completed workers keep their task, tool transcript, result, and messages by
-default while the work is checked and tested. Record the checks in the child
-details, choose **Mark verified & keep**, and optionally **Clear verified history**.
+Live activity shows workers with an active assignment. Finished and inactive
+workers move automatically to **Finished subagents**, where you can inspect
+their results or delete them. The coordinator cancels its outstanding assignments
+when it cancels or replaces their plan.
+Record checks in the child details, choose **Mark verified & keep**, and optionally
+choose **Clear verified history**.
 The creator can do the same with `review_subagent`, providing verification
 evidence before clearing history. This tool only manages its own completed children.
 Cleanup retains the child's identity, status, scope, and verification note;
 it leaves saved long-term memory and the template agent's history intact.
-`arvex agents` also lists child names and statuses, including workers in another
-running Arvex process.
+`arvex agents` lists current child names and statuses, including workers in
+another running Arvex process.
 
 Delegation is constrained by enforced tool permissions:
 
@@ -481,9 +521,11 @@ history with the terminal, Python, and Telegram interfaces.
 | GET / PUT | `/v1/agents/NAME/skills/SKILL` | Read or save a local Markdown skill |
 | GET | `/v1/agents` | Agent names in this project |
 | GET | `/v1/workbench` | Agent and subagent status summaries |
-| GET | `/v1/agents/NAME/work` | Live plan and delegated tasks |
+| GET | `/v1/workbench/usage` | Accumulated provider-reported token usage for the project, agents, and subagents |
+| GET | `/v1/agents/NAME/work` | Live plan and delegated tasks. Add `include_archived=true` for finished chat workers. |
 | POST | `/v1/agents/NAME/subagents` | Start an explicitly scoped task |
 | GET | `/v1/agents/NAME/subagents/ID` | Task result and messages |
+| DELETE | `/v1/agents/NAME/subagents/ID` | Cancel and delete the subagent and its task history |
 | POST | `/v1/agents/NAME/subagents/ID/review` | Record verification; retain or clear a completed child's history |
 | POST | `/v1/agents/NAME/subagents/ID/messages` | Send task guidance |
 | POST | `/v1/agents/NAME/subagents/ID/cancel` | Cancel a worker |
@@ -565,6 +607,10 @@ stdout/stderr, exit code, and timeout/truncation flags. Output is capped at
 command needs verification. Shell expressions, scripts, redirections, and other
 potentially hazardous commands require confirmation even in `always` mode.
 File access limits alone do not sandbox the shell.
+
+In the workbench, review the exact command and working directory in the chat's
+approval card. Choose **Approve once** to continue the pending turn, or **Deny**
+to decline that operation.
 
 The plugins are Python services, separate from the MCP client. They use the
 same implementations and approval policy locally and in `arvex-clt`. The

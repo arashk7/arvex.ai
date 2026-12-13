@@ -14,6 +14,7 @@ from arvex_clt.tools.permissions import validate_approval_mode
 from .tools.mcp_client import validate_mcp_servers
 from .tools.plugins import connected_tools, internet_access
 from .skills import available_skills, skill_catalog, skill_instructions
+from .channels.catalog import channel_options, disabled_channels, project_channels
 from .execution import DEFAULT_CONTEXT_LIMIT
 from .workflow import MAX_SUBAGENTS
 
@@ -28,10 +29,14 @@ def configuration(agent):
     tiers = model_tiers(agent.config_dir, shared)
     model = selected_model(agent.config_dir, data, shared)
     access = data.get("file_access", "none")
+    catalog = skill_catalog(agent)
+    skill_ids = [entry["id"] for entry in catalog]
     return {**data, "approval_mode": data.get("approval_mode", "ask"),
             "name": agent.name, "instructions": read_instructions(agent.path, data),
-            "config_dir": str(agent.config_dir), "file_access": access, "skills": data.get("skills", []),
+            "config_dir": str(agent.config_dir), "file_access": access,
+            "skills": [key for key in data.get("skills", []) if key in skill_ids],
             "active_channel": data.get("active_channel", "terminal"),
+            "available_channels": channel_options(project_channels(agent.project)), "disabled_channels": disabled_channels(data),
             "internet_access": internet_access(data),
             "planning_enabled": data.get("planning_enabled", False),
             "subagents_enabled": data.get("subagents_enabled", True),
@@ -42,19 +47,21 @@ def configuration(agent):
             "tools": connected_tools(data),
             "mcp_servers": data.get("mcp_servers", {}),
             "available_tools": ["filesystem", "terminal"],
-            "available_skills": list(available_skills(agent)), "skill_catalog": skill_catalog(agent),
+            "available_skills": skill_ids, "skill_catalog": catalog,
             "provider": provider, "effective_model": model, "model_source": source,
             "model_tier": None if custom else data.get("model_tier", "balanced"), "model_tiers": tiers}
 
 
 def update_configuration(agent, **changes):
     """Validate settings together, save atomically, and return a freshly loaded agent."""
-    allowed = {"name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "skills", "active_channel", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"}
+    allowed = {"name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "skills", "active_channel", "disabled_channels", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"}
     if changes.keys() - allowed:
         raise ArvexError("Unknown agent setting: " + ", ".join(sorted(changes.keys() - allowed)))
     name = changes.pop("name", agent.name)
     validate_name(name)
     renaming = name != agent.name
+    if renaming and name == "skills":
+        raise ArvexError("The name skills is reserved for project skills.")
     try:
         with ExitStack() as locks:
             root = agents_directory(agent.project, create=True)
@@ -72,7 +79,8 @@ def update_configuration(agent, **changes):
                         or is_agent_directory(agent.project / f".{name}")):
                     raise ArvexError(f"An agent named {name} already exists. Choose another name.")
             agent.check_identity()
-            locks.enter_context(FileLock(agent.path / "telegram.lock", timeout=0, mode=0o600))
+            if renaming or changes.keys() - {"disabled_channels", "skills"}:
+                locks.enter_context(FileLock(agent.path / "telegram.lock", timeout=0, mode=0o600))
             agent = load_agent(agent.name, agent.project)
             path = agent.path / "agent.json"
             original = read_json(path)
@@ -148,6 +156,8 @@ def update_configuration(agent, **changes):
                     raise ArvexError("Choose terminal or telegram for active_channel.")
                 if active == "telegram" and not is_paired(data.get("channels", {}).get("telegram")):
                     raise ArvexError("First pair Telegram with arvex channel add telegram --agent " + agent.name)
+            if "disabled_channels" in changes:
+                data["disabled_channels"] = disabled_channels(data)
             if renaming:
                 prepare_agent_templates(agent.path, agent.instructions)
                 data.pop("name", None)

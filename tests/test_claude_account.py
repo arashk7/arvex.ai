@@ -183,6 +183,25 @@ class ClaudeAccountTests(unittest.TestCase):
         self.assertFalse(Path(captured["cwd"]).exists())
         self.assertEqual(provider.last_usage, {"input_tokens": 20, "output_tokens": 4, "cached_input_tokens": 10})
 
+    def test_model_provider_streams_image_blocks_through_the_native_cli(self):
+        image = {"media_type": "image/png", "data": "aW1hZ2U="}
+
+        def run(arguments, *, stdin, **options):
+            self.assertIn("--input-format", arguments)
+            self.assertEqual(arguments[arguments.index("--output-format") + 1], "stream-json")
+            message = json.load(stdin)["message"]
+            self.assertEqual(message["content"][1], {"type": "image", "source": {"type": "base64", **image}})
+            self.assertNotIn(image["data"], message["content"][0]["text"])
+            return {"timed_out": False, "truncated": False, "exit_code": 0,
+                    "output": '{"type":"system"}\n{"type":"result","subtype":"success",'
+                              '"structured_output":{"status":"final","text":"Done"}}\n'}
+
+        with patch.object(account, "account_status", return_value={"ready": True}), \
+                patch.object(account, "cli_path", return_value="/trusted/claude"), patch.object(account, "run_process", side_effect=run):
+            provider = account.ClaudeAccountProvider()
+            result = provider.step("", [{"role": "user", "content": "Describe it.", "images": [image]}], None)
+        self.assertEqual(result, {"status": "final", "text": "Done"})
+
     def test_model_failure_never_falls_back_to_api_or_returns_raw_cli_errors(self):
         provider = account.ClaudeAccountProvider()
         with patch.object(account, "account_status", return_value={"ready": True}), \

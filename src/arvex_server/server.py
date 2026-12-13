@@ -1,6 +1,7 @@
 """Project HTTP API and session-scoped service lifecycle."""
 
 import argparse
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 import errno
@@ -9,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import sqlite3
@@ -24,7 +26,7 @@ import webbrowser
 
 from filelock import FileLock, Timeout
 from anyio import to_thread
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Request as APIRequest
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request as APIRequest
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -36,22 +38,27 @@ import uvicorn
 from arvex_clt import Client
 from arvex_clt.tools.file_manager import FILE_TOOLS, LEGACY_FILE_OPERATIONS, WRITE_OPERATIONS
 from arvex_clt.tools.permissions import validate_approval_mode
+from arvex_clt.tools.project_files import ProjectFiles
 
 from .agent import agent_names, create_agent, load_agent, project_directory, validate_name
+from .attachments import ATTACHMENT_LIMIT, AttachmentInput, decode_attachments
+from .channels.catalog import CHANNELS, change_channel, channel_options, project_channels, require_channel
 from .configuration import configuration, update_configuration
 from .project_config import (available_models, project_configuration, update_project_configuration,
                              sandbox_configuration, update_sandbox_configuration)
 from .connections import ConnectionManager
-from .skills import available_skills, save_skill
+from .skills import available_skills, project_skill, project_skill_files, save_skill, skill_catalog, skill_metadata
 from .tools.plugins import internet_access
 from .settings import ArvexError, read_json, write_json
 from .remote import RemoteTurn, TurnConflict
 from .workflow import MAX_SUBAGENTS, WorkflowStore, project_subagents
-from .execution import execution_report
-from .delegation import WorkSession, cancel_project_subagents, cancel_subagent, message_subagent
+from .execution import execution_report, project_token_usage
+from .delegation import WorkSession, cancel_project_subagents, cancel_subagent, delete_subagent, message_subagent
+from .workbench import ClientConnections, reported_client_directory
 
 
 _BODY_LIMIT = 64_000
+_CHAT_BODY_LIMIT = _BODY_LIMIT + 4 * (ATTACHMENT_LIMIT + 2) // 3
 _OPENER = build_opener(ProxyHandler({}))
 _GUI_ASSETS = Path(__file__).with_name("gui_assets")
 
@@ -70,8 +77,7 @@ class AgentRuntime:
         self.closed = False
         self.interactive = interactive
         self.approval_condition = Condition()
-        self.pending_approval = None
-        self.approval_answer = None
+        self.pending_approvals = {}
         self.local_message_id = None
         self.history_revision = agent.history_revision()
 
@@ -79,33 +85,35 @@ class AgentRuntime:
         with self.approval_condition:
             if self.closed or self.local_message_id is None:
                 return False
-            self.approval_answer = None
-            self.pending_approval = {"id": secrets.token_hex(16), "message_id": self.local_message_id,
-                                     "message": request.message}
+            approval_id = secrets.token_hex(16)
+            approval = {"message_id": self.local_message_id, "message": request.message, "answer": None}
+            self.pending_approvals[approval_id] = approval
             deadline = time.monotonic() + 600
             try:
-                while self.approval_answer is None and not self.closed:
+                while approval["answer"] is None and not self.closed and self.local_message_id == approval["message_id"]:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     self.approval_condition.wait(remaining)
-                return self.approval_answer is True and not self.closed
+                return approval["answer"] is True and not self.closed and self.local_message_id == approval["message_id"]
             finally:
-                self.pending_approval = None
-                self.approval_answer = None
+                self.pending_approvals.pop(approval_id, None)
 
     def approvals(self, message_id):
         with self.approval_condition:
-            request = self.pending_approval
-            return {"approvals": [dict(request)] if request and request["message_id"] == message_id else []}
+            return {"approvals": [
+                {"id": approval_id, "message_id": message_id, "message": approval["message"]}
+                for approval_id, approval in self.pending_approvals.items()
+                if message_id == self.local_message_id == approval["message_id"] and approval["answer"] is None
+            ]}
 
     def approve(self, approval_id, body):
         with self.approval_condition:
-            request = self.pending_approval
-            if (request is None or request["id"] != approval_id or request["message_id"] != body.message_id
-                    or self.approval_answer is not None):
+            approval = self.pending_approvals.get(approval_id)
+            if (approval is None or body.message_id != self.local_message_id or approval["message_id"] != body.message_id
+                    or approval["answer"] is not None):
                 raise TurnConflict("This approval is no longer pending for this message.")
-            self.approval_answer = body.approved
+            approval["answer"] = body.approved
             self.approval_condition.notify_all()
         return {"status": "recorded"}
 
@@ -142,16 +150,19 @@ class AgentRuntime:
             self.client_turns = {key: turn for key, turn in self.client_turns.items() if not turn.finished}
             self.history_revision = revision
 
-    def message(self, message, message_id):
+    def message(self, message, message_id, attachments=()):
         def turn():
             if self.closed:
                 raise TurnConflict("The agent session has closed.")
             self._initialize()
-            self.local_message_id = message_id
+            with self.approval_condition:
+                self.local_message_id = message_id
             try:
-                return self.chat(message, message_id=message_id)
+                return self.chat(message, message_id=message_id, **({"attachments": attachments} if attachments else {}))
             finally:
-                self.local_message_id = None
+                with self.approval_condition:
+                    self.local_message_id = None
+                    self.approval_condition.notify_all()
 
         with self.turn_lock:
             if self.closed:
@@ -178,7 +189,7 @@ class AgentRuntime:
         finally:
             self.executor.shutdown(wait=True)
 
-    def client_message(self, body):
+    def client_message(self, body, client=None):
         with self.turn_lock:
             if self.closed:
                 raise TurnConflict("The agent has been renamed. Select it again.")
@@ -196,8 +207,11 @@ class AgentRuntime:
                 if len(self.client_turns) >= 100:
                     raise TurnConflict("Too many client turns are pending for this agent.")
                 turn = RemoteTurn(self.agent, body.message, body.message_id,
-                                  body.file_access, body.terminal_access, self.demo, file_operations=body.file_operations)
+                                  body.file_access, body.terminal_access, self.demo, file_operations=body.file_operations,
+                                  client=client)
                 self.client_turns[body.message_id] = turn
+                if client is not None:
+                    client.start(turn.id)
                 self.executor.submit(turn.run)
         return turn.response()
 
@@ -252,7 +266,7 @@ class ProjectRuntime:
         self.runtimes.clear()
 
 
-class ChatRequest(BaseModel):
+class ChatFields(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     message: str = Field(min_length=1, max_length=12_000)
@@ -271,11 +285,32 @@ class ChatResponse(BaseModel):
     answer: str
 
 
-class ClientChatRequest(ChatRequest):
+class ChatRequest(ChatFields):
+    attachments: list[AttachmentInput] = Field(default_factory=list, max_length=3)
+
+
+class ClientChatRequest(ChatFields):
     message_id: str = Field(min_length=1, max_length=200)
     file_access: Literal["none", "read", "write"] = "read"
     terminal_access: bool = False
     file_operations: list[Literal["list", "read", "create", "edit", "delete", "mkdir", "read_range", "search", "patch"]] | None = Field(default=None, max_length=9)
+
+
+class ClientDirectoryResult(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    entries: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(default_factory=list, max_length=80)
+    truncated: bool = False
+    error: str | None = Field(default=None, min_length=1, max_length=1024)
+
+    @model_validator(mode="after")
+    def valid_page(self):
+        if self.truncated and not self.entries or self.error and (self.entries or self.truncated):
+            raise ValueError("Provide a directory page or an error.")
+        if any(not (name := entry.removesuffix("/")) or name in (".", "..") or "/" in name or "\x00" in name
+               for entry in self.entries):
+            raise ValueError("Directory entries must be filenames.")
+        return self
 
 
 class ClientToolResult(BaseModel):
@@ -327,7 +362,7 @@ class AgentsResponse(BaseModel):
 
 class HistoryResponse(BaseModel):
     agent: str
-    messages: list[dict[str, str]]
+    messages: list[dict[str, Any]]
 
 
 class ErrorResponse(BaseModel):
@@ -360,6 +395,7 @@ class AgentUpdate(BaseModel):
     approval_mode: Literal["ask", "always"] | None = None
     internet_access: bool | None = None
     active_channel: Literal["terminal", "telegram"] | None = None
+    disabled_channels: list[str] | None = Field(default=None, max_length=len(CHANNELS))
     tools: list[Literal["filesystem", "terminal"]] | None = None
     skills: list[str] | None = None
     mcp_servers: dict[str, dict[str, Any]] | None = None
@@ -421,19 +457,39 @@ class SkillUpdate(BaseModel):
     content: str = Field(min_length=1, max_length=60_000)
 
 
+class ProjectSkillCreate(SkillUpdate):
+    name: str = Field(min_length=4, max_length=128)
+
+
+class ChannelUpdate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    name: str = Field(min_length=1, max_length=80)
+
+
+class ChannelCreate(ChannelUpdate):
+    id: Literal["terminal", "workbench", "client", "telegram"]
+
+
+def _telegram_client_token(admin_token):
+    return hmac.digest(admin_token.encode(), b"arvex-telegram-client", "sha256").hex()
+
+
 def create_app(project, token, instance, *, demo=False, on_shutdown=None, client_token=None, gui=False):
     """Build the project's FastAPI application; lifespan owns agent/MCP sessions."""
     project = project_directory(project).resolve()
     runtime = ProjectRuntime(project, demo, interactive=gui)
     connections = ConnectionManager(project)
+    clients = ClientConnections()
     security = HTTPBearer(auto_error=False)
     show_api_docs = not gui or client_token is not None
+    telegram_auth = ("Bearer " + _telegram_client_token(token)).encode() if client_token else None
 
     def authorization_error(header, path):
         actual = (header or "").encode()
         if hmac.compare_digest(actual, ("Bearer " + token).encode()):
             return None
-        if client_token and hmac.compare_digest(actual, ("Bearer " + client_token).encode()):
+        if client_token and (hmac.compare_digest(actual, ("Bearer " + client_token).encode())
+                             or hmac.compare_digest(actual, telegram_auth)):
             if path == "/health" or path.startswith("/v1/client/"):
                 return None
             return 403, "Client tokens cannot access agent administration or server-side tools."
@@ -473,9 +529,9 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                 return JSONResponse({"error": error[1]}, status_code=error[0],
                                     headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"})
         if (request.method == "PATCH" and path == "/v1/sandbox") or (
-            request.method == "POST" and (path == "/v1/connections" or path.startswith("/v1/connections/") and path.endswith("/input"))
+            request.method == "POST" and (path in ("/v1/connections", "/v1/client/presence/files", "/v1/project/channels", "/v1/project/skills") or path.startswith("/v1/connections/") and path.endswith("/input"))
         ) or (
-            request.method == "PATCH" and path.endswith("/config")
+            request.method == "PATCH" and (path.endswith("/config") or path.startswith("/v1/project/channels/"))
         ) or (
             request.method == "PUT" and "/skills/" in path
         ) or (
@@ -493,15 +549,29 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                     size = int(request.headers.get("content-length", "0"))
                 except ValueError:
                     size = 0
-                if not 0 < size <= _BODY_LIMIT:
-                    error = f"JSON request bodies must contain 1–{_BODY_LIMIT:,} bytes."
+                limit = _CHAT_BODY_LIMIT if request.method == "POST" and re.fullmatch(r"/v1/agents/[^/]+/chat", path) else _BODY_LIMIT
+                if not 0 < size <= limit:
+                    error = f"JSON request bodies must contain 1–{limit:,} bytes."
             if error:
                 return JSONResponse({"error": error}, status_code=400, headers={"Cache-Control": "no-store"})
+        is_client = client_token is not None and path.startswith("/v1/client/")
+        if is_client:
+            identity = request.headers.get("X-Arvex-Client", "")
+            peer = request.client.host if request.client else ""
+            request.state.client_key = ("client", identity) if re.fullmatch(r"[a-f0-9]{32}", identity) else ("peer", peer)
+            if request.method != "DELETE" or path != "/v1/client/presence":
+                identified = request.state.client_key[0] == "client"
+                directory = reported_client_directory(request.headers.get("X-Arvex-Client-Directory")) if identified else None
+                can_browse = identified and request.headers.get("X-Arvex-Client-Browse") == "1"
+                request.state.client_connection = clients.touch(request.state.client_key, directory, can_browse)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
+        if is_client:
+            response.headers["X-Arvex-Client-Presence"] = "1"
+            response.headers["X-Arvex-Client-Browse"] = "1"
         if is_gui_asset:
             response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
             )
             response.headers["Referrer-Policy"] = "no-referrer"
             response.headers["X-Content-Type-Options"] = "nosniff"
@@ -561,14 +631,46 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
 
     @app.get("/v1/workbench")
     def workbench_state():
-        states = [WorkflowStore(load_agent(name, project)).snapshot() for name in agent_names(project)]
-        for state in states:
+        states = []
+        for name in agent_names(project):
+            agent = load_agent(name, project)
+            state = WorkflowStore(agent).snapshot()
             state["subagents"] = [{key: task[key] for key in ("id", "name", "status", "activity", "tier", "template", "review_status", "history_cleared")} for task in state["subagents"]]
-        return {"agents": states}
+            try:
+                state["skills"] = [{"id": skill["id"], "name": skill["name"]}
+                                   for skill in skill_catalog(agent, selected_only=True)]
+            except (ArvexError, OSError, UnicodeError):
+                state["skills"] = []
+            states.append(state)
+        return {"agents": states, "clients": clients.snapshot()}
+
+    @app.get("/v1/workbench/files")
+    def workbench_files(path: Annotated[str, Query(max_length=4096)] = ".", after: Annotated[str, Query(max_length=4096)] = ""):
+        return ProjectFiles(project).list_directory(path, after)
+
+    @app.get("/v1/workbench/file")
+    def workbench_file(path: Annotated[str, Query(min_length=1, max_length=4096)]):
+        return ProjectFiles(project).read_text(path)
+
+    @app.get("/v1/workbench/clients/{client_id}/files")
+    async def workbench_client_files(client_id: int,
+                                     path: Annotated[str, Query(min_length=1, max_length=4096)] = ".",
+                                     after: Annotated[str, Query(max_length=4096)] = ""):
+        ProjectFiles.relative(path)
+        client = clients.get(client_id)
+        if client is None:
+            raise HTTPException(404, "The client is no longer connected.")
+        if not client.can_browse:
+            raise ArvexError("This client does not provide directory listings.")
+        return await client.list_directory(path, after)
+
+    @app.get("/v1/workbench/usage")
+    def workbench_token_usage():
+        return project_token_usage(project)
 
     @app.get("/v1/agents/{name}/work")
-    def agent_work(agent=Depends(selected_agent)):
-        return WorkflowStore(agent).snapshot()
+    def agent_work(include_archived: bool = False, agent=Depends(selected_agent)):
+        return WorkflowStore(agent).snapshot(include_archived=include_archived)
 
     @app.get("/v1/agents/{name}/execution")
     def agent_execution(agent=Depends(selected_agent)):
@@ -604,9 +706,61 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     def stop_subagent(task_id: str, agent=Depends(selected_agent)):
         return cancel_subagent(agent, task_id)
 
+    @app.delete("/v1/agents/{name}/subagents/{task_id}")
+    def remove_subagent(task_id: str, agent=Depends(selected_agent)):
+        deleted = delete_subagent(agent, task_id)
+        if deleted is None:
+            raise HTTPException(404, "No subagent with that ID belongs to this agent.")
+        return {"deleted": deleted}
+
     @app.get("/v1/config")
     def general_config():
         return project_configuration(project)
+
+    @app.get("/v1/project/channels")
+    def list_project_channels():
+        return {"channels": channel_options(project_channels(project)), "supported": channel_options(CHANNELS)}
+
+    @app.post("/v1/project/channels", status_code=201)
+    def add_project_channel(body: ChannelCreate):
+        return {"channels": channel_options(change_channel(project, body.id, operation="add", name=body.name))}
+
+    @app.patch("/v1/project/channels/{channel}")
+    def edit_project_channel(channel: str, body: ChannelUpdate):
+        return {"channels": channel_options(change_channel(project, channel, operation="edit", name=body.name))}
+
+    @app.delete("/v1/project/channels/{channel}")
+    def delete_project_channel(channel: str):
+        return {"channels": channel_options(change_channel(project, channel, operation="delete"))}
+
+    @app.get("/v1/project/skills")
+    def list_project_skills():
+        return {"skills": [skill_metadata(name, path) for name, path in project_skill_files(project).items()]}
+
+    @app.post("/v1/project/skills", status_code=201)
+    def create_project_skill(body: ProjectSkillCreate):
+        return project_skill(project, body.name, operation="create", content=body.content)
+
+    @app.get("/v1/project/skills/{skill}")
+    def read_project_skill(skill: str):
+        value = project_skill(project, skill, operation="read")
+        if value is None:
+            raise HTTPException(404, "No project skill with that name exists.")
+        return value
+
+    @app.put("/v1/project/skills/{skill}")
+    def write_project_skill(skill: str, body: SkillUpdate):
+        value = project_skill(project, skill, operation="edit", content=body.content)
+        if value is None:
+            raise HTTPException(404, "No project skill with that name exists.")
+        return value
+
+    @app.delete("/v1/project/skills/{skill}")
+    def delete_project_skill(skill: str):
+        value = project_skill(project, skill, operation="delete")
+        if value is None:
+            raise HTTPException(404, "No project skill with that name exists.")
+        return value
 
     @app.patch("/v1/config")
     def edit_general_config(body: ProjectUpdate):
@@ -688,7 +842,14 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
 
     @app.get("/v1/agents/{name}/history", response_model=HistoryResponse)
     def history(agent=Depends(selected_agent)):
-        return {"agent": agent.name, "messages": agent.history()}
+        return {"agent": agent.name, "messages": agent.history(include_attachments=True)}
+
+    @app.get("/v1/agents/{name}/attachments/{attachment_id}")
+    def chat_attachment(attachment_id: str, agent=Depends(selected_agent)):
+        item = agent.chat_attachment(attachment_id) if re.fullmatch(r"[a-f0-9]{32}", attachment_id) else None
+        if item is None:
+            raise HTTPException(404, "Chat attachment not found.")
+        return {"name": item.name, "media_type": item.media_type, "data": b64encode(item.data).decode("ascii")}
 
     @app.delete("/v1/agents/{name}/history")
     def clear_agent_history(agent=Depends(selected_agent)):
@@ -696,7 +857,8 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
 
     @app.post("/v1/agents/{name}/chat", response_model=ChatResponse)
     def chat(body: ChatRequest, agent=Depends(selected_agent)):
-        answer = runtime.runtime(agent).message(body.message, body.message_id)
+        require_channel(agent, "workbench")
+        answer = runtime.runtime(agent).message(body.message, body.message_id, decode_attachments(body.attachments))
         return {"agent": agent.name, "answer": answer}
 
     @app.get("/v1/agents/{name}/approvals")
@@ -708,6 +870,28 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return runtime.runtime(agent).approve(approval_id, body)
 
     client_api = APIRouter(prefix="/v1/client")
+
+    @client_api.get("/presence")
+    async def client_heartbeat(request: APIRequest):
+        client = request.state.client_connection
+        directory_request = client.next_directory() if client is not None else None
+        return {"status": "connected", **({"directory_request": directory_request} if directory_request else {})}
+
+    @client_api.post("/presence/files")
+    async def client_directory_result(request: APIRequest, body: ClientDirectoryResult):
+        client = request.state.client_connection
+        if client is not None:
+            result = {"error": body.error} if body.error else {"entries": body.entries, "truncated": body.truncated}
+            if body.truncated:
+                result["next_after"] = body.entries[-1]
+            client.submit_directory(body.request_id, result)
+        return {"status": "received"}
+
+    @client_api.delete("/presence")
+    async def client_disconnect(request: APIRequest):
+        if client := clients.disconnect(request.state.client_key):
+            client.cancel_directories()
+        return {"status": "disconnected"}
 
     @client_api.get("/agents", response_model=AgentsResponse)
     def client_agents():
@@ -746,8 +930,11 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                 "approval_mode": mode, "internet_access": internet_access(data)}
 
     @client_api.post("/agents/{name}/chat", response_model=ClientToolResponse | ClientFinalResponse)
-    def client_chat(body: ClientChatRequest, agent=Depends(selected_agent)):
-        return runtime.runtime(agent).client_message(body)
+    def client_chat(request: APIRequest, body: ClientChatRequest, agent=Depends(selected_agent)):
+        authorization = request.headers.get("Authorization", "").encode()
+        channel = "telegram" if telegram_auth and hmac.compare_digest(authorization, telegram_auth) else "client"
+        require_channel(agent, channel)
+        return runtime.runtime(agent).client_message(body, request.state.client_connection)
 
     @client_api.post("/agents/{name}/turns/{turn_id}/results",
                      response_model=ClientToolResponse | ClientFinalResponse)
@@ -813,7 +1000,7 @@ def _local_url(state):
 
 
 def project_client(project=None, *, file_access="read", terminal_access=False, protected_directory=None,
-                   approval_mode="ask", confirm_tool_access=None):
+                   approval_mode="ask", confirm_tool_access=None, channel="client"):
     """Use a running project API with the local project as the client directory."""
     project = project_directory(project)
     for gui in (False, True):
@@ -822,7 +1009,9 @@ def project_client(project=None, *, file_access="read", terminal_access=False, p
             if directory.is_dir() and _running(directory):
                 state = read_json(directory / "server.json")
                 if state.get("network", True):
-                    return Client(_local_url(state), _token(directory, "client-token"), project,
+                    credential = (_telegram_client_token(_token(directory)) if channel == "telegram"
+                                  else _token(directory, "client-token"))
+                    return Client(_local_url(state), credential, project,
                                   file_access=file_access, terminal_access=terminal_access,
                                   protected_directory=protected_directory, approval_mode=approval_mode,
                                   confirm_tool_access=confirm_tool_access)

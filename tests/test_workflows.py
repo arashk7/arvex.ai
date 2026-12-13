@@ -13,7 +13,8 @@ from unittest.mock import Mock, patch
 
 from arvex_server import ArvexError, create_agent
 from arvex_server.configuration import update_configuration
-from arvex_server.delegation import WorkSession, cancel_subagent, message_subagent
+from arvex_server.delegation import WorkSession, cancel_subagent, delete_subagent, message_subagent
+from arvex_server.execution import ExecutionTrace
 from arvex_server.tools.mcp_client import ToolConnections
 from arvex_server.workflow import Planning, WorkflowStore
 from arvex_clt.tools import LocalTools
@@ -96,6 +97,30 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(type(self.agent), "_provider", return_value=provider):
             self.assertEqual(self.agent.chat("Continue"), "Actually completed")
 
+    def test_finished_workers_leave_live_activity_and_retained_results_survive_a_pause(self):
+        agent = update_configuration(self.agent, planning_enabled=True)
+        child = Mock()
+        child.step.return_value = step("final", text="Delegated result")
+        parent = Mock()
+        parent.step.side_effect = [step("plan", {"steps": ["Get a result"]}),
+            step("plan_step", {"index": 0, "status": "in_progress"}),
+            step("spawn_subagent", {"task": "Get a result"}), step("wait_subagents"),
+            step("ask_user", text="Which format?"), step("list_subagents"),
+            step("plan_step", {"index": 0, "status": "completed"}),
+            step("final", text="Delegated result in the requested format.")]
+        with patch.object(type(agent), "_provider", side_effect=lambda demo, model_tier=None: child if model_tier else parent):
+            self.assertEqual(agent.chat("Delegate this"), "Which format?")
+            state = self.store.snapshot(include_archived=True)
+            self.assertEqual(state["subagents"], [])
+            worker = state["archived_subagents"][0]
+            self.assertEqual(worker["status"], "completed")
+            self.assertEqual(agent.chat("Plain text"), "Delegated result in the requested format.")
+        self.assertEqual(agent.history()[-1]["content"], "Delegated result in the requested format.")
+        self.assertEqual(self.store.snapshot()["subagents"], [])
+        self.assertEqual(self.store.snapshot(include_archived=True)["archived_subagents"][0]["id"], worker["id"])
+        self.assertTrue(self.store.history(worker["id"]))
+        self.assertIn("Delegated result", str(parent.step.call_args_list[-2].args[1]))
+
     def test_subagents_run_in_parallel_use_requested_tiers_and_accept_messages(self):
         barrier = Barrier(3)
         child = Mock()
@@ -115,8 +140,126 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual({call.kwargs["model_tier"] for call in provider.call_args_list}, {"fast", "advanced"})
                 self.assertEqual({task["access"] for task in self.store.tasks()}, {"none"})
         result = subprocess.run([sys.executable, "-m", "arvex", "agents"], cwd=self.project, capture_output=True, text=True, check=True, timeout=5)
-        self.assertIn("[completed]", result.stdout)
-        self.assertIn("sub_one_saba", result.stdout)
+        self.assertNotIn("sub_one_saba", result.stdout)
+
+    def test_live_snapshot_retires_idle_unassigned_and_expired_workers(self):
+        now = time.time()
+        with self.store.connect() as db:
+            db.executemany("""INSERT INTO tasks(id, name, template, task, tier, scope, access, status, pid, deadline, created, updated)
+                VALUES (?, ?, 'saba', ?, 'fast', '[]', 'none', ?, ?, ?, ?, ?)""",
+                           ((worker, worker, task, status, os.getpid(), deadline, now, now) for worker, task, status, deadline in (
+                               ("working", "Assigned task", "running", now + 60),
+                               ("unassigned", " ", "queued", now + 60),
+                               ("expired", "Old task", "running", now - 60),
+                               ("idle", "Old task", "idle", now + 60),
+                               ("failed", "Old task", "failed", now + 60),
+                           )))
+        state = self.store.snapshot(include_archived=True)
+        self.assertEqual([task["id"] for task in state["subagents"]], ["working"])
+        self.assertEqual({task["id"]: task["status"] for task in state["archived_subagents"]}, {
+            "unassigned": "cancelled", "expired": "interrupted", "idle": "idle", "failed": "failed",
+        })
+        self.store.update_task("unassigned", status="completed", result="Late result")
+        self.assertEqual(self.store.task("unassigned")["status"], "cancelled")
+        self.assertEqual(self.store.task("unassigned")["result"], "")
+
+    def test_replacing_a_plan_cancels_only_its_workers(self):
+        agent = update_configuration(self.agent, planning_enabled=True)
+        started = Barrier(3)
+        release = Event()
+        child = Mock()
+
+        def finish(*args, **kwargs):
+            started.wait(timeout=5)
+            release.wait(5)
+            return step("final", text="Done.")
+
+        child.step.side_effect = finish
+        independent = WorkSession(agent, None)
+        with patch.object(type(agent), "_provider", return_value=child), WorkSession(agent, None) as session:
+            try:
+                session.action("plan", "", '{"steps":["Old plan"]}')
+                old = session.spawn({"task": "Work for the old plan"})
+                manual = independent.spawn({"task": "Manually delegated work"})
+                started.wait(timeout=5)
+                with self.assertRaisesRegex(ArvexError, "nonempty"):
+                    session.action("plan", "", '{"replace":true,"steps":[]}')
+                self.assertEqual(self.store.task(old["id"])["status"], "running")
+                session.action("plan", "", '{"replace":true,"steps":["New plan"]}')
+                self.assertTrue(session.ready())
+                state = self.store.snapshot(include_archived=True)
+                self.assertEqual([task["id"] for task in state["subagents"]], [manual["id"]])
+                self.assertEqual([task["status"] for task in state["archived_subagents"]], ["cancelled"])
+            finally:
+                release.set()
+            session.futures[old["id"]].result(timeout=5)
+            independent.futures[manual["id"]].result(timeout=5)
+            self.assertEqual(self.store.task(manual["id"])["status"], "completed")
+
+    def test_worker_that_cannot_start_does_not_stay_queued(self):
+        with WorkSession(self.agent, None) as session:
+            with patch("arvex_server.delegation.Thread.start", side_effect=RuntimeError("Cannot start thread")):
+                with self.assertRaisesRegex(ArvexError, "could not start"):
+                    session.spawn({"task": "Check the notes"})
+            self.assertTrue(session.ready())
+        state = self.store.snapshot(include_archived=True)
+        self.assertEqual(state["subagents"], [])
+        self.assertEqual([task["status"] for task in state["archived_subagents"]], ["interrupted"])
+
+    def test_chat_launches_five_workers_in_one_action_and_waits_for_results(self):
+        agent = update_configuration(self.agent, max_subagents=5)
+        barrier = Barrier(5)
+        child = Mock()
+
+        def finish_child(*args, **kwargs):
+            barrier.wait(timeout=5)
+            return step("final", text="Independent task completed.")
+
+        child.step.side_effect = finish_child
+        parent = Mock()
+        parent.step.side_effect = [
+            step("spawn_subagents", {"tasks": [{"task": f"Assignment {index}"} for index in range(5)], "wait": True}),
+            step("final", text="All workers finished."),
+        ]
+        with patch.object(type(agent), "_provider", side_effect=lambda demo, model_tier=None: child if model_tier else parent):
+            self.assertEqual(agent.chat("Run five independent tasks in parallel."), "All workers finished.")
+        self.assertEqual(parent.step.call_count, 2)
+        self.assertEqual(child.step.call_count, 5)
+        self.assertEqual([task["status"] for task in self.store.tasks(archived=True)], ["completed"] * 5)
+
+    def test_batch_retry_keeps_successful_workers_and_reports_denied_writes(self):
+        agent = update_configuration(self.agent, file_access="write", subagent_access="write")
+        child = Mock()
+        child.step.return_value = step("final", text="Done.")
+        confirm = Mock(return_value=False)
+        batch = json.dumps({"tasks": [{"task": "Review only", "access": "none"},
+                                      {"task": "Write in src", "scope": self.scope, "access": "write"}],
+                            "wait": True})
+        with patch.object(type(agent), "_provider", return_value=child), WorkSession(agent, None, confirm=confirm) as session:
+            first = session.action("spawn_subagents", "", batch)
+            retry = session.action("spawn_subagents", "", batch)
+        self.assertEqual(first["assignments"][0]["id"], retry["assignments"][0]["id"])
+        self.assertIn("approval", retry["assignments"][1]["error"])
+        self.assertEqual(confirm.call_count, 2)
+        self.assertEqual(len(self.store.tasks()), 1)
+
+    def test_single_file_worker_can_finish_when_its_write_succeeds(self):
+        agent = update_configuration(self.agent, file_access="write", subagent_access="write", max_model_calls=1)
+        task = {"task": "Create a scoped file", "access": "write",
+                "scope": [{"path": "src/allowed.txt", "kind": "file"}]}
+        child = Mock()
+        with patch.object(type(agent), "_provider", return_value=child), WorkSession(agent, None, confirm=lambda request: True) as session:
+            child.step.return_value = step("create", "contents", "src/denied.txt", text="File created.")
+            denied = session.spawn(task)
+            session.futures[denied["id"]].result(timeout=5)
+            self.assertEqual(self.store.task(denied["id"])["status"], "failed")
+            child.step.return_value = step("create", "contents", "src/allowed.txt", text="File created.")
+            allowed = session.spawn(task)
+            session.futures[allowed["id"]].result(timeout=5)
+            self.assertEqual(self.store.task(allowed["id"])["result"], "File created.")
+        self.assertFalse((self.project / "src/denied.txt").exists())
+        self.assertEqual((self.project / "src/allowed.txt").read_text(), "contents")
+        self.assertEqual(child.step.call_count, 2)
 
     def test_workers_have_no_shell_mcp_or_recursion_and_cancellation_stops_file_actions(self):
         release = Event()
@@ -138,6 +281,34 @@ class WorkflowTests(unittest.TestCase):
                 session.futures[task["id"]].result(timeout=5)
                 self.assertEqual(self.store.task(task["id"])["status"], "cancelled")
                 self.assertFalse((self.project / "src" / "bad.txt").exists())
+
+    def test_deleting_a_running_worker_cancels_and_prevents_late_evidence(self):
+        release, started = Event(), Event()
+        agent = update_configuration(self.agent, file_access="write", subagent_access="write")
+        child = Mock()
+        def pause(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            return step("create", "bad", "src/bad.txt")
+        child.step.side_effect = pause
+        data = {"task": "Write only in scope", "scope": self.scope, "access": "write", "request_id": "delete-me"}
+        with patch.object(type(agent), "_provider", return_value=child), WorkSession(agent, None, confirm=lambda request: True) as session:
+            try:
+                task = session.spawn(data)
+                self.assertTrue(started.wait(timeout=5))
+                trace = ExecutionTrace(agent, worker=task["id"])
+                identifier, _ = trace.artifact("read", {"result": "previous evidence"})
+                self.assertEqual(delete_subagent(agent, task["id"]), task["id"])
+                self.assertIsNone(self.store.task(task["id"]))
+                self.assertIsNone(trace.artifact("read", {"result": "late evidence"})[0])
+                with self.assertRaisesRegex(ArvexError, "unavailable"):
+                    trace.read(identifier, "")
+                with self.assertRaisesRegex(ArvexError, "deleted"):
+                    session.spawn(data)
+            finally:
+                release.set()
+            session.futures[task["id"]].result(timeout=5)
+        self.assertFalse((self.project / "src" / "bad.txt").exists())
 
     def test_parent_permissions_cannot_be_raised_by_a_task(self):
         with WorkSession(self.agent, None) as session:

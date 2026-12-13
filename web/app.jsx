@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { WorkPanel, Status, useLiveData } from "./workflow";
+import { WorkPanel, Status, SubagentDetails, TokenCount, deleteSubagent, useLiveData, workerUsage } from "./workflow";
 import { Constellation, WorkspaceWindow } from "./constellation";
+import { DirectoryEntries, FilePreview } from "./project-files";
+import { ProjectChannels, ProjectSkills, useData } from "./project-settings";
+import { ChatAttachment, ChatContent, readAttachments } from "./chat-content";
 import {
-  ArrowDown, ArrowRight, ArrowUp, Check, ChevronRight, CircleDot,
-  Command, FileText, FolderOpen, LockKeyhole, MessageSquare, Plus,
-  Radio, RotateCw, Search, Settings2, Trash2, X, Activity, GitBranch, ListChecks, Sparkles, ShieldCheck, Zap,
+  ArrowDown, ArrowRight, ArrowUp, Check, ChevronRight, CircleDot, Code2,
+  Command, FileText, FolderOpen, Laptop, LockKeyhole, MessageSquare, Plus,
+  Paperclip, Radio, RotateCw, Search, Settings2, Table2, Trash2, X, Activity, GitBranch, ListChecks, Sparkles, ShieldCheck, Zap,
 } from "lucide-react";
 
 const SESSION_TOKEN = "arvex-workbench-token";
@@ -35,20 +38,6 @@ function initialToken() {
     sessionStorage.setItem(SESSION_TOKEN, launchToken);
   }
   return sessionStorage.getItem(SESSION_TOKEN) || "";
-}
-
-function useData(api, path, revision = 0) {
-  const [state, setState] = useState({ loading: true });
-  useEffect(() => {
-    const controller = new AbortController();
-    setState({ loading: true });
-    api(path, { signal: controller.signal }).then(
-      (data) => setState({ data, loading: false }),
-      (error) => { if (!controller.signal.aborted) setState({ error: error.message, loading: false }); },
-    );
-    return () => controller.abort();
-  }, [api, path, revision]);
-  return state;
 }
 
 function Brand() {
@@ -138,14 +127,24 @@ function Chat({ name, api, compact = false, onBusyChange }) {
   const [historyOverride, setHistoryOverride] = useState(null);
   const [added, setAdded] = useState([]);
   const [draft, setDraft] = useState("");
-  const [pending, setPending] = useState("");
+  const [attachments, setAttachments] = useState([]);
+  const [readingFiles, setReadingFiles] = useState(false);
+  const [pending, setPending] = useState(null);
   const [error, setError] = useState("");
   const [clearing, setClearing] = useState(false);
   const [notice, setNotice] = useState("");
+  const [answeredApprovals, setAnsweredApprovals] = useState([]);
+  const [approvalReply, setApprovalReply] = useState(null);
   const retry = useRef(null);
   const end = useRef(null);
   const input = useRef(null);
-  useEffect(() => { onBusyChange?.(Boolean(pending) || clearing); }, [pending, clearing, onBusyChange]);
+  const picker = useRef(null);
+  const approvals = useLiveData(api, pending ? `${path}/approvals?message_id=${encodeURIComponent(pending.message_id)}` : null, 500);
+  const requests = (approvals.data?.approvals || []).filter((request) => request.message_id === pending?.message_id && !answeredApprovals.includes(request.id));
+  const approval = requests[0];
+  const reply = approvalReply?.id === approval?.id ? approvalReply : null;
+  const needsApproval = Boolean(approval);
+  useEffect(() => { onBusyChange?.(Boolean(pending) || clearing, needsApproval); }, [pending, clearing, needsApproval, onBusyChange]);
   const messages = [...(historyOverride ?? stored.data?.messages ?? []), ...added];
   const count = messages.length;
   useEffect(() => { end.current?.scrollIntoView({ block: "nearest" }); }, [count, pending]);
@@ -171,51 +170,71 @@ function Chat({ name, api, compact = false, onBusyChange }) {
 
   async function send(event) {
     event.preventDefault();
-    const message = draft.trim();
-    if (!message || pending || clearing || !stored.data) return;
-    if (retry.current?.message !== message) {
-      retry.current = { message, message_id: Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    const message = draft.trim() || (attachments.length ? "Please review the attachments." : "");
+    if (!message || pending || clearing || readingFiles || !stored.data) return;
+    if (retry.current?.message !== message || retry.current?.attachments !== attachments) {
+      retry.current = { message, attachments, message_id: Array.from(crypto.getRandomValues(new Uint8Array(16)),
         (byte) => byte.toString(16).padStart(2, "0")).join("") };
     }
+    const sent = retry.current;
     setDraft("");
-    setPending(message);
+    setAttachments([]);
+    setPending(sent);
     setError("");
     setNotice("");
-    const messageId = retry.current.message_id;
-    const seenApprovals = new Set();
-    let finished = false;
-    let polling = false;
-    const timer = setInterval(async () => {
-      if (finished || polling) return;
-      polling = true;
-      try {
-        const { approvals } = await api(path + "/approvals?message_id=" + encodeURIComponent(messageId));
-        for (const request of approvals) {
-          if (finished || seenApprovals.has(request.id)) continue;
-          seenApprovals.add(request.id);
-          const approved = window.confirm(request.message + "\n\nAllow this operation once?");
-          await api(path + "/approvals/" + request.id, {
-            method: "POST", data: { message_id: messageId, approved },
-          });
-        }
-      } catch (failure) {
-        if (!finished) setError(failure.message);
-      } finally {
-        polling = false;
-      }
-    }, 500);
+    setAnsweredApprovals([]);
+    setApprovalReply(null);
     try {
-      const response = await api(path + "/chat", { method: "POST", data: retry.current });
+      const { attachments: files, ...request } = sent;
+      if (files.length) request.attachments = files.map(({ name, media_type, data }) => ({ name, media_type, data }));
+      const response = await api(path + "/chat", { method: "POST", data: request });
       retry.current = null;
-      setAdded((current) => [...current, { role: "user", content: message }, { role: "assistant", content: response.answer }]);
+      setAdded((current) => [...current, { role: "user", content: message, attachments: files }, { role: "assistant", content: response.answer }]);
     } catch (failure) {
       setError(failure.message);
-      setDraft((current) => current || message);
+      setDraft((current) => current || draft);
+      setAttachments(sent.attachments);
     } finally {
-      finished = true;
-      clearInterval(timer);
-      setPending("");
+      setPending(null);
       input.current?.focus();
+    }
+  }
+
+  async function attach(event) {
+    const files = Array.from(event.target.files);
+    event.target.value = "";
+    if (!files.length) return;
+    setReadingFiles(true);
+    setError("");
+    try { setAttachments([...attachments, ...await readAttachments(files, attachments)]); }
+    catch (failure) { setError(failure.message); }
+    finally { setReadingFiles(false); }
+  }
+
+  function insertBlock(template, placeholder) {
+    const field = input.current;
+    const start = field.selectionStart;
+    const end = field.selectionEnd;
+    const before = draft.slice(0, start);
+    const after = draft.slice(end);
+    const prefix = before && !before.endsWith("\n") ? "\n" : "";
+    const suffix = after && !after.startsWith("\n") ? "\n" : "";
+    const next = before + prefix + template + suffix + after;
+    if (next.length > 12000) return;
+    const index = start + prefix.length + template.indexOf(placeholder);
+    setDraft(next);
+    requestAnimationFrame(() => { field.focus(); field.setSelectionRange(index, index + placeholder.length); });
+  }
+
+  async function answerApproval(approved) {
+    const { id, message_id } = approval;
+    setApprovalReply({ id, busy: true });
+    try {
+      await api(`${path}/approvals/${id}`, { method: "POST", data: { message_id, approved } });
+      setAnsweredApprovals((current) => [...current, id]);
+      setApprovalReply(null);
+    } catch (failure) {
+      setApprovalReply({ id, error: failure.message });
     }
   }
 
@@ -234,8 +253,8 @@ function Chat({ name, api, compact = false, onBusyChange }) {
         {stored.error && <p className="error" role="alert">{stored.error}</p>}
         {stored.data && !count && !pending && <EmptyCard name={name} />}
         <div className="message-list" role="log" aria-label="Chat messages">
-          {messages.map((message, index) => <Message key={index} name={name} {...message} />)}
-          {pending && <><Message name={name} role="user" content={pending} /><p className="status flex items-center gap-2"><Radio size={15} /> {name} is replying…</p></>}
+          {messages.map((message, index) => <Message key={index} name={name} api={api} path={path} {...message} />)}
+          {pending && <><Message name={name} role="user" content={pending.message} attachments={pending.attachments} api={api} path={path} /><p className="status flex items-center gap-2"><Radio size={15} /> {approval ? `${name} is waiting for approval` : `${name} is replying…`}</p></>}
         </div>
         <div ref={end} />
       </div>
@@ -243,6 +262,20 @@ function Chat({ name, api, compact = false, onBusyChange }) {
     <form className="composer-wrap" onSubmit={send}>
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="status" role="status">{notice}</p>}
+      {pending && approvals.error && <p className="error" role="alert">Could not check approval requests. {approvals.error}</p>}
+      {approval && <section className="chat-approval" aria-label="Tool approval">
+        <p role="status"><ShieldCheck size={16} /> Approval required{requests.length > 1 && ` · ${requests.length} requests pending`}</p>
+        <pre tabIndex={0} aria-label="Requested operation">{approval.message}</pre>
+        {reply?.error && <p className="error" role="alert">{reply.error}</p>}
+        <div className="chat-approval-actions">
+          <button type="button" className="quiet-button" disabled={reply?.busy} onClick={() => answerApproval(false)}>Deny</button>
+          <button type="button" className="primary" disabled={reply?.busy} onClick={() => answerApproval(true)}>Approve once</button>
+        </div>
+      </section>}
+      {!!attachments.length && <ul className="composer-attachments" aria-label="Files to send">{attachments.map((item, index) => <li key={index}>
+        {item.media_type.startsWith("image/") ? <img src={`data:${item.media_type};base64,${item.data}`} alt="" /> : <FileText size={14} />}
+        <span title={item.name}>{item.name}</span><button type="button" className="icon-button" disabled={readingFiles} aria-label={`Remove ${item.name}`} onClick={() => setAttachments((current) => current.filter((_, position) => position !== index))}><X size={14} /></button>
+      </li>)}</ul>}
       <div className="composer">
         <textarea ref={input} value={draft} onChange={(event) => setDraft(event.target.value)} maxLength={12000}
                   rows={2} placeholder={`Message ${name}…`} aria-label={`Message ${name}`}
@@ -253,17 +286,26 @@ function Chat({ name, api, compact = false, onBusyChange }) {
                     }
                   }} />
         <button type="submit" className="send-button" aria-label="Send message" title="Send message"
-                disabled={!draft.trim() || Boolean(pending) || clearing || !stored.data}><ArrowUp size={19} /></button>
+                disabled={(!draft.trim() && !attachments.length) || Boolean(pending) || clearing || readingFiles || !stored.data}><ArrowUp size={19} /></button>
+      </div>
+      <div className="composer-tools">
+        <input ref={picker} type="file" multiple hidden onChange={attach} />
+        <button type="button" className="quiet-button" onClick={() => picker.current.click()} disabled={Boolean(pending) || clearing || readingFiles || attachments.length >= 3}><Paperclip size={15} /> {readingFiles ? "Reading…" : "Attach files"}</button>
+        <button type="button" className="quiet-button" onClick={() => insertBlock("| Heading | Heading |\n| --- | --- |\n| Value | Value |", "Heading")}><Table2 size={15} /> Table</button>
+        <button type="button" className="quiet-button" onClick={() => insertBlock("```\ncode\n```", "code")}><Code2 size={15} /> Code block</button>
       </div>
       <small><span>Enter to send</span><span>Shift + Enter for a new line</span></small>
     </form>
   </div>{!compact && <WorkPanel name={name} api={api} />}</div>;
 }
 
-function Message({ name, role, content }) {
+function Message({ name, role, content, attachments = [], api, path }) {
   return <article className={`message message-${role}`}>
     {role === "assistant" ? <Avatar name={name} small /> : <span className="avatar avatar-small user-avatar">Y</span>}
-    <div><h3>{role === "assistant" ? name : "You"}</h3><p>{content}</p></div>
+    <div className="message-body"><h3>{role === "assistant" ? name : "You"}</h3><ChatContent content={content} />
+      {attachments.length > 0 && <div className="chat-attachments">{attachments.map((item, index) =>
+        <ChatAttachment key={item.id || index} item={item} api={api} path={path} />)}</div>}
+    </div>
   </article>;
 }
 
@@ -277,16 +319,20 @@ function ModelTierSettings({ api, revision, values, onChange, disabled }) {
   const [refresh, setRefresh] = useState(0);
   const listing = useData(api, "/v1/models", `${revision}:${refresh}`);
   const models = listing.data?.models || [];
+  const lightweight = new Set(models.filter((model) => /^gpt-[\d.]+o?-(mini|nano|luna)(-\d{4}-\d{2}-\d{2})?$/.test(model)));
+  const otherOptions = models.filter((model) => !lightweight.has(model)).map((model) => <option key={model} value={model}>{model}</option>);
   return <section className="fields plugin-settings" aria-label="General model choices">
     <div><h2>Three model choices</h2><p className="field-note">Assign a model to each tier. Agents use Balanced by default and follow changes made here.</p></div>
     <div className="flex items-center justify-between gap-3"><p className="field-note" role="status">{listing.loading ? "Loading models from the current connection…" : listing.error || `${models.length} models available to this connection.`}</p>
       <button type="button" className="quiet-button" disabled={disabled || listing.loading} onClick={() => setRefresh((value) => value + 1)}>Refresh models</button></div>
     {listing.data?.note && <p className="field-note">{listing.data.note}</p>}
+    {listing.data?.provider === "chatgpt" && <p className="field-note">These models come from your ChatGPT plan. Select OpenAI API key under LLM connection to see your API models.</p>}
     {modelTiers.map(([tier, label, description]) => <div key={tier} className="model-field"><label htmlFor={`model-${tier}`}>{label}</label>
       <select id={`model-${tier}`} value={values[tier] || ""} disabled={disabled || listing.loading || !listing.data} onChange={(event) => onChange({ ...values, [tier]: event.target.value })}>
         {!values[tier] && <option value="">Select a model</option>}
         {values[tier] && !models.includes(values[tier]) && <option value={values[tier]} disabled>{values[tier]} (unavailable to this connection)</option>}
-        {models.map((model) => <option key={model} value={model}>{model}</option>)}
+        {lightweight.size > 0 && <optgroup label="Lightweight models">{Array.from(lightweight, (model) => <option key={model} value={model}>{model}</option>)}</optgroup>}
+        {otherOptions}
       </select><p className="field-note">{description}</p>
     </div>)}
   </section>;
@@ -490,43 +536,59 @@ function MCPSettings({ servers, onChange }) {
   </div>;
 }
 
-function SkillsEditor({ name, api }) {
-  const [revision, setRevision] = useState(0);
-  const config = useData(api, agentPath(name) + "/config", revision);
-  const [filename, setFilename] = useState("");
-  const [content, setContent] = useState("---\nname: my-skill\ndescription: When to use this skill.\n---\n\n# Instructions\n\n");
+function SkillsEditor({ name, api, revision, onSaved, onManage }) {
+  const [localRevision, setLocalRevision] = useState(0);
+  const path = agentPath(name) + "/config";
+  const config = useData(api, path, `${revision}:${localRevision}`);
+  const [selection, setSelection] = useState(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  async function edit(skill) {
-    setBusy(true); setError(""); setNotice("");
-    try { const data = await api(agentPath(name) + "/skills/" + encodeURIComponent(skill)); setFilename(skill); setContent(data.content); }
-    catch (failure) { setError(failure.message); } finally { setBusy(false); }
-  }
+  const catalog = config.data?.skill_catalog ?? [];
+  const saved = config.data?.skills ?? [];
+  const enabled = catalog.map(({ id }) => id).filter((id) => (selection ?? saved).includes(id));
+  const dirty = enabled.length !== saved.length || enabled.some((id) => !saved.includes(id));
+
   async function save(event) {
     event.preventDefault(); setBusy(true); setError(""); setNotice("");
-    try { await api(agentPath(name) + "/skills/" + encodeURIComponent(filename), { method: "PUT", data: { content } }); setNotice("Skill saved. Enable it in Configuration."); setRevision((value) => value + 1); }
+    try {
+      const updated = await api(path, { method: "PATCH", data: { skills: enabled } });
+      setSelection(null);
+      setNotice("Skills saved.");
+      setLocalRevision((value) => value + 1);
+      onSaved(updated);
+    }
     catch (failure) { setError(failure.message); } finally { setBusy(false); }
   }
-  return <div className="editor-pane"><div className="editor-form"><div className="editor-title"><h2>Skills</h2><p>Save Markdown instructions. Agents see names and descriptions and load instructions when needed.</p></div>
+  return <div className="editor-pane"><form onSubmit={save} className="editor-form fields">
+    <div className="editor-title"><h2>Skills</h2><p>Choose the Markdown skills this agent can use.</p></div>
+    <div><button type="button" className="quiet-button" onClick={onManage}>Manage project skills</button></div>
+    {config.loading && <p role="status">Loading skills…</p>}
     {config.error && <p className="error" role="alert">{config.error}</p>}
-    <div className="skill-list">{(config.data?.skill_catalog || []).map((skill) => <button disabled={busy} type="button" className="service-row skill-card" key={skill.id} onClick={() => edit(skill.id)}>
-      <strong>{skill.name}</strong><span className="field-note">{skill.description}</span><small>{config.data.skills.includes(skill.id) ? "Enabled" : "Disabled"}</small></button>)}</div>
-    <form onSubmit={save} className="fields"><fieldset disabled={busy} className="fields"><label>Markdown filename<input required value={filename} onChange={(event) => setFilename(event.target.value)} placeholder="e.g. code-review.md" /></label>
-      <label>Skill Markdown<textarea required rows={14} value={content} onChange={(event) => setContent(event.target.value)} /></label></fieldset>
-      {error && <p className="error" role="alert">{error}</p>}<div className="save-row"><button className="primary" disabled={busy}>{busy ? "Saving…" : "Save skill"}</button><span role="status">{notice}</span></div>
-    </form></div></div>;
+    <fieldset disabled={busy || config.loading} className="skill-list">
+      {catalog.map((skill) => <label key={skill.id} className="check-label">
+        <input type="checkbox" aria-label={`Enable ${skill.name}`} checked={enabled.includes(skill.id)} onChange={(event) => {
+          setNotice("");
+          setSelection(event.target.checked ? [...enabled, skill.id] : enabled.filter((id) => id !== skill.id));
+        }} />
+        <span>{skill.name}<span className="field-note">{skill.description}</span></span>
+      </label>)}
+      {!config.loading && !config.error && !catalog.length && <p className="field-note">No skills available.</p>}
+    </fieldset>
+    {error && <p className="error" role="alert">{error}</p>}
+    <div className="save-row"><button type="submit" className="primary" disabled={busy || config.loading || !dirty}>Save skills</button><span role="status">{notice}</span></div>
+  </form></div>;
 }
 
-function Editor({ name, api, tab, onSaved }) {
+function Editor({ name, api, tab, channels, onSaved, onManageChannels }) {
   const path = agentPath(name) + "/config";
   const config = useData(api, path);
   if (config.loading) return <p className="editor-pane status" role="status">Loading agent settings…</p>;
   if (config.error) return <p className="editor-pane error" role="alert">{config.error}</p>;
-  return <EditorForm path={path} config={config.data} api={api} tab={tab} onSaved={onSaved} />;
+  return <EditorForm path={path} config={config.data} api={api} tab={tab} channels={channels} onSaved={onSaved} onManageChannels={onManageChannels} />;
 }
 
-function EditorForm({ path, config, api, tab, onSaved }) {
+function EditorForm({ path, config, api, tab, channels, onSaved, onManageChannels }) {
   const [saved, setSaved] = useState(config);
   const [fields, setFields] = useState(config);
   const [busy, setBusy] = useState(false);
@@ -537,7 +599,7 @@ function EditorForm({ path, config, api, tab, onSaved }) {
     setNotice("");
     setFields((current) => ({ ...current, [key]: value }));
   };
-  const keys = instructions ? ["instructions"] : ["name", "model_tier", "file_access", "approval_mode", "internet_access", "active_channel", "config_dir", "tools", "skills", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"];
+  const keys = instructions ? ["instructions"] : ["name", "model_tier", "file_access", "approval_mode", "internet_access", "disabled_channels", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"];
   const changes = Object.fromEntries(keys.filter((key) => JSON.stringify(fields[key]) !== JSON.stringify(saved[key]))
     .map((key) => [key, fields[key]]));
 
@@ -592,9 +654,15 @@ function EditorForm({ path, config, api, tab, onSaved }) {
               <option value="ask">Ask for writes, outside access, and terminal commands</option>
               <option value="always">Always allow; hazardous commands still ask</option>
             </select></label>
-            <label>Active channel<select value={fields.active_channel} onChange={(event) => change("active_channel", event.target.value)}>
-              <option value="terminal">Terminal</option><option value="telegram">Telegram</option>
-            </select></label>
+          </div>
+          <div className="automation-settings">
+            <div className="panel-section-title"><h3><Radio size={17} /> Channels</h3><button type="button" className="quiet-button" onClick={onManageChannels}>Manage channels</button></div>
+            {(channels ?? fields.available_channels ?? []).map(({ id, name }) => {
+              const disabled = fields.disabled_channels ?? [];
+              return <label className="check-label" key={id}><input type="checkbox" checked={!disabled.includes(id)}
+                onChange={(event) => change("disabled_channels", event.target.checked ? disabled.filter((key) => key !== id) : [...disabled, id])} /><span>{name}</span></label>;
+            })}
+            {!(channels ?? fields.available_channels ?? []).length && <p className="field-note">No project channels available.</p>}
           </div>
           <div className="automation-settings"><div className="panel-section-title"><h3><ListChecks size={17} /> How this agent works</h3></div>
             <label className="check-label"><input type="checkbox" aria-label="Enable planning" checked={fields.planning_enabled} onChange={(event) => change("planning_enabled", event.target.checked)} /><span>Plan complex tasks first<span className="field-note">Create steps, ask for missing details when needed, then work through the plan.</span></span></label>
@@ -610,14 +678,6 @@ function EditorForm({ path, config, api, tab, onSaved }) {
           <label className="check-label"><input type="checkbox" checked={fields.tools.includes("terminal")} onChange={(event) => terminal(event.target.checked)} />
             <span>Terminal tool<span className="field-note">Runs shell commands under the executing machine’s permissions and sandbox policy.</span></span></label>
           <label>Shared settings directory<input required value={fields.config_dir} onChange={(event) => change("config_dir", event.target.value)} /></label>
-          <div><p className="field-label">Skills</p><div className="skill-list">
-            {fields.available_skills.map((skill) => <label key={skill} className="check-label">
-              <input type="checkbox" aria-label={`Enable ${fields.skill_catalog.find((entry) => entry.id === skill)?.name || skill}`} checked={fields.skills.includes(skill)} onChange={(event) => change("skills",
-                event.target.checked ? [...fields.skills, skill] : fields.skills.filter((name) => name !== skill))} />
-              <span>{fields.skill_catalog.find((entry) => entry.id === skill)?.name || skill}<span className="field-note">{fields.skill_catalog.find((entry) => entry.id === skill)?.description}</span></span>
-            </label>)}
-            {!fields.available_skills.length && <span className="field-note">No skills installed.</span>}
-          </div></div>
           <MCPSettings servers={fields.mcp_servers || {}} onChange={(servers) => change("mcp_servers", servers)} />
         </div>}
     </fieldset>
@@ -636,72 +696,155 @@ const tabs = [
   ["skills", "Skills", FileText],
   ["activity", "Activity", Activity],
 ];
+const projectTabs = [
+  ["channels", "Channels", Radio],
+  ["skills", "Skills", FileText],
+  ["general", "General", Settings2],
+];
 
 function Workbench({ api, onDisconnect }) {
   const { setTheme } = React.useContext(ThemeContext);
   const [revision, setRevision] = useState(0);
+  const [workRevision, setWorkRevision] = useState(0);
+  const [projectRevision, setProjectRevision] = useState(0);
+  const [workError, setWorkError] = useState("");
   const [windows, setWindows] = useState([]);
+  const [treeOpen, setTreeOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [placementRequest, setPlacementRequest] = useState(null);
   const creationPoint = useRef(null);
   const nextWindow = useRef(0);
   const health = useData(api, "/health");
   const appearance = useData(api, "/v1/config");
+  const channelCatalog = useData(api, "/v1/project/channels", projectRevision);
   useEffect(() => { if (appearance.data?.theme) setTheme(appearance.data.theme); }, [appearance.data?.theme, setTheme]);
   const listing = useLiveData(api, rootPath, 3000, revision);
-  const liveWork = useLiveData(api, "/v1/workbench", 1500);
+  const liveWork = useLiveData(api, "/v1/workbench", 1500, workRevision);
+  const usage = useLiveData(api, "/v1/workbench/usage", 5000, `${revision}:${workRevision}`);
   const states = liveWork.data?.agents || [];
+  const clients = liveWork.data?.clients || [];
   const agents = listing.data?.agents || [];
   const project = health.data?.project || "";
   const projectName = project.split(/[\\/]/).filter(Boolean).at(-1) || "Project";
   const focused = windows.filter((item) => !item.minimised).at(-1);
   const refresh = () => setRevision((value) => value + 1);
-  function open(agent = "", tab = "general", childId = "") {
+  const refreshWork = () => setWorkRevision((value) => value + 1);
+  function projectChanged() {
+    setProjectRevision((value) => value + 1);
+    refreshWork();
+  }
+  async function removeChild(parent, child) {
+    setWorkError("");
+    try {
+      if (await deleteSubagent(api, parent, child)) {
+        setWindows((current) => current.filter((item) => item.worker?.id !== child.id));
+        refreshWork();
+      }
+    }
+    catch (failure) { setWorkError(failure.message); }
+  }
+  function open(agent = "", tab = "general") {
     setWindows((current) => {
       const existing = current.find((item) => item.agent === agent);
       if (existing) return [...current.filter((item) => item.id !== existing.id), {
         ...existing, tab, minimised: false,
-        childId: tab === "activity" ? childId : existing.childId,
         openedTabs: existing.openedTabs.includes(tab) ? existing.openedTabs : [...existing.openedTabs, tab],
       }];
-      return [...current, { id: ++nextWindow.current, agent, tab, openedTabs: [tab], childId, minimised: false, busy: false, offset: current.filter((item) => !item.minimised).length % 5 }];
+      return [...current, { id: ++nextWindow.current, agent, tab, openedTabs: [tab], minimised: false, busy: false }];
     });
   }
-  function navigateTabs(event, agent, index) {
-    const next = { ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+  function openPanel(panel, matches) {
+    setWindows((current) => {
+      const existing = current.find(matches);
+      if (existing) return [...current.filter((item) => item.id !== existing.id), { ...existing, minimised: false }];
+      return [...current, { id: ++nextWindow.current, ...panel, minimised: false }];
+    });
+  }
+  const openFile = (file) => openPanel({ file }, (item) => item.file === file);
+  const openWorker = (parent, child) => openPanel({ worker: { parent, id: child.id, name: child.name } }, (item) => item.worker?.id === child.id);
+  const openClient = ({ id, name, directory }) => openPanel({ client: { id, name, directory } }, (item) => item.client?.id === id);
+  function navigateTabs(event, agent, index, availableTabs) {
+    const count = availableTabs.length;
+    const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
     if (next === undefined) return;
     event.preventDefault();
     event.currentTarget.parentElement.querySelectorAll('[role="tab"]')[next].focus();
-    open(agent, tabs[next][0]);
+    open(agent, availableTabs[next][0]);
   }
-  function focus(id) { setWindows((current) => current.at(-1)?.id === id ? current : [...current.filter((item) => item.id !== id), current.find((item) => item.id === id)]); }
   function minimise(id) { setWindows((current) => current.map((item) => item.id === id ? { ...item, minimised: true } : item)); }
   function close(id) { setWindows((current) => current.flatMap((item) => item.id !== id ? [item] : item.busy ? [{ ...item, minimised: true }] : [])); }
-  const busyChanged = React.useCallback((id, busy) => setWindows((current) => current.some((item) => item.id === id && item.busy !== busy) ? current.map((item) => item.id === id ? { ...item, busy } : item) : current), []);
+  const busyChanged = React.useCallback((id, busy, needsApproval) => setWindows((current) => {
+    const item = current.find((entry) => entry.id === id);
+    if (!item || item.busy === busy && Boolean(item.needsApproval) === needsApproval) return current;
+    return current.map((entry) => entry.id === id ? { ...entry, busy, needsApproval } : entry);
+  }), []);
   function create(point) { creationPoint.current = point || null; setCreating(true); }
-  function saved(oldName, agent) { if (agent.name !== oldName) { setWindows((current) => current.map((item) => item.agent === oldName ? { ...item, agent: agent.name } : item)); refresh(); } }
+  function saved(oldName, agent) {
+    refreshWork();
+    if (agent.name === oldName) return;
+    setWindows((current) => current.map((item) => {
+      if (item.agent === oldName) return { ...item, agent: agent.name };
+      if (item.worker?.parent === oldName) return { ...item, worker: { ...item.worker, parent: agent.name } };
+      return item;
+    }));
+    refresh();
+  }
   return <main className="constellation-workspace">
-    <Constellation agents={agents} states={states} project={project} selectedAgent={focused?.agent} placementRequest={placementRequest}
-      onSelect={open} onSelectChild={(parent, id) => open(parent, "activity", id)} onCreate={create} onSettings={() => open()} />
-    <header className="constellation-hud"><div className="constellation-brand"><Brand /><span /><span title={project}>{projectName}</span></div>
+    <Constellation treeOpen={treeOpen} onToggleTree={() => setTreeOpen((value) => !value)} clients={clients} agents={agents} states={states} usage={usage.data?.agents} project={project} selectedAgent={focused?.agent} placementRequest={placementRequest}
+      onSelect={open} onSelectChild={openWorker} onSelectClient={openClient} onDeleteChild={removeChild} onCreate={create} onSettings={() => open("", "channels")} />
+    <aside id="project-files-tree" className="project-files-tree" aria-label="Project files" hidden={!treeOpen}>
+      <header><FolderOpen size={16} /><h2>Project files</h2><button className="icon-button" aria-label="Collapse project files" onClick={() => setTreeOpen(false)}><X size={16} /></button></header>
+      {treeOpen && <div className="project-tree-scroll"><DirectoryEntries api={api} onOpen={openFile} /></div>}
+    </aside>
+    <header className="constellation-hud"><div className="constellation-brand"><Brand /><span aria-hidden="true" />
+      <div className="project-identity"><span className="project-name" title={project}>{projectName}</span>
+        <div className="project-token-usage" aria-label="Project token usage">
+          {usage.error ? "Token totals unavailable" : usage.data ? <>Total · <TokenCount usage={usage.data.total} label="Project total" /></> : "Loading token usage…"}
+        </div>
+      </div>
+    </div>
       <nav aria-label="Project controls"><button className="hud-icon" aria-label="Show constellation" title="Show constellation" onClick={() => setWindows((current) => current.map((item) => ({ ...item, minimised: true })))}><Command size={17} /></button><button className="hud-icon" aria-label="Refresh project" title="Refresh project" onClick={refresh}><RotateCw size={17} /></button><button className="hud-icon" aria-label="General settings" title="General settings" onClick={() => open()}><Settings2 size={18} /></button><button className="primary" onClick={() => create()}><Plus size={16} /><span>New agent</span></button><button className="hud-icon disconnect" aria-label="Disconnect" title="Disconnect" onClick={onDisconnect}><LockKeyhole size={16} /></button></nav>
     </header>
     {listing.loading && <p className="canvas-notice" role="status">Connecting your constellation…</p>}
-    {(listing.error || health.error || liveWork.error) && <p className="canvas-notice error" role="alert">{listing.error || health.error || liveWork.error}</p>}
+    {(listing.error || health.error || liveWork.error || workError) && <p className="canvas-notice error" role="alert">{listing.error || health.error || liveWork.error || workError}</p>}
     <div className="workspace-windows">{windows.map((item, index) => {
-      const [, , Icon = Settings2] = tabs.find(([key]) => key === item.tab) || [];
+      const availableTabs = item.agent ? tabs : item.openedTabs ? projectTabs : [];
+      const [, , Icon = item.client ? Laptop : item.worker ? GitBranch : item.file ? FileText : Settings2] = availableTabs.find(([key]) => key === item.tab) || [];
       const state = states.find((entry) => entry.agent === item.agent);
-      const title = item.agent || "General settings";
-      return <div key={item.id} className="workspace-window-layer" style={{ zIndex: 30 + index }}><WorkspaceWindow window={item} title={title} icon={Icon} status={item.agent ? state?.status : undefined} activity={state?.activity}
-        onFocus={() => focus(item.id)} onClose={() => close(item.id)} onMinimise={() => minimise(item.id)}
-        actions={item.agent && tabs.map(([value, name, ActionIcon], tabIndex) => <button key={value} role="tab" id={`window-${item.id}-tab-${value}`} aria-controls={`window-${item.id}-panel-${value}`} aria-selected={item.tab === value} tabIndex={item.tab === value ? 0 : -1} onKeyDown={(event) => navigateTabs(event, item.agent, tabIndex)} onClick={() => open(item.agent, value)}><ActionIcon size={14} />{name}</button>)}>
+      const client = item.client && clients.find((entry) => entry.id === item.client.id);
+      const clientDirectory = client?.directory || item.client?.directory;
+      const title = item.agent || item.client?.name || item.worker?.name || item.file?.split("/").at(-1) || "Project settings";
+      return <div key={item.id} className="workspace-window-layer" style={{ zIndex: 30 + index }}><WorkspaceWindow window={item} active={focused?.id === item.id} title={title} icon={Icon} status={item.client ? client?.status || "disconnected" : state?.status} activity={state?.activity}
+        onClose={() => close(item.id)} onMinimise={() => minimise(item.id)}
+        actions={availableTabs.length ? availableTabs.map(([value, name, ActionIcon], tabIndex) => <button key={value} role="tab" id={`window-${item.id}-tab-${value}`} aria-controls={`window-${item.id}-panel-${value}`} aria-selected={item.tab === value} tabIndex={item.tab === value ? 0 : -1} onKeyDown={(event) => navigateTabs(event, item.agent, tabIndex, availableTabs)} onClick={() => open(item.agent, value)}><ActionIcon size={14} />{name}{value === "chat" && item.needsApproval && " · Approval"}{value === "activity" && !!state?.subagents?.length && ` (${state.subagents.length})`}</button>) : null}>
         {item.agent ? tabs.map(([value]) => <div key={value} role="tabpanel" id={`window-${item.id}-panel-${value}`} aria-labelledby={`window-${item.id}-tab-${value}`} hidden={item.tab !== value} tabIndex={0} className="window-tab-panel">
           {/* Keep visited tabs mounted so drafts and active chats survive navigation. */}
-          {item.openedTabs.includes(value) && (value === "chat" ? <Chat key={item.agent} name={item.agent} api={api} compact onBusyChange={(busy) => busyChanged(item.id, busy)} /> : value === "activity" ? <div className="editor-pane activity-view"><WorkPanel key={item.agent} name={item.agent} api={api} initialSelected={item.childId} expanded /></div> : value === "skills" ? <SkillsEditor key={item.agent} name={item.agent} api={api} /> : <Editor key={item.agent + value} name={item.agent} api={api} tab={value} onSaved={(agent) => saved(item.agent, agent)} />)}
-        </div>) : <GeneralSettings api={api} />}
+          {item.openedTabs.includes(value) && (value === "chat" ? <Chat key={item.agent} name={item.agent} api={api} compact onBusyChange={(busy, needsApproval) => busyChanged(item.id, busy, needsApproval)} /> : value === "activity" ? <div className="editor-pane activity-view"><WorkPanel key={item.agent} name={item.agent} api={api} revision={workRevision} onWorkChange={refreshWork} usage={usage.data?.agents?.[item.agent]} expanded /></div> : value === "skills" ? <SkillsEditor key={item.agent} name={item.agent} api={api} revision={projectRevision} onSaved={() => refreshWork()} onManage={() => open("", "skills")} /> : <Editor key={item.agent + value} name={item.agent} api={api} tab={value} channels={channelCatalog.data?.channels} onSaved={(agent) => saved(item.agent, agent)} onManageChannels={() => open("", "channels")} />)}
+        </div>) : item.worker ? <div className="editor-pane"><SubagentDetails key={item.worker.parent} name={item.worker.parent} id={item.worker.id} api={api} usage={workerUsage(usage.data?.agents?.[item.worker.parent], item.worker.id)} onDeleted={() => { close(item.id); refreshWork(); }} standalone /></div>
+          : item.file ? <FilePreview api={api} path={item.file} />
+          : item.client ? <div className="editor-pane client-details"><dl>
+            <dt>Client project directory</dt><dd>{clientDirectory ? <code>{clientDirectory}</code> : "Directory unavailable"}</dd>
+            {client && <><dt>Reported token usage</dt><dd><TokenCount usage={client.usage} label={client.name} /></dd></>}
+          </dl>
+            <section className="client-project-tree" aria-labelledby={`window-${item.id}-client-project-tree`}>
+              <h3 id={`window-${item.id}-client-project-tree`}>Project files</h3>
+              {client?.can_browse
+                ? <DirectoryEntries api={api} endpoint={`/v1/workbench/clients/${client.id}/files`} />
+                : <p className="project-file-note">{client ? "Directory browsing is unavailable for this client." : "Client disconnected."}</p>}
+            </section>
+          </div> : projectTabs.map(([value]) => <div key={value} role="tabpanel" id={`window-${item.id}-panel-${value}`} aria-labelledby={`window-${item.id}-tab-${value}`} hidden={item.tab !== value} tabIndex={0} className="window-tab-panel">
+            {item.openedTabs.includes(value) && (value === "channels" ? <ProjectChannels api={api} onChange={projectChanged} />
+              : value === "skills" ? <ProjectSkills api={api} onChange={projectChanged} /> : <GeneralSettings api={api} />)}
+          </div>)}
       </WorkspaceWindow></div>;
     })}</div>
-    {!!windows.length && <nav className="constellation-dock" aria-label="Open windows">{windows.map((item) => { const [, label = "General settings", Icon = Settings2] = tabs.find(([key]) => key === item.tab) || []; return <button key={item.id} aria-label={`Restore ${item.agent ? item.agent + " " : ""}${label}`} aria-pressed={!item.minimised && focused?.id === item.id} onClick={() => { setWindows((current) => [...current.filter((entry) => entry.id !== item.id), { ...item, minimised: false }]); }}><Icon size={15} /><span>{item.agent || "Project"}<small>{label}</small></span>{item.busy && <span className="live-dot" />}</button>; })}</nav>}
+    {!!windows.length && <nav className="constellation-dock" aria-label="Open windows">{windows.map((item) => {
+      const [, label = item.client ? "Remote client" : item.worker ? "Subagent" : item.file ? "File preview" : "Project settings", Icon = item.client ? Laptop : item.worker ? GitBranch : item.file ? FileText : Settings2] = (item.agent ? tabs : []).find(([key]) => key === item.tab) || [];
+      const dockLabel = item.needsApproval ? "Approval required" : label;
+      return <button key={item.id} aria-label={`Restore ${item.client?.name || item.worker?.name || item.file || (item.agent ? item.agent + " " : "") + dockLabel}`} aria-pressed={!item.minimised && focused?.id === item.id} onClick={() => item.client ? openClient(item.client) : item.worker ? openWorker(item.worker.parent, item.worker) : item.file ? openFile(item.file) : open(item.agent, item.needsApproval ? "chat" : item.tab)}>
+        <Icon size={15} /><span>{item.agent || item.client?.name || item.worker?.name || item.file?.split("/").at(-1) || "Project"}<small>{dockLabel}</small></span>{item.busy && <span className="live-dot" />}
+      </button>;
+    })}</nav>}
     {creating && <NewAgent api={api} onClose={() => setCreating(false)} onCreated={(name) => { setCreating(false); if (creationPoint.current) setPlacementRequest({ name, point: creationPoint.current }); refresh(); open(name, "settings"); }} />}
   </main>;
 }

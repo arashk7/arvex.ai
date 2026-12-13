@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
@@ -12,10 +13,11 @@ from arvex_server import ArvexError, create_agent
 from arvex_server.agent import run_turn
 from arvex_server.configuration import configuration, update_configuration
 from arvex_server.delegation import WorkSession
-from arvex_server.execution import ContextBuilder, ExecutionTrace, execution_report, usage_counts
+from arvex_server.execution import ContextBuilder, ExecutionTrace, execution_report, project_token_usage, usage_counts
 from arvex_server.provider import OpenAIProvider
 from arvex_server.claude import ClaudeProvider
 from arvex_server.tools.mcp_client import ToolConnections
+from arvex_server.workflow import WorkflowStore
 from arvex_clt.sandbox import SandboxConfig, PermissionManager, ToolRouter
 from arvex_clt.tools.file_manager import FileManager
 from arvex_clt.tools.scopes import ScopedFileManager
@@ -182,6 +184,43 @@ class EfficiencyTests(unittest.TestCase):
         self.assertEqual(report["calls"][0]["status"], "failed")
         self.assertNotIn("PRIVATE PROMPT", str(report))
         self.assertNotIn("provider failure", str(report))
+
+    def test_project_token_totals_survive_pruning_and_worker_deletion(self):
+        store = WorkflowStore(self.agent)
+        other = create_agent("other", self.project)
+        now = time.time()
+        with store.connect() as db:
+            db.execute("""INSERT INTO tasks(id, name, template, task, tier, scope, access, status, pid, deadline, created, updated)
+                VALUES ('child-id', 'sub_child', 'worker', 'Task', 'fast', '[]', 'none', 'completed', ?, ?, ?, ?)""",
+                       (os.getpid(), now, now, now))
+            for worker, provider, usage in (
+                ("main", "openai", {"input_tokens": 40, "output_tokens": 10, "cached_input_tokens": 20}),
+                ("main", "chatgpt", {}),
+                ("child-id", "claude", {"input_tokens": 8, "output_tokens": 3, "cached_input_tokens": 10, "cache_creation_input_tokens": 4}),
+            ):
+                db.execute("INSERT INTO model_calls(run_id, worker, created, value) VALUES (?, ?, ?, ?)",
+                           ("legacy", worker, now, json.dumps({"provider": provider, "usage": usage, "duration_seconds": 0})))
+        provider = Mock(provider="openai", last_usage={"input_tokens": 6, "output_tokens": 1})
+        ExecutionTrace(other).call(provider, "", [], None, context={})
+        initial = project_token_usage(self.project)
+        self.assertEqual(initial["total"], {"total_tokens": 82, "calls": 4, "usage_reported_calls": 3})
+        self.assertEqual(initial, project_token_usage(self.project))
+        self.assertEqual(initial["agents"]["worker"]["own"]["total_tokens"], 50)
+        self.assertEqual(initial["agents"]["worker"]["workers"]["child-id"]["total_tokens"], 25)
+
+        with store.connect() as db:
+            db.execute("UPDATE model_calls SET created = 0")
+        provider.last_usage = {"input_tokens": 10, "output_tokens": 2, "total_tokens": 13}
+        ExecutionTrace(self.agent).call(provider, "", [], None, context={})
+        self.assertEqual(execution_report(self.agent)["totals"]["calls"], 1)
+        self.assertEqual([task["id"] for task in store.tasks(archived=True)], ["child-id"])
+        self.assertIn("child-id", project_token_usage(self.project)["agents"]["worker"]["workers"])
+        store.delete_task("child-id")
+        final = project_token_usage(self.project)
+        self.assertEqual(final["total"], {"total_tokens": 95, "calls": 5, "usage_reported_calls": 4})
+        self.assertEqual(final["agents"]["worker"]["total"]["total_tokens"], 88)
+        self.assertEqual(final["agents"]["worker"]["subagents"]["total_tokens"], 25)
+        self.assertEqual(final["agents"]["worker"]["workers"], {})
 
     def test_provider_usage_counters_and_missing_usage(self):
         self.assertEqual(usage_counts({"input_tokens": True, "output_tokens": -1}), {})

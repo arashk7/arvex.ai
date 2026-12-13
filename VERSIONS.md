@@ -2,20 +2,49 @@
 
 ## 0.9.0
 
-- Use one workbench window and dock entry per agent, with keyboard-accessible tabs for Chat, Configuration, Instructions, Skills, and Activity. Switching tabs preserves drafts, unsaved edits, and running chats.
-- Connect ChatGPT, Claude account, and Claude Console from General settings. Pick a saved account or profile, explicitly reconnect, paste a ChatGPT callback URL from a remote browser or a Claude authorization code, and cancel pending sign-ins. Administrators can manage sign-ins through `/v1/connections`.
-- Reuse ChatGPT registrations and token refresh across projects. Migrate legacy credentials on connect while preserving client IDs and host identity, keep distinct registrations separate, and retain an issued ID if sign-in is interrupted. New registrations suggest the app name `arvex`. ChatGPT Subscription Sharing limit errors explain how to recover.
-- Use a Claude subscription through the official Claude Code runtime from the GUI, `arvex setup --claude-account`, or Python. Install the optional `claude-account` extra for a bundled runtime. Reuse native logins across projects, choose from Haiku, Sonnet, and Opus aliases, and use Arvex-managed tools. Claude Console remains available for API billing. [Claude account setup](docs/claude-account.md)
-- Reuse saved Claude Console profiles across projects in both GUI and CLI setup. Require explicit reconnection after saved-credential failures and prevent concurrent sign-ins from starting duplicate logins.
-- Enable opt-in rootless Docker sandboxing for local agents and HTTP clients. Run file operations and commands in filtered project copies with local permissions, resource limits, offline defaults, and private audit logs. Configure the local project policy in General settings or the admin `/v1/sandbox` API.
-- Manage sandboxes through `arvex sandbox` and `arvex-clt sandbox`. Check the backend, list and diff saved changes, apply them with local approval, and clean up stale workspaces. Python clients support explicit sandbox policy and deterministic cleanup through a context manager or `Client.close()`. [Sandbox setup and review](docs/sandbox.md)
-- Control each agent’s Internet access in Configuration, the CLI, or API. Sandbox networking requires permission and approval on the executing machine. Administrators can grant server execution for trusted HTTP internet MCP services while remote project tools run on the client.
-- Bound context at every model step while preserving mandatory instructions and loaded skills. Retrieve retained tool evidence by reference within the originating turn and worker without rerunning the tool.
-- Configure per-agent context and model-call limits in the GUI, admin API, or Python. Model-call limits also cover memory recaps. View provider token and cache usage, request duration, context size, and omitted messages in Activity or the admin execution report. [Execution settings and reporting](docs/efficiency.md)
-- Add literal text search, ranged file reads, paginated directory listings, and SHA-256-checked patches to shared file tools. HTTP clients negotiate support for the new operations and retain compatibility with older servers.
-- Search large MCP catalogs and load individual tool schemas on demand. Small catalogs include schemas immediately.
-- Configure up to eight concurrent workers per coordinator, with a default of three. Read task plans and delegated-task progress with `Client.work()`.
-- Reuse identical active read-only assignments within a turn. Retry subagent creation in the GUI or API with a request ID that prevents duplicate tasks.
+- Give each agent one keyboard-accessible tabbed panel and dock entry. Keep drafts and chats when switching tabs.
+- Open file previews and subagent details in dedicated, maximizable panels on the right.
+- Open the collapsible project tree on the left. Double-click files for text previews. Private state and `agents/` are hidden.
+- Show remote clients as circular nodes with live status and token usage.
+- Browse a remote client’s project tree within its file permissions and sandbox rules.
+- Connect smaller subagent nodes directly to the agents that created them.
+- Highlight working agents and subagents with a glow. Animate the background gently and respect reduced-motion settings.
+- Right-click the project node to open Project settings.
+- Add, rename, and remove project channels. All project channels are enabled per agent by default.
+- Manage shared Markdown skills in `agents/skills/` and select them per agent.
+- Show enabled skills as colored lights on each agent. Hover or focus to see the skill name.
+- Attach images and UTF-8 files to chat. Display images inline.
+- Insert and render Markdown tables and fenced code blocks in chat.
+- Approve or deny exact tool operations from chat. Pending requests appear on the tab and dock.
+- Keep concurrent coordinator and subagent approval requests independent.
+- Show cumulative token totals for the project, each agent, and each subagent. Retain totals after worker deletion.
+- Prioritize available OpenAI Mini, Nano, and Luna models in the model pickers.
+- Connect and reconnect ChatGPT, Claude account, and Claude Console from the GUI or `/v1/connections`.
+- Select saved accounts, paste remote sign-in callbacks or authorization codes, and cancel pending sign-ins.
+- Reuse ChatGPT registrations and token refresh across projects. Migrate legacy credentials while preserving client IDs and host identity.
+- Register new ChatGPT connections as `arvex` and explain Subscription Sharing quota errors.
+- Process one model action at a time. Handle ChatGPT progress messages and structured actions with trailing commentary.
+- Use Claude subscriptions through Claude Code from the GUI, CLI, or Python. [Claude account setup](docs/claude-account.md)
+- Reuse native Claude sign-ins and select Haiku, Sonnet, or Opus with Arvex-managed tools.
+- Reuse Claude Console profiles across projects and prevent duplicate sign-ins. Reconnect explicitly after credential failures.
+- Sandbox local and remote tools in opt-in rootless Docker with filtered project copies, resource limits, and offline defaults.
+- Configure sandboxes from the GUI or API. Review and apply changes or clean up workspaces through the CLI. [Sandbox setup](docs/sandbox.md)
+- Set sandbox policy from Python and release resources with a context manager or `Client.close()`.
+- Control Internet access per agent. Allow trusted HTTP MCP services to execute on the server when configured.
+- Bound model context while retaining instructions and loaded skills. Retrieve saved tool evidence by reference.
+- Configure per-agent context and model-call limits, including memory recaps. [Execution settings](docs/efficiency.md)
+- Report provider tokens, cache usage, request duration, context size, and omitted messages in Activity and the API.
+- Add literal search, ranged reads, paginated listings, and SHA-256-checked patches to shared file tools.
+- Negotiate file-tool support between HTTP clients and servers for backward compatibility.
+- Search large MCP catalogs and load tool schemas on demand.
+- Run up to eight concurrent subagents per coordinator, with three by default. Track progress with `Client.work()`.
+- Launch independent subagents in one model call and optionally wait for the results in the same action.
+- Reuse active read-only assignments and prevent duplicate subagent launches on retries.
+- Finish single-file assignments after a successful write without another model call.
+- Remove inactive and finished subagents from the live graph. Cancel outstanding workers when their plan is canceled or replaced.
+- Review finished workers in Activity. Delete subagents through Activity or their node menu.
+- Benchmark Arvex against Codex on matched Python tasks with independent output checks. [Benchmark runner](benchmarks/README.md)
+- View benchmark results for correctness, wall time, token usage, and delegation. [Visual report](benchmarks/benchmark-results.html)
 
 ## 0.8.0
 

@@ -14,6 +14,7 @@ from filelock import FileLock, Timeout
 
 from arvex_clt.tools.file_manager import _open_directory
 from arvex_clt.tools.terminal import run_process
+from .attachments import claude_images
 from .execution import usage_counts
 from .provider import STEP_SCHEMA
 from .settings import ArvexError
@@ -60,7 +61,7 @@ def environment(account="default"):
     return env
 
 
-def _json_command(arguments, account="default", *, stdin=None, cwd=None, timeout=30):
+def _json_command(arguments, account="default", *, stdin=None, cwd=None, timeout=30, stream=False):
     try:
         reply = run_process([cli_path(), *arguments], env=environment(account), cwd=cwd, stdin=stdin,
                             timeout=timeout, output_limit=1_000_000)
@@ -69,7 +70,11 @@ def _json_command(arguments, account="default", *, stdin=None, cwd=None, timeout
     if reply["timed_out"] or reply["truncated"]:
         raise ArvexError("Claude Code exceeded its response size or execution-time limit.")
     try:
-        data = json.loads(reply["output"])
+        if stream:
+            data = next((event for event in (json.loads(line) for line in reversed(reply["output"].splitlines())
+                                             if line.lstrip().startswith("{")) if event.get("type") == "result"), None)
+        else:
+            data = json.loads(reply["output"])
     except ValueError:
         raise ArvexError("Claude Code returned an invalid response. Check its installation or reconnect in General settings.") from None
     if not isinstance(data, dict):
@@ -171,16 +176,26 @@ class ClaudeAccountProvider:
             system = directory / "instructions.txt"
             system.write_text(instructions, encoding="utf-8")
             system.chmod(0o600)
-            prompt.write(json.dumps({"conversation": messages}, ensure_ascii=True).encode())
+            text = json.dumps({"conversation": [{key: value for key, value in message.items() if key != "images"}
+                                                  for message in messages]}, ensure_ascii=True)
+            images = [image for message in messages for image in message.get("images", [])]
+            flags = ["--output-format", "json"]
+            if images:
+                flags = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+                text = json.dumps({"type": "user", "parent_tool_use_id": None,
+                                   "message": {"role": "user", "content": [
+                                       {"type": "text", "text": text}, *claude_images(images),
+                                   ]}}) + "\n"
+            prompt.write(text.encode())
             prompt.seek(0)
             code, data = _json_command([
-                "-p", "--output-format", "json", "--model", self.model, "--json-schema", json.dumps(schema),
+                "-p", *flags, "--model", self.model, "--json-schema", json.dumps(schema),
                 "--system-prompt-file", str(system), "--tools", "", "--disallowedTools", "mcp__*",
                 "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "",
                 "--settings", '{"disableAllHooks":true,"forceLoginMethod":"claudeai","enableAllProjectMcpServers":false}',
                 "--disable-slash-commands", "--no-chrome", "--permission-mode", "dontAsk",
                 "--no-session-persistence", "--max-turns", "3",
-            ], self.account, stdin=prompt, cwd=directory, timeout=120)
+            ], self.account, stdin=prompt, cwd=directory, timeout=120, stream=bool(images))
         self.last_usage = usage_counts(data.get("usage"), claude=True)
         if code != 0 or data.get("is_error") or data.get("subtype") != "success":
             raise ArvexError("Claude account request did not complete. Check your plan's usage or reconnect. "

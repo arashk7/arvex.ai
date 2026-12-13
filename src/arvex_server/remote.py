@@ -24,7 +24,7 @@ class ClientDisconnected(Exception):
 
 
 class RemoteTurn:
-    def __init__(self, agent, message, message_id, file_access, terminal_access, demo, *, file_operations=None):
+    def __init__(self, agent, message, message_id, file_access, terminal_access, demo, *, file_operations=None, client=None):
         self.id = uuid4().hex
         self.agent, self.demo = agent, demo
         self.message, self.message_id = message, message_id
@@ -41,6 +41,8 @@ class RemoteTurn:
         self.cancelled = False
         self.created = time.monotonic()
         self.internet = None
+        self.client = client
+        self.on_usage = client.record_usage if client is not None else None
 
     def run(self):
         try:
@@ -65,6 +67,8 @@ class RemoteTurn:
                 if self.error is None:
                     self.error = error
             with self.condition:
+                if self.client is not None:
+                    self.client.finish(self.id)
                 self.finished = True
                 self.condition.notify_all()
 

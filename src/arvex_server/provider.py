@@ -48,6 +48,13 @@ class OpenAIProvider:
         if draft is not None:
             instructions += "\nReview the last assistant message as a draft for the latest user request."
             messages = [*messages, {"role": "assistant", "content": draft}]
+        messages = [
+            {"role": message["role"], "content": [
+                {"type": "input_text", "text": message["content"]},
+                *({"type": "input_image", "image_url": f"data:{image['media_type']};base64,{image['data']}"}
+                  for image in message["images"]),
+            ]} if message.get("images") else message for message in messages
+        ]
         payload = {
             "model": self.model,
             "instructions": instructions,
@@ -65,7 +72,7 @@ class OpenAIProvider:
                               headers={"Content-Type": "application/json",
                                        "Authorization": "Bearer " + self._token}, method="POST")
             with build_opener(NoRedirect).open(request, timeout=45) as response:
-                data = _completed_stream(response) if self._chatgpt else _json_response(response)
+                data = _completed_stream(response, schema) if self._chatgpt else _json_response(response)
         except HTTPError as error:
             error.close()
             if self._chatgpt and error.code == 401:
@@ -80,12 +87,44 @@ class OpenAIProvider:
             self.last_usage = usage_counts(data.get("usage") if isinstance(data, dict) else None)
             if data["status"] != "completed":
                 raise ArvexError("The model did not complete its response.")
-            parts = [part for item in data["output"] if item["type"] == "message" for part in item["content"]]
+            message = next((item for item in data["output"] if item["type"] == "message"
+                            and (not self._chatgpt or _is_chatgpt_step_message(item, schema))), None)
+            if message is None:
+                raise ArvexError("The model returned an invalid response.")
+            # Each assistant message is a separate step. Later messages may
+            # assume the first action already ran and cannot drive this turn.
+            parts = message["content"]
             if any(part["type"] == "refusal" for part in parts):
                 raise ArvexError("The model declined the request.")
-            return json.loads("".join(part["text"] for part in parts if part["type"] == "output_text"))
+            if self._chatgpt and message.get("phase") == "commentary":
+                return _commentary_step(parts, schema)
+            return json.loads(_message_text(parts))
         except (KeyError, TypeError, ValueError):
             raise ArvexError("The model returned an invalid response.") from None
+
+
+def _message_text(parts):
+    return "".join(part["text"] for part in parts if part["type"] == "output_text")
+
+
+def _commentary_step(parts, schema):
+    # Commentary can be a progress update or a structured step with trailing prose.
+    try:
+        step, _ = json.JSONDecoder().raw_decode(_message_text(parts).lstrip())
+    except ValueError:
+        return None
+    if (isinstance(step, dict) and step.keys() == schema["properties"].keys()
+            and all(isinstance(value, str) for value in step.values())
+            and step["status"] in schema["properties"]["status"]["enum"]):
+        return step
+    return None
+
+
+def _is_chatgpt_step_message(message, schema):
+    if message.get("phase") != "commentary":
+        return True
+    parts = message["content"]
+    return any(part["type"] == "refusal" for part in parts) or _commentary_step(parts, schema) is not None
 
 
 def _json_response(response):
@@ -98,10 +137,11 @@ def _json_response(response):
         raise ArvexError("The model returned an invalid response.") from None
 
 
-def _completed_stream(response):
+def _completed_stream(response, schema=STEP_SCHEMA):
     deadline = time.monotonic() + 120
     size = 0
     fields = []
+    first_message = None
     while line := response.readline(1_000_001):
         size += len(line)
         if len(line) > 1_000_000 or size > 4_000_000 or time.monotonic() >= deadline:
@@ -116,6 +156,15 @@ def _completed_stream(response):
                 kind = event["type"]
                 if kind == "response.completed":
                     return event["response"]
+                if kind == "response.output_item.added" and first_message is not None:
+                    # The first completed assistant message is this Arvex step.
+                    # Stop before later output can assume the action already ran.
+                    return {"status": "completed", "output": [first_message]}
+                if kind == "response.output_item.done" and first_message is None:
+                    item = event.get("item")
+                    if (isinstance(item, dict) and item.get("type") == "message" and item.get("status") == "completed"
+                            and _is_chatgpt_step_message(item, schema)):
+                        first_message = item
                 if kind == "response.failed":
                     error = event["response"].get("error") or {}
                     if error.get("code") == "subscription_sharing_usage_limit_exceeded":

@@ -17,7 +17,7 @@ ACTIVITIES = ("chatting", "analysing", "planning", "developing", "supervising", 
 def operation_activity(operation):
     if operation in ("plan", "plan_step", "cancel_plan"):
         return "planning"
-    if operation in ("spawn_subagent", "message_subagent", "wait_subagents", "list_subagents", "cancel_subagent"):
+    if operation in ("spawn_subagent", "spawn_subagents", "message_subagent", "wait_subagents", "list_subagents", "cancel_subagent"):
         return "supervising"
     if operation == "review_subagent":
         return "reviewing"
@@ -131,51 +131,63 @@ class WorkflowStore:
                     state.update(activity=value, updated=time.time())
                     db.execute("UPDATE state SET value = ? WHERE id = 1", (json.dumps(state),))
 
-    def tasks(self):
-        if not self.path.exists():
-            return []
-        with self.connect() as db:
-            rows = db.execute("SELECT * FROM tasks ORDER BY created DESC LIMIT 100").fetchall()
-            result = []
-            for row in rows:
-                task = dict(row)
-                if task["status"] in ACTIVE:
-                    dead = time.time() > task["deadline"]
+    @staticmethod
+    def _reap_tasks(db):
+        now = time.time()
+        running = db.execute("SELECT id, task, pid, deadline FROM tasks WHERE status IN (?, ?)", ACTIVE).fetchall()
+        for task in running:
+            if not task["task"].strip():
+                status, error = "cancelled", "The worker has no assignment."
+            else:
+                status, error = "interrupted", "The worker stopped or reached its time limit."
+                if task["pid"] > 0 and task["deadline"] > now:
                     try:
                         os.kill(task["pid"], 0)
                     except ProcessLookupError:
-                        dead = True
-                    except PermissionError:
                         pass
-                    if dead:
-                        task.update(status="interrupted", error="The worker stopped or reached its time limit.")
-                        db.execute("UPDATE tasks SET status = ?, error = ?, updated = ? WHERE id = ?",
-                                   (task["status"], task["error"], time.time(), task["id"]))
-                task["scope"] = json.loads(task["scope"])
-                task["history_cleared"] = bool(task["history_cleared"])
-                if task["status"] != "running":
-                    task["activity"] = None
-                task.pop("pid", None)
-                task.pop("deadline", None)
-                result.append(task)
-        return result
+                    except PermissionError:
+                        continue
+                    else:
+                        continue
+            db.execute("UPDATE tasks SET status = ?, error = ?, activity = NULL, updated = ? "
+                       "WHERE id = ? AND status IN (?, ?)", (status, error, now, task["id"], *ACTIVE))
 
-    def task(self, task_id):
-        recent = next((task for task in self.tasks() if task["id"] == task_id or task["name"] == task_id), None)
-        if recent or not self.path.exists():
-            return recent
-        with self.connect() as db:
-            row = db.execute("SELECT * FROM tasks WHERE id = ? OR name = ?", (task_id, task_id)).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _task_details(row):
         task = dict(row)
         task["scope"] = json.loads(task["scope"])
         task["history_cleared"] = bool(task["history_cleared"])
+        task["archived"] = task["status"] not in ACTIVE
         if task["status"] != "running":
             task["activity"] = None
         task.pop("pid", None)
         task.pop("deadline", None)
         return task
+
+    def tasks(self, *, archived=None, include=()):
+        if not self.path.exists():
+            return []
+        with self.connect() as db:
+            self._reap_tasks(db)
+            where, values = "", ()
+            order = "status NOT IN ('queued', 'running'), created DESC"
+            if archived is not None:
+                status_filter = "NOT IN" if archived else "IN"
+                where, values = f"WHERE status {status_filter} (?, ?) ", ACTIVE
+                order = "created DESC"
+                if include:
+                    where += "OR id IN (" + ", ".join("?" for _ in include) + ") "
+                    values = (*values, *include)
+            rows = db.execute("SELECT * FROM tasks " + where + "ORDER BY " + order + " LIMIT 100", values).fetchall()
+        return [self._task_details(row) for row in rows]
+
+    def task(self, task_id):
+        if not self.path.exists():
+            return None
+        with self.connect() as db:
+            self._reap_tasks(db)
+            row = db.execute("SELECT * FROM tasks WHERE id = ? OR name = ?", (task_id, task_id)).fetchone()
+        return self._task_details(row) if row is not None else None
 
     def append_history(self, task_id, role, content):
         text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
@@ -217,36 +229,56 @@ class WorkflowStore:
                 db.execute("UPDATE tasks SET task = '', result = '', error = '', history_cleared = 1 WHERE id = ?", (row["id"],))
         return self.task(row["id"])
 
+    def delete_task(self, task_id):
+        if not self.path.exists():
+            return None
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT id FROM tasks WHERE id = ? OR name = ?", (task_id, task_id)).fetchone()
+            if row is None:
+                return None
+            worker = (row["id"],)
+            db.execute("DELETE FROM tasks WHERE id = ?", worker)
+            db.execute("DELETE FROM messages WHERE task_id = ?", worker)
+            db.execute("DELETE FROM task_history WHERE task_id = ?", worker)
+            db.execute("DELETE FROM tool_artifacts WHERE worker = ?", worker)
+            # Keep the request ID binding so a delayed retry cannot restart a deleted task.
+            return row["id"]
+
     def update_task(self, task_id, **changes):
         if changes.keys() - {"status", "result", "error"}:
             raise ArvexError("Invalid subagent state update.")
         if "status" in changes and changes["status"] != "running":
             changes["activity"] = None
         with self.connect() as db:
-            db.execute("UPDATE tasks SET " + ", ".join(key + " = ?" for key in changes) + ", updated = ? WHERE id = ?",
-                       (*changes.values(), time.time(), task_id))
+            db.execute("UPDATE tasks SET " + ", ".join(key + " = ?" for key in changes)
+                       + ", updated = ? WHERE id = ? AND status IN (?, ?)",
+                       (*changes.values(), time.time(), task_id, *ACTIVE))
 
     def start_task(self, task_id):
         with self.connect() as db:
             return db.execute("UPDATE tasks SET status = 'running', activity = 'analysing', updated = ? WHERE id = ? AND status = 'queued' AND deadline > ?",
                               (time.time(), task_id, time.time())).rowcount == 1
 
-    def snapshot(self):
+    def snapshot(self, *, include_archived=False):
         from .settings import read_json
         data = read_json(self.agent.path / "agent.json")
-        tasks = self.tasks()
-        visible = [task for task in tasks if task["status"] in ACTIVE]
-        visible.extend(task for task in tasks if task["status"] not in ACTIVE)
+        tasks = self.tasks(archived=None if include_archived else False)
+        active = [task for task in tasks if not task["archived"]]
         state = self.state()
         state.pop("pid", None)
         state.pop("deadline", None)
+        state.pop("pending_worker_archive", None)
+        state.pop("paused_workers", None)
         state["own_status"] = state.get("status", "idle")
         state["activity"] = state.get("activity") if state["status"] == "running" else None
         state["own_activity"] = state["activity"]
-        if any(task["status"] in ACTIVE for task in tasks) and state["status"] != "running":
+        if active and state["status"] != "running":
             state["status"] = "delegating"
             state["activity"] = "supervising"
-        return {"agent": self.agent.name, **state, "subagents": visible[:32], "capabilities": {
+        if include_archived:
+            state["archived_subagents"] = [task for task in tasks if task["archived"]][:32]
+        return {"agent": self.agent.name, **state, "subagents": active[:32], "capabilities": {
             "planning": data.get("planning_enabled", False), "subagents": data.get("subagents_enabled", True),
             "subagent_access": data.get("subagent_access", "read"), "max_subagents": data.get("max_subagents", 3)}}
 
@@ -254,7 +286,7 @@ class WorkflowStore:
 def project_subagents(project):
     from .agent import agent_names, load_agent
     return [{**task, "parent": name} for name in agent_names(project)
-            for task in WorkflowStore(load_agent(name, project)).tasks()]
+            for task in WorkflowStore(load_agent(name, project)).tasks(archived=False)]
 
 
 class AgentActivity:

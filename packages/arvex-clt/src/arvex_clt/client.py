@@ -1,9 +1,12 @@
 """HTTP-only access to remote agents, with tools executed in a local directory."""
 
+from contextlib import suppress
+from base64 import urlsafe_b64encode
 import json
 from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
+from threading import Event, Lock, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
@@ -13,6 +16,10 @@ from uuid import uuid4
 from .errors import ArvexError, ClientError
 from .tools import LocalTools
 from .tools.file_manager import FILE_OPERATIONS
+from .tools.project_files import ProjectFiles
+
+
+_PRESENCE_PATH = "/v1/client/presence"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -53,6 +60,12 @@ class Client:
                                 approval_mode=approval_mode, sandbox=sandbox)
         self.approval_mode = approval_mode
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
+        self._presence_id = uuid4().hex
+        directory_bytes = str(self.directory).encode("utf-8", errors="replace")
+        self._presence_directory = urlsafe_b64encode(directory_bytes).decode("ascii") if len(directory_bytes) <= 4096 else ""
+        self._presence_stop = Event()
+        self._presence_lock = Lock()
+        self._presence_thread = None
 
     @classmethod
     def from_directory(cls, directory=None, *, confirm_tool_access=None):
@@ -72,19 +85,31 @@ class Client:
                    file_access=data.get("file_access", "write"), terminal_access=data.get("terminal_access", True),
                    approval_mode=data.get("approval_mode", "ask"), confirm_tool_access=confirm_tool_access)
 
-    def _request(self, path, body=None, *, retry=False, method=None):
+    def _request(self, path, body=None, *, retry=False, method=None, timeout=300):
         encoded = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
+        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json",
+                   "X-Arvex-Client": self._presence_id}
+        if path.startswith("/v1/client/"):
+            if self._presence_directory:
+                headers["X-Arvex-Client-Directory"] = self._presence_directory
+            if self.tools.files.access != "none":
+                headers["X-Arvex-Client-Browse"] = "1"
         for attempt in range(3 if retry else 1):
-            request = Request(self.server + path, data=encoded, method=method,
-                              headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"})
+            request = Request(self.server + path, data=encoded, method=method, headers=headers)
             try:
-                with self.opener.open(request, timeout=300) as response:
+                with self.opener.open(request, timeout=timeout) as response:
                     raw = response.read(2_000_001)
+                    response_headers = getattr(response, "headers", {})
+                    presence = response_headers.get("X-Arvex-Client-Presence") == "1"
+                    can_browse = ("X-Arvex-Client-Browse" in headers
+                                  and response_headers.get("X-Arvex-Client-Browse") == "1")
                 if len(raw) > 2_000_000:
                     raise ClientError("The server response exceeded the client size limit.")
                 result = json.loads(raw)
                 if not isinstance(result, dict):
                     raise ClientError("The server returned an invalid response.")
+                if presence and not path.startswith(_PRESENCE_PATH):
+                    self._start_presence(can_browse)
                 return result
             except HTTPError as error:
                 with error:
@@ -196,7 +221,71 @@ class Client:
                 raise ClientError("The server changed the active turn ID.")
         raise ClientError("The server exceeded the client tool request limit.")
 
+    def _start_presence(self, can_browse):
+        with self._presence_lock:
+            if self._presence_stop.is_set() or self._presence_thread is not None and self._presence_thread.is_alive():
+                return
+            self._presence_thread = Thread(target=self._heartbeat, args=(can_browse,),
+                                           name="arvex-client-presence", daemon=True)
+            self._presence_thread.start()
+
+    def _heartbeat(self, can_browse):
+        failures = 0
+        delay = 0 if can_browse else 15
+        while not self._presence_stop.wait(delay):
+            delay = 2 if can_browse else 15
+            try:
+                response = self._request(_PRESENCE_PATH, timeout=3)
+                if can_browse and self._reply_directory(response.get("directory_request")):
+                    delay = 0
+                failures = 0
+            except ClientError:
+                failures += 1
+                if failures >= 3:
+                    return
+
+    def _reply_directory(self, request):
+        if not isinstance(request, dict):
+            return False
+        request_id = request.get("id")
+        if not isinstance(request_id, str) or re.fullmatch(r"[a-f0-9]{32}", request_id) is None:
+            return False
+        reply = {"request_id": request_id}
+        try:
+            try:
+                root = self.directory.resolve(strict=True)
+            except (OSError, RuntimeError):
+                raise ArvexError("The client project directory is unavailable.") from None
+            if root != self.directory:
+                raise ArvexError("The client project directory has moved.")
+            policy = self.tools.sandbox_policy()
+            if self.tools.files.access == "none" or (policy.enabled and policy.file_access == "none"):
+                raise ArvexError("File access is disabled on this client.")
+            visible = None
+            config_dir = self.tools.files.config_dir
+            if policy.enabled:
+                from .sandbox.permissions import PermissionManager
+                visible = PermissionManager(self.directory, policy, config_dir=config_dir).traverse
+            files = ProjectFiles(self.directory, config_dir=config_dir, visible=visible)
+            if files.project != self.directory:
+                raise ArvexError("The client project directory has moved.")
+            page = files.list_directory(request.get("path"), request.get("after", ""))
+            reply.update(entries=page["entries"], truncated=page["truncated"])
+        except (ArvexError, OSError, UnicodeError) as error:
+            reply["error"] = str(error)[:1024] or "The client could not list this folder."
+        if self._presence_stop.is_set():
+            return False
+        self._request(_PRESENCE_PATH + "/files", reply, timeout=3)
+        return True
+
     def close(self):
+        with self._presence_lock:
+            heartbeat = None if self._presence_stop.is_set() else self._presence_thread
+            self._presence_stop.set()
+        if heartbeat is not None:
+            heartbeat.join(timeout=3.5)
+            with suppress(ClientError):
+                self._request(_PRESENCE_PATH, method="DELETE", timeout=3)
         self.tools.close()
 
     def __enter__(self):

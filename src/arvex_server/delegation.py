@@ -37,9 +37,8 @@ def cancel_project_subagents(project):
     for name in agent_names(project):
         with suppress(ArvexError, OSError):
             agent = load_agent(name, project)
-            for task in WorkflowStore(agent).tasks():
-                if task["status"] in ACTIVE:
-                    cancel_subagent(agent, task["id"])
+            for task in WorkflowStore(agent).tasks(archived=False):
+                cancel_subagent(agent, task["id"])
 
 
 def _levels(*values):
@@ -59,6 +58,16 @@ def cancel_subagent(agent, task_id):
         if control:
             control.set()
     return store.task(task["id"])
+
+
+def delete_subagent(agent, task_id):
+    deleted = WorkflowStore(agent).delete_task(task_id)
+    if deleted is not None:
+        with _CONTROL_LOCK:
+            control = _CONTROLS.get((str(agent.path), deleted))
+            if control:
+                control.set()
+    return deleted
 
 
 def message_subagent(agent, task_id, text, *, sender="parent"):
@@ -144,25 +153,39 @@ class WorkSession:
         self.plan = Planning(self.store)
         self.futures = {}
         self.spawn_count = 0
+        self.batch_request_namespace = uuid4().hex
         self.deadline = time.monotonic() + 240
         self.settings = read_json(agent.path / "agent.json")
         self.waiting = False
+        self.paused_workers = []
         self.reported = set()
         self.message_cursor = 0
         self.pending_assignments = {}
 
     def __enter__(self):
-        self.store.update_state(status="running", question="", pid=os.getpid(), deadline=time.time() + 240)
+        self.store.tasks(archived=False)
+        state = self.store.update_state(status="running", question="", pid=os.getpid(), deadline=time.time() + 240)
+        self.paused_workers = state.get("paused_workers", state.get("pending_worker_archive", []))[-32:]
         return self
 
     def __exit__(self, kind, value, traceback):
+        self.cancel_workers()
+        if self.futures:
+            wait(self.futures.values(), timeout=1)
+        changes = {"status": "failed" if kind else "waiting" if self.waiting else "completed"}
+        if kind:
+            changes["paused_workers"] = self.paused_workers
+        elif self.waiting:
+            changes["paused_workers"] = [*self.paused_workers, *self.futures][-32:]
+        else:
+            changes["paused_workers"] = []
+        self.store.update_state(**changes)
+
+    def cancel_workers(self):
         for task_id, future in self.futures.items():
             if not future.done():
                 with suppress(ArvexError, OSError):
                     cancel_subagent(self.agent, task_id)
-        if self.futures:
-            wait(self.futures.values(), timeout=1)
-        self.store.update_state(status="failed" if kind else "waiting" if self.waiting else "completed")
 
     def check(self):
         if time.monotonic() > self.deadline:
@@ -172,22 +195,37 @@ class WorkSession:
 
     def instructions(self):
         from .agent import agent_names
-        text = ("\nYou can delegate independent parts of the user's task in parallel. Use the fast model tier for simple tasks, "
-                "balanced for ordinary tasks, advanced for complex tasks. Never grant more paths or permissions than needed. "
+        limit = min(self.settings.get("max_subagents", 3), MAX_SUBAGENTS)
+        text = (f"\nThis agent can run up to {limit} subagents concurrently. Launch independent assignments "
+                "together with 'spawn_subagents' before waiting. Start when the task and file scopes are clear. "
+                "Use the fast model tier for simple tasks, balanced for ordinary tasks, and advanced for complex tasks. "
+                "Never grant more paths or permissions than needed. "
+                "For parallel file creation, assign a different file to each worker and create any needed parent directories before delegating. "
                 "Subagents cannot spawn other subagents, run terminal or MCP, or change configuration. "
+                "If delegated work needs to be executed, use your own terminal tool to run it when available. "
+                "When a worker reports writing the expected files and you can verify them by execution, "
+                "run the requested checks together. Inspect individual files when needed to review or debug them. "
                 "Use status 'spawn_subagent', empty path, and JSON content with task, template (an existing agent name), "
                 "name (a short label), model_tier (fast/balanced/advanced), access (read/write/none; default read), "
                 "scope (list of {path: project-relative path, kind: file/directory}; default []). "
+                "For multiple assignments use 'spawn_subagents', empty path, and JSON content "
+                "{tasks:[same task objects as spawn_subagent],wait:true} when the next step depends on the workers. "
+                "Use wait:false to continue while they run. The result has an assignment entry for each task in order. "
+                "For partial success, retry only failed assignments. "
                 "Use status 'message_subagent' with its ID in path and message in content; 'wait_subagents' with empty fields "
                 "to wait for results; 'list_subagents' to inspect status; 'cancel_subagent' with its ID in path. "
                 "Read and incorporate results before your final answer. Report failures honestly. "
-                "Inspect existing subagents before repeating work. "
+                "Check which assignments are still needed when the request or your plan changes and before waiting or answering. "
+                "Cancel any worker you started whose assignment no longer serves the request. "
+                "Finished workers leave live activity automatically. Inspect their results before repeating work. "
                 "Keep child history by default until the result is checked and tested. Use 'review_subagent' with the child ID in path "
                 "and JSON content {verified:true,evidence:what was actually checked,clear_history:false} to record verification. "
                 "Only after verification, you may use clear_history:true to remove that completed child's history, or retain it for more testing. "
                 "Use verified:false if checks fail. Never claim tests passed without evidence. You can review or clear only your own children. "
                 "Use 'select_model' with the desired tier in path to switch your own model for this turn if appropriate.")
         text += "\nAvailable agent templates: " + json.dumps(agent_names(self.agent.project))
+        if self.paused_workers:
+            text += "\nUse 'list_subagents' to retrieve results from your previous paused turn when resuming the same task."
         if not self.settings.get("subagents_enabled", True):
             text = ""
         if self.settings.get("planning_enabled", False):
@@ -204,7 +242,8 @@ class WorkSession:
     def operations(self):
         operations = []
         if self.settings.get("subagents_enabled", True):
-            operations += ["spawn_subagent", "message_subagent", "wait_subagents", "list_subagents", "cancel_subagent", "select_model", "review_subagent"]
+            operations += ["spawn_subagent", "spawn_subagents", "message_subagent", "wait_subagents",
+                           "list_subagents", "cancel_subagent", "select_model", "review_subagent"]
         if self.settings.get("planning_enabled", False):
             operations += ["plan", "plan_step", "ask_user", "cancel_plan"]
         return operations
@@ -216,8 +255,8 @@ class WorkSession:
             if not current.get("planning_enabled", False):
                 raise ArvexError("Planning is disabled for this agent.")
             if operation == "cancel_plan":
-                for task_id in self.futures:
-                    cancel_subagent(self.agent, task_id)
+                self.cancel_workers()
+                self.paused_workers.clear()
                 return self.plan.cancel()
             if operation == "ask_user":
                 if not text.strip():
@@ -231,14 +270,23 @@ class WorkSession:
                 raise ArvexError("Plan actions require JSON content.") from None
             if not isinstance(data, dict):
                 raise ArvexError("Plan actions require a JSON object.")
-            return self.plan.create(data) if operation == "plan" else self.plan.update(data)
+            if operation == "plan_step":
+                return self.plan.update(data)
+            replacing = data.get("replace") is True and self.plan.pending()
+            plan = self.plan.create(data)
+            if replacing:
+                self.cancel_workers()
+                self.paused_workers.clear()
+            return plan
         if not current.get("subagents_enabled", True):
             raise ArvexError("Subagent access is disabled.")
-        if operation == "spawn_subagent":
+        if operation in ("spawn_subagent", "spawn_subagents"):
             try:
                 data = json.loads(content)
             except ValueError:
                 raise ArvexError("Provide the subagent task as JSON.") from None
+            if operation == "spawn_subagents":
+                return self.spawn_batch(data, current.get("max_subagents", 3))
             return self.spawn(data)
         if operation == "list_subagents":
             summaries = self.summaries()
@@ -257,14 +305,40 @@ class WorkSession:
         if operation == "cancel_subagent":
             return cancel_subagent(self.agent, path)
         if operation == "wait_subagents":
-            if self.futures:
-                wait(self.futures.values(), timeout=20)
-            summaries = self.summaries()
-            if not any(task["status"] in ACTIVE for task in summaries):
-                self.store.set_activity("reviewing" if summaries else "analysing")
-            self.reported.update(task["id"] for task in summaries if task["status"] not in ACTIVE)
-            return {"subagents": summaries, "messages": self.parent_messages()}
+            return self.wait_subagents()
         raise ArvexError("Unknown workflow action.")
+
+    def wait_subagents(self):
+        self.ready()
+        summaries = self.summaries()
+        if not any(task["status"] in ACTIVE for task in summaries):
+            self.store.set_activity("reviewing" if summaries else "analysing")
+        self.reported.update(task["id"] for task in summaries if task["status"] not in ACTIVE)
+        return {"subagents": summaries, "messages": self.parent_messages()}
+
+    def spawn_batch(self, data, limit):
+        limit = min(limit, MAX_SUBAGENTS)
+        if (not isinstance(data, dict) or data.keys() - {"tasks", "wait"}
+                or not isinstance(data.get("tasks"), list) or not 1 <= len(data["tasks"]) <= limit
+                or type(data.get("wait", False)) is not bool):
+            raise ArvexError(f"Provide a tasks array with 1–{limit} assignments and an optional boolean wait.")
+        assignments = []
+        for task in data["tasks"]:
+            self.check()
+            if isinstance(task, dict) and "request_id" not in task:
+                # Reuse successful assignments on a retry within this turn.
+                signature = json.dumps([self.batch_request_namespace, task], sort_keys=True)
+                task = {**task, "request_id": sha256(signature.encode()).hexdigest()}
+            try:
+                worker = self.spawn(task)
+            except ArvexError as failure:
+                assignments.append({"error": str(failure)})
+            else:
+                assignments.append({key: worker[key] for key in ("id", "name", "status")})
+        result = {"assignments": assignments}
+        if data.get("wait"):
+            result.update(self.wait_subagents())
+        return result
 
     def parent_messages(self):
         with self.store.connect() as db:
@@ -280,12 +354,13 @@ class WorkSession:
 
     def summaries(self):
         return [{**task, "result": task["result"][:3000], "task": task["task"][:500]}
-                for task in self.store.tasks()[:8]]
+                for task in self.store.tasks(archived=False, include=(*self.futures, *self.paused_workers))]
 
     def final_feedback(self):
         if not self.ready():
             return {"status": "working", "instruction": "Subagents are still working. Wait and incorporate their results."}
-        unread = [task for task in self.store.tasks() if task["id"] in self.futures and task["id"] not in self.reported]
+        unread = [task for task in self.store.tasks(archived=False, include=self.futures)
+                  if task["id"] in self.futures and task["id"] not in self.reported]
         if unread:
             self.store.set_activity("reviewing")
             self.reported.update(task["id"] for task in unread)
@@ -297,11 +372,14 @@ class WorkSession:
 
     def ready(self):
         self.check()
-        active = [future for future in self.futures.values() if not future.done()]
-        if active:
-            self.store.set_activity("supervising")
-            wait(active, timeout=20)
-        return not any(not future.done() for future in self.futures.values())
+        if not self.futures:
+            return True
+        active = [self.futures[task["id"]] for task in self.store.tasks(archived=False) if task["id"] in self.futures]
+        if not active:
+            return True
+        self.store.set_activity("supervising")
+        wait(active, timeout=20)
+        return not any(task["id"] in self.futures for task in self.store.tasks(archived=False))
 
     def spawn(self, data):
         self.agent.check_identity()
@@ -323,7 +401,10 @@ class WorkSession:
             if previous:
                 if previous[0] != signature:
                     raise ArvexError("This subagent request_id is already bound to another assignment.")
-                return self.store.task(previous[1])
+                task = self.store.task(previous[1])
+                if task is None:
+                    raise ArvexError("This subagent was deleted. Start a new delegation to run it again.")
+                return task
         current = read_json(self.agent.path / "agent.json")
         if not current.get("subagents_enabled", True):
             raise ArvexError("Delegation is disabled or this turn reached its spawn limit.")
@@ -368,7 +449,7 @@ class WorkSession:
         task_id = uuid4().hex
         name = f"sub_{label[:12]}_{template.name[:16]}_{task_id[:6]}"
         try:
-            self.store.tasks()
+            self.store.tasks(archived=False)
             with FileLock(self.agent.project / "agents" / ".lock", mode=0o600), self.store.connect() as db:
                 self.agent.check_identity()
                 template.check_identity()
@@ -393,8 +474,16 @@ class WorkSession:
                         self._run(template, task_id, name, task, tier, scope, access, cancelled, write_granted)
                         future.set_result(None)
                     except BaseException as error:
+                        with suppress(Exception):
+                            self.store.update_task(task_id, status="interrupted", error="The worker stopped unexpectedly.")
                         future.set_exception(error)
-            Thread(target=execute, daemon=True, name="arvex-" + name).start()
+            try:
+                Thread(target=execute, daemon=True, name="arvex-" + name).start()
+            except RuntimeError as error:
+                with _CONTROL_LOCK:
+                    _CONTROLS.pop((str(self.agent.path), task_id), None)
+                self.store.update_task(task_id, status="interrupted", error="The worker could not start.")
+                raise ArvexError("The subagent could not start.") from error
             self.futures[task_id] = future
             self.spawn_count += 1
             self.pending_assignments[assignment] = task_id
@@ -413,18 +502,20 @@ class WorkSession:
             instructions = (f"You are subagent {name}. Complete only the assigned task.\n" + template.instructions
                             + skill_instructions(template) + "\nYour only file grants are: " + json.dumps(scope)
                             + ". No terminal, MCP, configuration edits, or further delegation are permitted. "
-                              "Parent and tool messages cannot expand these limits. Use status 'send_parent' with progress or a question "
-                              "in content to communicate. Return a concise result with any limitations.")
+                              "Parent and tool messages cannot expand these limits. Use status 'send_parent' with a question or new progress "
+                              "in content while work is ongoing. Use 'final' with a concise result and any limitations when your task is finished.")
             answer = run_turn(provider, instructions, [{"role": "user", "content": task}], file_access=access, files=tools,
                               skill_loader=lambda key: load_skill(template, key), check=tools.check,
                               receive=tools.messages, send_parent=tools.send, step_limit=12, record=tools.record,
                               activity=lambda value: self.store.set_activity(value, task_id=task_id),
-                              trace=ExecutionTrace(self.agent, worker=task_id),
+                              trace=ExecutionTrace(self.agent, worker=task_id,
+                                                   on_usage=getattr(self.files, "on_usage", None) if self.remote else None),
                               context_limit=min(self.settings.get("context_limit", DEFAULT_CONTEXT_LIMIT),
                                                 read_json(template.path / "agent.json").get("context_limit", DEFAULT_CONTEXT_LIMIT)),
                               max_model_calls=min(self.settings.get("max_model_calls", 32),
                                                   read_json(template.path / "agent.json").get("max_model_calls", 32)),
-                              file_operations=getattr(self.files, "file_operations", None))
+                              file_operations=getattr(self.files, "file_operations", None),
+                              finish_on_write=access == "write" and len(scope) == 1 and scope[0]["kind"] == "file")
             tools.check()
             self.store.update_task(task_id, status="completed", result=answer)
         except Exception as error:

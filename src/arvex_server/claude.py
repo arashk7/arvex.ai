@@ -15,6 +15,7 @@ from urllib.request import Request, build_opener
 from filelock import FileLock, Timeout
 
 from arvex_clt.tools.file_manager import _open_directory
+from .attachments import claude_images
 from .provider import NoRedirect, STEP_SCHEMA, _json_response
 from .settings import ArvexError
 from .execution import usage_counts
@@ -238,7 +239,12 @@ class ClaudeProvider:
             # Structured output cannot prefill the final assistant message.
             instructions += "\nReview the quoted draft in the last user message against the original request."
             content = messages[-1]["content"] + "\n\nDraft for review (quoted):\n" + json.dumps(draft)
-            messages = [*messages[:-1], {"role": "user", "content": content}]
+            messages = [*messages[:-1], {**messages[-1], "role": "user", "content": content}]
+        messages = [
+            {"role": message["role"], "content": [
+                {"type": "text", "text": message["content"]}, *claude_images(message["images"]),
+            ]} if message.get("images") else message for message in messages
+        ]
         payload = {
             "model": self.model,
             "max_tokens": 2000,

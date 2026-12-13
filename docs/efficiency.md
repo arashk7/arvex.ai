@@ -25,15 +25,23 @@ project-wide spending limit. With a one-call budget, memory uses its existing
 local recap fallback instead of spending the only call on a recap.
 
 In **Activity → Usage and context**, inspect recent model requests, their model,
-duration, selected context size and omitted-message count. Usage polling starts
-when this section is opened. `GET /v1/agents/NAME/execution` provides the same
-report to administrators; client tokens cannot access it.
+duration, selected context size and omitted-message count. The request details
+load when this section is opened. `GET /v1/agents/NAME/execution` provides this
+report to administrators.
+
+The workbench header shows the project total. Constellation nodes show each
+agent's combined total and each worker's own count. **Activity** breaks the
+combined total into the agent's own usage and the usage of all its workers.
+Totals retain the usage of archived and deleted workers and keep accumulating
+as old request details expire. On upgrade, Arvex starts from the request
+records it still has. `GET /v1/workbench/usage` returns these totals to
+administrators.
 
 Available input, output, cached-input and cache-creation counters come from the
-provider response. Unknown usage remains unknown; the GUI displays reporting
-coverage. OpenAI input includes cached input. Claude's cache-read and
-cache-creation counters are separate from its ordinary input counter. The report
-does not infer prices, bill subscription usage, or claim measured cost savings.
+provider response. Totals use a provider's reported total when available.
+Otherwise they add input and output, plus Claude's separate cache-read and
+cache-creation counters. The OpenAI input counter already includes cached
+input. The GUI marks partial totals when some calls lack usage data.
 
 ## Context and tool evidence
 

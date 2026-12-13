@@ -18,6 +18,7 @@ from .execution import ContextBuilder, DEFAULT_CONTEXT_LIMIT, ExecutionTrace, Su
 from .models import MODEL_TIERS, selected_model
 from .workflow import ACTIVITIES, AgentActivity, operation_activity
 from .provider import DemoProvider, FILE_STEP_SCHEMA, OpenAIProvider, STEP_SCHEMA
+from .attachments import attachment_message, attachment_table, load_attachments, save_attachments, Attachment
 from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json, write_text
 from .tools.file_manager import FILE_OPERATIONS, validate_file_access
 from .tools.mcp_client import ToolConnections
@@ -43,10 +44,13 @@ _INSTRUCTIONS = (
     "when the answer needs another pass. Review and revise an existing draft when needed. Return status "
     "'final' with the user-facing answer when ready. Ask a direct question if more information is needed. "
     "Follow the original user request when interpreting subsequent file manager results. "
-    "Respect denied operations; never bypass a denial by using a different tool."
+    "Call the tool to request its own approval when needed. A chat reply is distinct from a tool approval. "
+    "If an operation is denied, do not repeat or bypass it in this turn. Tell the user which operation was denied and "
+    "to use its approval control on a new attempt if they want the operation to run."
 )
 _FILE_INSTRUCTIONS = (
     "Use the file manager only for the user's request. To list a directory use status 'list'. "
+    "When the required paths are already known, access them directly. "
     "To read a UTF-8 file use status 'read'. To create a new UTF-8 file use status 'create' "
     "with its content. To replace a file's contents use 'edit'; to delete a file use 'delete'; "
     "to create a directory use 'mkdir'. Writes and outside access may need user approval. "
@@ -138,11 +142,29 @@ class Agent:
         root = agents_directory(self.project, create=True)
         return FileLock(root / f".{self.name}.chat.lock", timeout=timeout, mode=0o600)
 
-    def history(self) -> list[dict[str, str]]:
+    def history(self, *, include_attachments=False):
         """Return completed user and assistant messages in conversation order."""
         with self._connect() as db:
-            turns = db.execute("SELECT message, answer FROM turns ORDER BY id").fetchall()
-        return conversation(turns)
+            db.execute("BEGIN")
+            turns = db.execute("SELECT id, message, answer FROM turns ORDER BY id").fetchall()
+            messages = conversation((message, answer) for _, message, answer in turns)
+            if include_attachments and attachment_table(db):
+                by_turn = {}
+                for attachment_id, turn_id, name, media_type in db.execute(
+                        "SELECT id, turn_id, name, media_type FROM chat_attachments ORDER BY rowid"):
+                    by_turn.setdefault(turn_id, []).append({"id": attachment_id, "name": name, "media_type": media_type})
+                for index, (turn_id, _, _) in enumerate(turns):
+                    if turn_id in by_turn:
+                        messages[index * 2]["attachments"] = by_turn[turn_id]
+        return messages
+
+    def chat_attachment(self, attachment_id):
+        with self._connect() as db:
+            if attachment_table(db):
+                row = db.execute("SELECT name, media_type, data FROM chat_attachments WHERE id = ?", (attachment_id,)).fetchone()
+                if row is not None:
+                    return Attachment(*row)
+        return None
 
     def clear_history(self) -> int:
         """Delete chat messages while preserving searchable memory and the recap."""
@@ -180,7 +202,7 @@ class Agent:
             yield partial(self._chat, demo=demo, files=files)
 
     def _chat(self, message: str, *, demo: bool, files, message_id: str | None = None,
-              tool_access=None, remote=False) -> str:
+              tool_access=None, remote=False, attachments=()) -> str:
         if not isinstance(message, str) or not message.strip() or len(message) > _MESSAGE_LIMIT:
             raise ArvexError(f"Enter a message of 1–{_MESSAGE_LIMIT:,} characters.")
         if message_id is not None and (not isinstance(message_id, str) or not 1 <= len(message_id) <= 200):
@@ -193,20 +215,28 @@ class Agent:
             if message_id is not None:
                 db.execute("CREATE TABLE IF NOT EXISTS message_receipts "
                            "(message_id TEXT PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id))")
-                receipt = db.execute("SELECT message, answer FROM message_receipts JOIN turns ON turns.id = turn_id "
+                receipt = db.execute("SELECT message, answer, turn_id FROM message_receipts JOIN turns ON turns.id = turn_id "
                                      "WHERE message_id = ?", (message_id,)).fetchone()
                 if receipt is not None:
-                    if receipt[0] != message:
+                    if receipt[0] != message or load_attachments(db, receipt[2]) != attachments:
                         raise ArvexError("The message ID is already bound to another message.")
                     return receipt[1]
             current = load_agent(self.name, self.project)
             provider = current._provider(demo)
             settings = read_json(current.path / "agent.json")
-            trace = ExecutionTrace(current, max_calls=settings.get("max_model_calls", 32)) if not demo else None
+            trace = ExecutionTrace(current, max_calls=settings.get("max_model_calls", 32),
+                                   on_usage=getattr(files, "on_usage", None) if remote else None) if not demo else None
             summary_provider = SummaryProvider(provider, trace, settings.get("context_limit", DEFAULT_CONTEXT_LIMIT)) if trace and trace.max_calls > 1 else None
             recent, memory = chat_context(db, message, summary_provider=summary_provider)
-            messages = conversation(recent)
-            messages.append({"role": "user", "content": message})
+            messages = conversation((text, answer) for _, text, answer in recent)
+            # Keep at most one turn's attachments in provider context.
+            if not attachments and not demo and not remote and attachment_table(db):
+                for index in range(len(recent) - 1, -1, -1):
+                    turn_id, text, _ = recent[index]
+                    if earlier := load_attachments(db, turn_id):
+                        messages[index * 2] = attachment_message(text, earlier)
+                        break
+            messages.append(attachment_message(message, attachments) if not demo else {"role": "user", "content": message})
             access = "none" if demo else self._file_access()
             terminal_access = not demo and "terminal" in connected_tools(read_json(self.path / "agent.json"))
             if tool_access is not None and not demo:
@@ -254,6 +284,8 @@ class Agent:
                               (next_turn_id(db), message, answer))
             if message_id is not None:
                 db.execute("INSERT INTO message_receipts VALUES (?, ?)", (message_id, turn.lastrowid))
+            if attachments:
+                save_attachments(db, turn.lastrowid, attachments)
         return answer
 
     def _file_access(self):
@@ -307,7 +339,10 @@ def conversation(turns):
 def run_turn(provider, instructions, messages, *, file_access, files, terminal_access=False,
              skill_loader=None, mcp_tools=None, workflow=None, model_selector=None,
              check=None, receive=None, send_parent=None, step_limit=None, record=None, activity=None,
-             trace=None, context_limit=DEFAULT_CONTEXT_LIMIT, max_model_calls=32, file_operations=None):
+             trace=None, context_limit=DEFAULT_CONTEXT_LIMIT, max_model_calls=32, file_operations=None,
+             finish_on_write=False):
+    instructions += ("\nReturn exactly one JSON step per response, then stop. "
+                     "Wait for the actual result of any action before deciding the next step.")
     draft = None
     declared_activity = None
     operations = [op for op in FILE_OPERATIONS if file_operations is None or op in file_operations] if file_access != "none" else []
@@ -362,6 +397,10 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
         instructions += "\nYou have no tools."
     if file_access != "none":
         instructions += "\n" + _FILE_INSTRUCTIONS + f" Current file access: {file_access}."
+        if finish_on_write:
+            instructions += ("\nFor a create or edit that completes your entire assignment, put a brief "
+                             "conditional completion summary in text. The runner will return it only if the write succeeds. "
+                             "Leave text empty if you still need to take another step.")
         if any(operation in operations for operation in ("read_range", "search", "patch")):
             instructions += "\n" + _PRECISE_FILE_INSTRUCTIONS
     if terminal_access:
@@ -397,6 +436,7 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
                 or (step["status"] not in operations and not step["text"].strip())):
             raise ArvexError("The model returned an invalid chat step.")
         operation = step["status"]
+        write_summary = step["text"].strip() if finish_on_write and operation in ("create", "edit") else ""
         if activity and operation != "set_activity":
             if declared_activity and operation in ("continue", *FILE_OPERATIONS, "execute", "mcp", "load_skill", "find_tools", "describe_tool", "read_artifact"):
                 activity(declared_activity)
@@ -413,7 +453,7 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
             draft = None
         elif operation == "continue":
             draft = step["text"]
-        elif index + 1 < limit:
+        elif index + 1 < limit or write_summary:
             path, content = step["path"], step["content"]
             if record:
                 record("assistant", {"operation": operation, "path": path, "content": content})
@@ -459,6 +499,13 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
                 artifact, rendered = trace.artifact(operation, result)
             else:
                 rendered = json.dumps(result, ensure_ascii=False)
+            if write_summary:
+                if "error" not in result:
+                    if record:
+                        record("assistant", write_summary)
+                    return write_summary
+                if index + 1 == limit:
+                    raise ArvexError(result["error"])
             if len(rendered) > 6000 and artifact and operation != "load_skill":
                 rendered = json.dumps({"artifact": artifact, "operation": operation,
                                        "preview": rendered[:4000], "original_characters": len(rendered),
@@ -478,6 +525,8 @@ def create_agent(name: str, directory: str | Path | None = None, *,
                  approval_mode: str = "ask", internet_access: bool = False) -> Agent:
     """Create an agent in agents/NAME under the current or given project."""
     validate_name(name)
+    if name == "skills":
+        raise ArvexError("The name skills is reserved for project skills.")
     validate_file_access(file_access)
     validate_approval_mode(approval_mode)
     if type(internet_access) is not bool:
