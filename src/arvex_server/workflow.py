@@ -68,6 +68,10 @@ class WorkflowStore:
                 CREATE TABLE IF NOT EXISTS task_requests (
                     request_id TEXT PRIMARY KEY, signature TEXT NOT NULL, task_id TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS turn_effects (
+                    message_id TEXT PRIMARY KEY, signature TEXT NOT NULL,
+                    operation TEXT NOT NULL, status TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS tool_artifacts (
                     id TEXT PRIMARY KEY, run_id TEXT NOT NULL, worker TEXT NOT NULL,
                     created REAL NOT NULL, operation TEXT NOT NULL, content TEXT NOT NULL,

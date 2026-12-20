@@ -19,6 +19,7 @@ from .attachments import claude_images
 from .provider import NoRedirect, STEP_SCHEMA, _json_response
 from .settings import ArvexError
 from .execution import usage_counts
+from .structured import parse_json, validate_step
 
 
 DEFAULT_MODEL = "claude-haiku-5-5"
@@ -274,9 +275,7 @@ class ClaudeProvider:
                 raise ArvexError("Claude declined the request.")
             if data["stop_reason"] != "end_turn":
                 raise ArvexError("Claude did not complete its response.")
-            result = json.loads("".join(block["text"] for block in data["content"] if block["type"] == "text"))
-            if isinstance(result, dict) and isinstance(result.get("status"), str):
-                result["status"] = result["status"].lower()
-            return result
-        except (KeyError, TypeError, ValueError):
+            result = parse_json("".join(block["text"] for block in data["content"] if block["type"] == "text"))
+            return validate_step(result, schema, claude=True)
+        except (KeyError, TypeError, ValueError, RecursionError):
             raise ArvexError("Claude returned an invalid response.") from None

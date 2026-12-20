@@ -19,6 +19,19 @@ class MemoryTests(unittest.TestCase):
         with self.agent._connect() as db, db:
             db.executemany("INSERT INTO turns(message, answer) VALUES (?, ?)", turns)
 
+    def test_invalid_structured_recap_falls_back_to_saved_history(self):
+        self.seed_transcript([("Preserve this history", "Original answer")] * 11)
+        provider = Mock()
+        provider.step.side_effect = [
+            {"status": "final", "text": "INVALID RECAP", "unexpected": True},
+            {"status": "final", "text": "Done"},
+        ]
+        with patch.object(type(self.agent), "_provider", return_value=provider):
+            self.assertEqual(self.agent.chat("Continue"), "Done")
+        context = provider.step.call_args.args[1][0]["content"]
+        self.assertNotIn("INVALID RECAP", context)
+        self.assertIn("Preserve this history", context)
+
     def test_legacy_history_supports_keyword_and_fuzzy_recall_without_losing_turns(self):
         turns = [("ornithology", "The research reference number is BLUE-47.")]
         turns.extend((f"Unrelated note {index}", "Acknowledged.") for index in range(12))

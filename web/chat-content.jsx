@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { FileText } from "lucide-react";
+import { Download, FileText, X } from "lucide-react";
 
 const imageTypes = new Map([["png", "image/png"], ["jpg", "image/jpeg"], ["jpeg", "image/jpeg"], ["webp", "image/webp"]]);
 const imageFormats = new Set(imageTypes.values());
@@ -30,6 +30,7 @@ export async function readAttachments(files, existing) {
 
 export function ChatAttachment({ item, path, api }) {
   const root = useRef(null);
+  const viewer = useRef(null);
   const [data, setData] = useState(item.data);
   const [error, setError] = useState("");
   const [loadImage, setLoadImage] = useState(false);
@@ -37,6 +38,7 @@ export function ChatAttachment({ item, path, api }) {
   const url = path + "/attachments/" + encodeURIComponent(item.id || "");
   useEffect(() => {
     if (!image || item.data) return;
+    if (!("IntersectionObserver" in window)) { setLoadImage(true); return; }
     const observer = new IntersectionObserver(([entry]) => {
       if (entry.isIntersecting) { setLoadImage(true); observer.disconnect(); }
     }, { rootMargin: "200px" });
@@ -54,7 +56,7 @@ export function ChatAttachment({ item, path, api }) {
   }, [loadImage, api, url]);
   async function download() {
     try {
-      const file = item.data !== undefined ? item : await api(url);
+      const file = data !== undefined ? { ...item, data } : await api(url);
       const link = document.createElement("a");
       link.href = dataUrl(file);
       link.download = file.name;
@@ -62,8 +64,19 @@ export function ChatAttachment({ item, path, api }) {
     } catch (failure) { setError(failure.message); }
   }
   return image ? <figure ref={root} className="chat-image">
-    {data && <img src={dataUrl({ ...item, data })} alt={item.name} onError={() => setError("Image preview unavailable.")} />}
-    <figcaption>{item.name}</figcaption>{error && <span className="error" role="alert">{error}</span>}
+    {data ? <button type="button" className="chat-image-button" aria-label={`View ${item.name}`} onClick={() => viewer.current?.showModal()}>
+      <img src={dataUrl({ ...item, data })} alt={item.name} onError={() => setError("Image preview unavailable.")} />
+    </button> : !error && <span className="field-note" role="status">Loading {item.name}…</span>}
+    <figcaption><span>{item.name}</span><button type="button" className="quiet-button" onClick={download} aria-label={`Download ${item.name}`}>
+      <Download size={13} />Download</button></figcaption>{error && <span className="error" role="alert">{error}</span>}
+    <dialog ref={viewer} className="image-viewer" aria-label={`Image preview: ${item.name}`}
+            onClick={(event) => { if (event.target === event.currentTarget) viewer.current.close(); }}>
+      <div className="image-viewer-body"><header><strong>{item.name}</strong>
+        <button type="button" className="icon-button" aria-label="Close image preview" onClick={() => viewer.current.close()}><X size={18} /></button></header>
+        {data && <img src={dataUrl({ ...item, data })} alt={item.name} />}
+        <button type="button" className="quiet-button" onClick={download}><Download size={14} />Download image</button>
+      </div>
+    </dialog>
   </figure> : <div className="chat-file">
     <button type="button" className="quiet-button" onClick={download} title="Download attachment"><FileText size={14} />{item.name}</button>
     {error && <span className="error" role="alert">{error}</span>}

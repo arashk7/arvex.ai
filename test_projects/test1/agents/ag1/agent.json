@@ -1,0 +1,16 @@
+{
+  "model": "gpt-4.1-mini",
+  "model_source": "shared",
+  "active_channel": "terminal",
+  "file_access": "write",
+  "approval_mode": "ask",
+  "internet_access": false,
+  "planning_enabled": false,
+  "subagents_enabled": true,
+  "subagent_access": "read",
+  "max_subagents": 3,
+  "model_tier": "balanced",
+  "skills": [
+    "project/test_skill.md"
+  ]
+}

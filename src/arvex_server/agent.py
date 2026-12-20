@@ -18,9 +18,13 @@ from .execution import ContextBuilder, DEFAULT_CONTEXT_LIMIT, ExecutionTrace, Su
 from .models import MODEL_TIERS, selected_model
 from .workflow import ACTIVITIES, AgentActivity, operation_activity
 from .provider import DemoProvider, FILE_STEP_SCHEMA, OpenAIProvider, STEP_SCHEMA
+from .structured import validate_step
+from .turn_safety import TurnSafety
 from .attachments import attachment_message, attachment_table, load_attachments, save_attachments, Attachment
+from .attachments import output_image_table, decode_output_image, save_output_images
 from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json, write_text
 from .tools.file_manager import FILE_OPERATIONS, validate_file_access
+from arvex_clt.tools.file_manager import SHOW_IMAGE
 from .tools.mcp_client import ToolConnections
 from .tools.plugins import connected_tools
 
@@ -156,6 +160,14 @@ class Agent:
                 for index, (turn_id, _, _) in enumerate(turns):
                     if turn_id in by_turn:
                         messages[index * 2]["attachments"] = by_turn[turn_id]
+            if include_attachments and output_image_table(db):
+                by_turn = {}
+                for image_id, turn_id, name, media_type in db.execute(
+                        "SELECT id, turn_id, name, media_type FROM chat_output_images ORDER BY rowid"):
+                    by_turn.setdefault(turn_id, []).append({"id": image_id, "name": name, "media_type": media_type})
+                for index, (turn_id, _, _) in enumerate(turns):
+                    if turn_id in by_turn:
+                        messages[index * 2 + 1]["attachments"] = by_turn[turn_id]
         return messages
 
     def chat_attachment(self, attachment_id):
@@ -164,7 +176,20 @@ class Agent:
                 row = db.execute("SELECT name, media_type, data FROM chat_attachments WHERE id = ?", (attachment_id,)).fetchone()
                 if row is not None:
                     return Attachment(*row)
+            if output_image_table(db):
+                row = db.execute("SELECT name, media_type, data FROM chat_output_images WHERE id = ?", (attachment_id,)).fetchone()
+                if row is not None:
+                    return Attachment(*row)
         return None
+
+    def output_images(self, message_id):
+        with self._connect() as db:
+            if not output_image_table(db) or not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'message_receipts'").fetchone():
+                return []
+            return [{"id": row[0], "name": row[1], "media_type": row[2]} for row in db.execute(
+                "SELECT images.id, name, media_type FROM chat_output_images AS images "
+                "JOIN message_receipts AS receipts ON receipts.turn_id = images.turn_id "
+                "WHERE receipts.message_id = ? ORDER BY images.rowid", (message_id,))]
 
     def clear_history(self) -> int:
         """Delete chat messages while preserving searchable memory and the recap."""
@@ -221,6 +246,9 @@ class Agent:
                     if receipt[0] != message or load_attachments(db, receipt[2]) != attachments:
                         raise ArvexError("The message ID is already bound to another message.")
                     return receipt[1]
+            safety = TurnSafety(self, files, message_id, message, attachments) if not demo else None
+            if safety:
+                files.turn_check = safety.check
             current = load_agent(self.name, self.project)
             provider = current._provider(demo)
             settings = read_json(current.path / "agent.json")
@@ -257,6 +285,7 @@ class Agent:
             elif access != "none" or terminal_access:
                 if files.plugins.tools.sandbox_policy().enabled:
                     instructions += ("\nLocal tools run in an isolated project copy. Private agent state is unavailable. "
+                                     "Commands and file changes in this copy need no per-operation approval within your enabled tool permissions. "
                                      "Use relative paths and create scratch/ for experiments. Changes remain in the copy "
                                      "until the local user reviews and applies them; do not claim original files changed.")
                 else:
@@ -265,6 +294,13 @@ class Agent:
             from .skills import load_skill, skill_catalog
 
             from .delegation import WorkSession
+            output_images = []
+            def show_image(value):
+                if len(output_images) >= 3:
+                    raise ArvexError("Show up to three images per chat reply.")
+                item = decode_output_image(value)
+                output_images.append(item)
+                return {"name": item.name, "media_type": item.media_type, "shown_in_chat": True}
             orchestrate = not demo and (settings.get("planning_enabled", False) or settings.get("subagents_enabled", True))
             confirm = getattr(files, "confirm", None)
             with WorkSession(current, files, confirm=confirm, remote=remote) if orchestrate else nullcontext(None) as workflow:
@@ -277,15 +313,26 @@ class Agent:
                                   trace=trace,
                                   context_limit=settings.get("context_limit", DEFAULT_CONTEXT_LIMIT),
                                   max_model_calls=settings.get("max_model_calls", 32),
+                                  check=safety.check if safety else None,
+                                  before_action=safety.before_action if safety else None,
+                                  show_image=show_image if not demo and not remote else None,
                                   file_operations=getattr(files, "file_operations", None))
+            if safety:
+                safety.check()
             if not remote and not demo:
                 files.checkpoint()
+            if safety:
+                safety.check()
             turn = db.execute("INSERT INTO turns(id, message, answer) VALUES (?, ?, ?)",
                               (next_turn_id(db), message, answer))
             if message_id is not None:
                 db.execute("INSERT INTO message_receipts VALUES (?, ?)", (message_id, turn.lastrowid))
             if attachments:
                 save_attachments(db, turn.lastrowid, attachments)
+            if output_images:
+                save_output_images(db, turn.lastrowid, output_images)
+        if safety:
+            safety.complete()
         return answer
 
     def _file_access(self):
@@ -340,7 +387,7 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
              skill_loader=None, mcp_tools=None, workflow=None, model_selector=None,
              check=None, receive=None, send_parent=None, step_limit=None, record=None, activity=None,
              trace=None, context_limit=DEFAULT_CONTEXT_LIMIT, max_model_calls=32, file_operations=None,
-             finish_on_write=False):
+             finish_on_write=False, before_action=None, show_image=None):
     instructions += ("\nReturn exactly one JSON step per response, then stop. "
                      "Wait for the actual result of any action before deciding the next step.")
     draft = None
@@ -348,6 +395,13 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
     operations = [op for op in FILE_OPERATIONS if file_operations is None or op in file_operations] if file_access != "none" else []
     if terminal_access:
         operations.append("execute")
+    if show_image is not None and file_access != "none":
+        operations.append(SHOW_IMAGE)
+        instructions += ("\nTo display an image in the GUI chat, use status 'show_image' with its file path in path and empty content. "
+                         "PNG, JPEG, and WebP files up to 2 MiB are supported, at most three per reply. "
+                         "Use this for plots, screenshots, and other images you create or the user requests. "
+                         "The image is read from your current project or sandbox and saved with your final chat reply. "
+                         "Do not paste image bytes or base64 into text. Finish with a brief description of the images.")
     if skill_loader is not None:
         operations.append("load_skill")
     if send_parent:
@@ -386,7 +440,6 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
     schema = STEP_SCHEMA if not operations else {
         **FILE_STEP_SCHEMA, "properties": {**FILE_STEP_SCHEMA["properties"],
         "status": {"type": "string", "enum": ["continue", "final", *operations]}}}
-    statuses = schema["properties"]["status"]["enum"]
     if type(max_model_calls) is not int or not 1 <= max_model_calls <= 32:
         raise ArvexError("max_model_calls must be between 1 and 32.")
     limit = min(max_model_calls, step_limit or (32 if workflow else _FILE_TURN_LIMIT if has_tools else _TURN_LIMIT))
@@ -429,9 +482,8 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
         # Accept the previous two-field final/draft shape from Python provider adapters.
         if isinstance(step, dict) and operations and set(step) == {"status", "text"} and step["status"] in ("final", "continue"):
             step = {**step, "path": "", "content": ""}
-        if (not isinstance(step, dict) or set(step) != set(schema["required"])
-                or any(not isinstance(value, str) for value in step.values())
-                or step["status"] not in statuses or len(step["text"]) > _MESSAGE_LIMIT
+        step = validate_step(step, schema)
+        if (len(step["text"]) > _MESSAGE_LIMIT
                 or len(step.get("content", "")) > _MESSAGE_LIMIT or len(step.get("path", "")) > 4096
                 or (step["status"] not in operations and not step["text"].strip())):
             raise ArvexError("The model returned an invalid chat step.")
@@ -455,6 +507,10 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
             draft = step["text"]
         elif index + 1 < limit or write_summary:
             path, content = step["path"], step["content"]
+            if check:
+                check()
+            if before_action:
+                before_action(operation, path, content)
             if record:
                 record("assistant", {"operation": operation, "path": path, "content": content})
             try:
@@ -474,6 +530,8 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
                                          if all(word in (name + " " + description).casefold() for word in words)][:10]}
                 elif operation == "describe_tool":
                     result = {"result": files.describe_mcp(path)}
+                elif operation == SHOW_IMAGE:
+                    result = {"result": show_image(files.execute(operation, path, content))}
                 elif operation == "read_artifact":
                     result = {"result": trace.read(path, content)}
                 elif operation == "send_parent":

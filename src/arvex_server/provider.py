@@ -7,28 +7,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .settings import ArvexError
 from .execution import usage_counts
-from .tools.file_manager import FILE_OPERATIONS
-
-
-STEP_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "status": {"type": "string", "enum": ["continue", "final"]},
-        "text": {"type": "string"},
-    },
-    "required": ["status", "text"],
-    "additionalProperties": False,
-}
-FILE_STEP_SCHEMA = {
-    **STEP_SCHEMA,
-    "properties": {
-        **STEP_SCHEMA["properties"],
-        "status": {"type": "string", "enum": ["continue", "final", *FILE_OPERATIONS]},
-        "path": {"type": "string"},
-        "content": {"type": "string"},
-    },
-    "required": ["status", "text", "path", "content"],
-}
+from .structured import FILE_STEP_SCHEMA, STEP_SCHEMA, parse_json, validate_step
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -98,8 +77,8 @@ class OpenAIProvider:
                 raise ArvexError("The model declined the request.")
             if self._chatgpt and message.get("phase") == "commentary":
                 return _commentary_step(parts, schema)
-            return json.loads(_message_text(parts))
-        except (KeyError, TypeError, ValueError):
+            return validate_step(parse_json(_message_text(parts)), schema)
+        except (KeyError, TypeError, ValueError, RecursionError):
             raise ArvexError("The model returned an invalid response.") from None
 
 
@@ -108,16 +87,12 @@ def _message_text(parts):
 
 
 def _commentary_step(parts, schema):
-    # Commentary can be a progress update or a structured step with trailing prose.
+    # Progress prose is not an action. Only a complete, schema-valid JSON
+    # message can drive the turn; never execute a JSON prefix of other text.
     try:
-        step, _ = json.JSONDecoder().raw_decode(_message_text(parts).lstrip())
-    except ValueError:
+        return validate_step(parse_json(_message_text(parts)), schema)
+    except (ArvexError, ValueError, RecursionError):
         return None
-    if (isinstance(step, dict) and step.keys() == schema["properties"].keys()
-            and all(isinstance(value, str) for value in step.values())
-            and step["status"] in schema["properties"]["status"]["enum"]):
-        return step
-    return None
 
 
 def _is_chatgpt_step_message(message, schema):
@@ -132,8 +107,8 @@ def _json_response(response):
     if len(raw) > 1_000_000:
         raise ArvexError("The model response was too large.")
     try:
-        return json.loads(raw)
-    except ValueError:
+        return parse_json(raw)
+    except (ValueError, RecursionError):
         raise ArvexError("The model returned an invalid response.") from None
 
 
@@ -152,7 +127,7 @@ def _completed_stream(response, schema=STEP_SCHEMA):
             body = b"\n".join(fields)
             fields.clear()
             try:
-                event = json.loads(body)
+                event = parse_json(body)
                 kind = event["type"]
                 if kind == "response.completed":
                     return event["response"]
@@ -178,7 +153,7 @@ def _completed_stream(response, schema=STEP_SCHEMA):
                     raise ArvexError("The ChatGPT model request failed.")
                 if kind == "response.incomplete":
                     raise ArvexError("The ChatGPT model did not complete its response.")
-            except (AttributeError, KeyError, TypeError, ValueError):
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
                 raise ArvexError("The ChatGPT stream contained an invalid event.") from None
     raise ArvexError("The ChatGPT stream ended before the response completed.")
 

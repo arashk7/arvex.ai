@@ -30,6 +30,8 @@ class ChatGPTStreamTests(unittest.TestCase):
 
     def test_multiple_assistant_messages_return_only_the_first_step(self):
         first = {"status": "execute", "text": "", "path": ".", "content": "python3 sample.py"}
+        schema = {**FILE_STEP_SCHEMA, "properties": {**FILE_STEP_SCHEMA["properties"],
+                  "status": {"type": "string", "enum": ["execute", "final"]}}}
         later = {"status": "final", "text": "The command worked.", "path": "", "content": ""}
         text = json.dumps(first)
         event = {"type": "response.completed", "response": {"status": "completed", "usage": {"output_tokens": 30}, "output": [
@@ -42,7 +44,7 @@ class ChatGPTStreamTests(unittest.TestCase):
         with patch("arvex_server.provider.build_opener") as opener:
             opener.return_value.open.return_value = response
             provider = OpenAIProvider("fixture-model", "fixture-token", chatgpt=True)
-            self.assertEqual(provider.step("", [{"role": "user", "content": "Run it."}], None, schema=FILE_STEP_SCHEMA), first)
+            self.assertEqual(provider.step("", [{"role": "user", "content": "Run it."}], None, schema=schema), first)
         self.assertEqual(provider.last_usage, {"output_tokens": 30})
 
     def test_stream_returns_the_first_completed_step_before_followup_output(self):
@@ -54,18 +56,22 @@ class ChatGPTStreamTests(unittest.TestCase):
         self.assertEqual(_completed_stream(stream), {"status": "completed", "output": [first]})
         self.assertIn(b"response.completed", stream.read())
 
-    def test_chatgpt_commentary_can_append_prose_to_a_structured_action(self):
+    def test_chatgpt_commentary_accepts_only_complete_structured_json(self):
         action = {"status": "list", "path": ".", "content": "", "text": ""}
-        message = {"type": "message", "role": "assistant", "status": "completed", "phase": "commentary",
-                   "content": [{"type": "output_text", "text": json.dumps(action) + "\nI will inspect the project."}]}
-        events = [{"type": "response.output_item.done", "item": message},
-                  {"type": "response.output_item.added", "item": {"type": "reasoning"}}]
-        stream = io.BytesIO("".join("data: " + json.dumps(event) + "\n\n" for event in events).encode())
-        with patch("arvex_server.provider.build_opener") as opener:
-            opener.return_value.open.return_value = stream
-            provider = OpenAIProvider("fixture-model", "fixture-token", chatgpt=True)
-            self.assertEqual(provider.step("", [{"role": "user", "content": "Inspect the project."}],
-                                           None, schema=FILE_STEP_SCHEMA), action)
+        for suffix in ("", "\nI will inspect the project."):
+            with self.subTest(suffix=suffix), patch("arvex_server.provider.build_opener") as opener:
+                message = {"type": "message", "role": "assistant", "status": "completed", "phase": "commentary",
+                           "content": [{"type": "output_text", "text": json.dumps(action) + suffix}]}
+                events = [{"type": "response.output_item.done", "item": message},
+                          {"type": "response.output_item.added", "item": {"type": "reasoning"}}]
+                opener.return_value.open.return_value = io.BytesIO(
+                    "".join("data: " + json.dumps(event) + "\n\n" for event in events).encode())
+                provider = OpenAIProvider("fixture-model", "fixture-token", chatgpt=True)
+                if suffix:
+                    with self.assertRaises(ArvexError):
+                        provider.step("", [], None, schema=FILE_STEP_SCHEMA)
+                else:
+                    self.assertEqual(provider.step("", [], None, schema=FILE_STEP_SCHEMA), action)
 
     def test_chatgpt_skips_prose_commentary_before_a_structured_action(self):
         action = {"status": "list", "path": ".", "content": "", "text": ""}

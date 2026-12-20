@@ -19,18 +19,24 @@ class ToolExecutor:
         self.manager = SandboxManager(self.permissions, client=client, backend=backend)
 
     def execute(self, operation, path, content="", *, file_access="write", terminal_access=True,
-                approval_mode="ask", scope=None):
+                approval_mode="ask", scope=None, check=None):
         """Structured API. The legacy adapters unwrap result or raise ArvexError."""
         started = time.monotonic()
         with self.manager.lock:
             try:
+                if check is not None:
+                    check()
                 request = self.permissions.authorize(operation, path, content, file_access=file_access,
                                                      terminal_access=terminal_access, approval_mode=approval_mode, scope=scope)
+                if check is not None:
+                    check()
                 levels = ("none", "read", "write")
                 access = levels[min(levels.index(self.config.file_access), levels.index(file_access))]
                 signature = sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
                 self.manager.log("authorized", operation=operation, request_sha256=signature)
                 self.manager.ensure(access, command=operation == "execute")
+                if check is not None:
+                    check()
                 result = self.manager.backend.execute(request)
                 if operation in ("execute", "create", "edit", "delete", "mkdir", "patch") and access == "write":
                     self.manager.dirty = True

@@ -163,7 +163,14 @@ button, input, textarea, select { transition: background-color 140ms, border-col
 .chat-attachments { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px; margin-top: 8px; }
 .chat-image { min-width: 0; max-width: 100%; margin: 0; }
 .chat-image img { display: block; max-width: 100%; max-height: 300px; object-fit: contain; border-radius: 8px; background: var(--paper); }
-.chat-image figcaption { margin-top: 4px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.chat-image-button { display: block; max-width: 100%; padding: 0; border: 0; border-radius: 8px; background: transparent; cursor: zoom-in; }
+.chat-image figcaption { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 4px; font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.image-viewer { width: min(96vw, 1100px); max-width: 96vw; max-height: 94dvh; padding: 0; border: 1px solid var(--line); border-radius: 12px; color: var(--ink); background: var(--paper); }
+.image-viewer::backdrop { background: #101525bb; }
+.image-viewer-body { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
+.image-viewer header { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; }
+.image-viewer header strong { min-width: 0; }
+.chat-image .image-viewer img { max-height: 76dvh; width: 100%; object-fit: contain; }
 .chat-file { min-width: 0; overflow-wrap: anywhere; }
 .chat-file > button { border: 1px solid var(--control-border); border-radius: 6px; padding: 4px 8px; }
 .composer-tools { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 7px; }

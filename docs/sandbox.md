@@ -45,12 +45,13 @@ and server-supplied settings are not consulted. Policy files must be owned
 by the local user, regular files with one hard link, and not writable by
 other users. Symlinks and malformed or unknown settings fail closed.
 
-No images are pulled, project Dockerfiles built, or dependencies installed by
-an agent. Startup resolves the configured local image to its immutable image
+Sandbox startup never pulls images, builds project Dockerfiles, or installs
+dependencies on the host. Startup resolves the configured local image to its immutable image
 ID, overrides its entrypoint, disables health checks, and refuses image-defined
 volumes. Use a digest-pinned image when provisioning reproducible deployments.
 Build language runtimes and test dependencies into a trusted image ahead of
-time; runtime network access is off by default.
+time, or let the agent install temporary dependencies into writable sandbox
+directories when network access is permitted. Runtime networking is off by default.
 
 ## Architecture and reuse
 
@@ -75,7 +76,7 @@ server installation, Docker Python SDK, MCP runtime, or additional dependency:
 | Component | Responsibility |
 | --- | --- |
 | `ToolRouter` | Fixed routing for project operations and explicitly registered server internet services. A model cannot choose an execution location. |
-| `PermissionManager` | Intersect local sandbox policy, agent/client permissions and delegated scope; validate paths and request local approvals before any backend execution. |
+| `PermissionManager` | Intersect local sandbox policy, agent/client permissions and delegated scope; validate paths and preserve separate network and host-application approvals. |
 | `SandboxManager` | Lazily prepare a filtered project copy, start and monitor the backend, serialize access, save review checkpoints, enforce session lifetime, and clean up resources. |
 | `ToolExecutor` | Return `{ok, result/error, sandbox_id}`; legacy adapters unwrap results and preserve their existing API shapes. |
 | `SandboxBackend` | A Python protocol for `start`, `execute`, `status`, and `terminate`. `register_backend(name, factory)` installs a trusted implementation without loading code from configuration or a server request. |
@@ -85,6 +86,22 @@ HTTP manifest, bounded request validation, turn/call IDs, result replay checks,
 and narrower client/agent permission intersection remain in place. Delegated
 file requests use the same local authorization and sandbox, with their existing
 hard scope restrictions. Subagents still cannot execute commands or MCP tools.
+
+Enabling the sandbox grants autonomous work in its disposable project copy.
+Commands, scripts, tests, and file creation, edits, and deletion run without
+per-operation approval, including in `ask` mode and without an approval callback.
+Permitted subagent writes in the sandbox also need no task approval. This does
+not expand file access limits, enable disabled tools, or widen delegated scopes.
+Network access is approved once per sandbox session, and applying saved changes
+to the original project still requires local review and approval. Host tools and
+external MCP services retain their separate approval rules.
+
+Local workbench agents can display PNG, JPEG, and WebP output using
+`show_image` with the image's workspace path. The image is copied into the
+assistant's chat reply before sandbox cleanup, so charts and screenshots remain
+viewable and downloadable even after the container closes. Replies support up
+to three images of at most 2 MiB each. Displaying an image uses the existing
+file permissions and does not apply the file to the original project.
 
 The worker reuses the existing descriptor-based `FileManager`,
 `ScopedFileManager`, approval types, command classification and terminal output
@@ -165,7 +182,7 @@ which defaults to `false`):
 | `workspace_mb` | 16–4096 MiB tmpfs limit for a writable copy; must be below `memory_mb`. `/tmp` has a separate 32 MiB noexec tmpfs, charged to the same container memory budget. |
 | `project_mb` | 1–1024 MiB maximum copied source data; must not exceed `workspace_mb`. |
 | `max_files` | 1–10000 copied filesystem entries, including directories. |
-| `approval_mode` | Local `ask`/`always` cap. A server may require more approval, but cannot turn local `ask` into `always`. Deletion and potentially hazardous commands always require approval. |
+| `approval_mode` | Legacy `ask`/`always` field, accepted for compatibility. Neither value adds per-action prompts inside the sandbox. Network enablement and applying changes to the host always require separate approval. |
 
 Paths must be relative, with no traversal, NUL or backslashes. Copying walks
 directory descriptors and refuses link swaps. Symlinks, multiply linked files,
@@ -312,7 +329,7 @@ ARVEX_SANDBOX_DOCKER_TESTS=1 python -m unittest discover -s tests -p test_sandbo
 ```
 
 The default tests cover authorization, traversal, link races, secret exclusion,
-local approval despite server `always`, scope restrictions, HTTP client routing,
+autonomous sandbox work in both approval modes, separate network and host-application approvals, scope restrictions, HTTP client routing,
 replay, MCP placement/revocation, resource flag validation, failure cleanup and
 review conflicts. They use a clearly marked backend fixture for orchestration
 and exercise the actual worker bootstrap separately. The opt-in runtime test

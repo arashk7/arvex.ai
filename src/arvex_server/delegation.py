@@ -129,14 +129,21 @@ class ScopedTools:
         original = read_json(self.template.path / "agent.json")
         access = _levels(self.access, parent.get("file_access", "none"), original.get("file_access", "none"),
                          parent.get("subagent_access", "read"))
+        def revalidate():
+            current = self.check()
+            self.template.check_identity()
+            source = read_json(self.template.path / "agent.json")
+            if access != _levels(self.access, current.get("file_access", "none"), source.get("file_access", "none"),
+                                 current.get("subagent_access", "read")):
+                raise ArvexError("Subagent file permissions changed while the operation was pending.")
         if self.session.remote:
             return self.session.files.execute_scoped(operation, path, content, {"paths": self.scope, "access": access}, cancelled=self.cancelled)
         if self.session.files is not None and self.session.files.plugins.tools.sandbox_policy().enabled:
-            return self.session.files.execute_scoped(operation, path, content, {"paths": self.scope, "access": access})
+            return self.session.files.execute_scoped(operation, path, content, {"paths": self.scope, "access": access}, check=revalidate)
         approved = self.write_granted or parent.get("approval_mode", "ask") == "always"
         return ScopedFileManager(self.session.agent.project, access, scope=self.scope,
                                  config_dir=self.session.agent.config_dir,
-                                 approval_mode="always" if approved else "ask").execute(operation, path, content)
+                                 approval_mode="always" if approved else "ask", check=revalidate).execute(operation, path, content)
 
     def send(self, content):
         self.check()
@@ -438,7 +445,9 @@ class WorkSession:
         if self.spawn_count >= 8:
             raise ArvexError("This turn reached its spawn limit.")
         write_granted = False
-        if access == "write" and not self.remote and current.get("approval_mode", "ask") != "always":
+        sandboxed = (not self.remote and self.files is not None
+                     and self.files.plugins.tools.sandbox_policy().enabled)
+        if access == "write" and not self.remote and not sandboxed and current.get("approval_mode", "ask") != "always":
             request = ApprovalRequest("delegate_write", self.agent.project, json.dumps(scope),
                                       f"Allow {template.name}'s subagent ({tier}) to write only these paths for this task: {task[:400]}?")
             if self.confirm is None or self.confirm(request) is not True:

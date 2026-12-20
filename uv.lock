@@ -53,8 +53,10 @@ dependencies = [
     { name = "arvex-clt" },
     { name = "fastapi" },
     { name = "filelock" },
+    { name = "jsonschema" },
     { name = "mcp" },
     { name = "pyjwt", extra = ["crypto"] },
+    { name = "referencing" },
     { name = "sqlite-vec" },
     { name = "uvicorn" },
 ]
@@ -71,8 +73,10 @@ requires-dist = [
     { name = "claude-agent-sdk", marker = "extra == 'claude-account'", specifier = ">=0.2.191,<0.3" },
     { name = "fastapi", specifier = ">=0.115,<1" },
     { name = "filelock", specifier = ">=3.16,<5" },
+    { name = "jsonschema", specifier = ">=4.26,<5" },
     { name = "mcp", specifier = ">=2,<3" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10.1,<3" },
+    { name = "referencing", specifier = ">=0.37,<1" },
     { name = "sqlite-vec", specifier = ">=0.1.9,<0.2" },
     { name = "uvicorn", specifier = ">=0.30,<1" },
 ]

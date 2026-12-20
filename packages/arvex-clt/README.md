@@ -75,19 +75,20 @@ Potentially hazardous commands always show a warning and require confirmation.
 Only simple literal shell builtins are classified as known safe; arbitrary
 programs, project scripts, substitutions, and redirections require review.
 
-`--approval-mode always` skips file and known safe command prompts only when the
+For host execution, `--approval-mode always` skips file and known safe command prompts only when the
 server agent also uses `approval_mode=always`. It never skips hazardous command
 verification or enables a tool disabled by either side.
 
 Python applications must provide `confirm_tool_access=callback` to `Client()`,
 `initialize()`, or `Client.from_directory()` to approve protected operations.
 The callback receives an `ApprovalRequest` and must return exactly `True` for
-one action. Without it, writes, outside access, and commands fail closed in the
-default `ask` mode. Interactive applications can pass
+one action. Without it, host writes, outside access, and commands fail closed in
+the default `ask` mode. Sandbox operations need no per-action callback. Interactive applications can pass
 `arvex_clt.tools.permissions.console_approval`.
 
 Agents can plan and delegate tasks in parallel. Delegated file requests still
-execute here, with the client's own permission limits and approval prompts.
+execute here, with the client's own permission limits. Host writes retain
+approval prompts; sandbox writes run autonomously within their grants.
 Each child request carries specific file or directory grants; this client
 enforces them locally and refuses delegated shell commands, hidden paths,
 known credential/key files, links, and private configuration. No MCP support
@@ -107,9 +108,12 @@ arvex-clt sandbox diff SESSION_ID
 arvex-clt sandbox apply SESSION_ID
 ```
 
-This writes machine-local `.arvexclient/sandbox.json`. Local policy caps every
-server request; a remote `always` setting cannot bypass local approval or
-enable disabled tools. Each agent's Configuration **Internet access** switch
+This writes machine-local `.arvexclient/sandbox.json`. Inside the isolated copy,
+commands, tests, and file creation, edits, and deletion run without per-operation
+approval, even in `ask` mode and without an approval callback. Local file access
+limits, enabled tools, subagent scopes, and resource limits still cap every
+request. Host operations keep their existing approval rules.
+Each agent's Configuration **Internet access** switch
 (also `arvex config NAME --internet` / `--no-internet`) requests connectivity;
 this client's `network: none` limit still forces its sandbox offline. To permit
 an enabled agent to request sandbox internet, set local `network: bridge`;

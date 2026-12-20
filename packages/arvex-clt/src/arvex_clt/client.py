@@ -210,9 +210,18 @@ class Client:
             else:
                 try:
                     mode = "ask" if manifest["approval_mode"] == "ask" else signature[3]
+                    local_policy = (self.file_access, self.terminal_access, self.tools.files.access,
+                                    self.tools.terminal_access, self.tools.approval_mode, self.tools.sandbox_policy())
+                    def revalidate():
+                        current = self.agent_tools(agent)
+                        keys = ("file_access", "terminal_access", "approval_mode", "internet_access", "tools")
+                        if (any(current.get(key) != manifest.get(key) for key in keys)
+                                or local_policy != (self.file_access, self.terminal_access, self.tools.files.access,
+                                                    self.tools.terminal_access, self.tools.approval_mode, self.tools.sandbox_policy())):
+                            raise ClientError("Tool permissions changed while the operation was pending.")
                     result = {"call_id": call["id"], "result": self.tools.execute(
                         *signature[:3], approval_mode=mode, scope=scope,
-                        internet_access=manifest.get("internet_access", False) and signature[5])}
+                        internet_access=manifest.get("internet_access", False) and signature[5], check=revalidate)}
                 except (ArvexError, OSError, UnicodeError) as error:
                     result = {"call_id": call["id"], "error": str(error)[:12_000]}
                 results[call["id"]] = (signature, result)

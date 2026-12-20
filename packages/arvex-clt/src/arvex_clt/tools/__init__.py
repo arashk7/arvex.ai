@@ -53,14 +53,16 @@ class LocalTools:
                 raise ArvexError("Cannot securely prepare local sandbox state; tool execution was refused.") from error
         return self.sandbox if config.enabled else None
 
-    def execute(self, operation, path, content="", *, approval_mode=None, scope=None, internet_access=None):
+    def execute(self, operation, path, content="", *, approval_mode=None, scope=None, internet_access=None, check=None):
         with self.lock:
             return self._execute(operation, path, content, approval_mode=approval_mode, scope=scope,
-                                 internet_access=internet_access)
+                                 internet_access=internet_access, check=check)
 
-    def _execute(self, operation, path, content="", *, approval_mode=None, scope=None, internet_access=None):
+    def _execute(self, operation, path, content="", *, approval_mode=None, scope=None, internet_access=None, check=None):
         from ..plugins import FilesystemPlugin, TerminalPlugin
 
+        if check is not None:
+            check()
         mode = self.approval_mode
         if approval_mode is not None:
             validate_approval_mode(approval_mode)
@@ -70,7 +72,7 @@ class LocalTools:
         if sandbox is not None:
             sandbox.permissions.confirm = self.confirm
             reply = sandbox.execute(operation, path, content, file_access=self.files.access,
-                                    terminal_access=self.terminal_access, approval_mode=mode, scope=scope)
+                                    terminal_access=self.terminal_access, approval_mode=mode, scope=scope, check=check)
             if not reply["ok"]:
                 raise ArvexError(reply["error"])
             return reply["result"]
@@ -79,7 +81,7 @@ class LocalTools:
                 raise ArvexError("Subagents cannot execute terminal commands.")
             if not self.terminal_access:
                 raise ArvexError("Terminal access is disabled in this client directory.")
-            return TerminalPlugin(self.directory, confirm=self.confirm, approval_mode=mode).execute(content, path or ".")
+            return TerminalPlugin(self.directory, confirm=self.confirm, approval_mode=mode).execute(content, path or ".", check=check)
         if scope is not None:
             from .scopes import ScopedFileManager
             from .permissions import ApprovalRequest
@@ -88,12 +90,12 @@ class LocalTools:
             levels = ("none", "read", "write")
             access = levels[min(levels.index(self.files.access), levels.index(scope["access"]))]
             files = ScopedFileManager(self.directory, access, config_dir=self.files.config_dir, scope=scope["paths"],
-                                      approval_mode=mode, confirm=lambda action, target: self.confirm is not None
+                                      approval_mode=mode, check=check, confirm=lambda action, target: self.confirm is not None
                                       and self.confirm(ApprovalRequest(action, target, content)) is True)
             return files.execute(operation, path, content)
         files = FilesystemPlugin(self.directory, access=self.files.access, config_dir=self.files.config_dir,
                                  scratch=self.files.scratch, approval_mode=mode, confirm=self.confirm)
-        return files.execute(operation, path, content)
+        return files.execute(operation, path, content, check=check)
 
     def checkpoint(self):
         with self.lock:

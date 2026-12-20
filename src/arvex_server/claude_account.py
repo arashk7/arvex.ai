@@ -18,6 +18,7 @@ from .attachments import claude_images
 from .execution import usage_counts
 from .provider import STEP_SCHEMA
 from .settings import ArvexError
+from .structured import parse_json, validate_step
 
 
 DEFAULT_MODEL = "sonnet"
@@ -71,11 +72,11 @@ def _json_command(arguments, account="default", *, stdin=None, cwd=None, timeout
         raise ArvexError("Claude Code exceeded its response size or execution-time limit.")
     try:
         if stream:
-            data = next((event for event in (json.loads(line) for line in reversed(reply["output"].splitlines())
+            data = next((event for event in (parse_json(line) for line in reversed(reply["output"].splitlines())
                                              if line.lstrip().startswith("{")) if event.get("type") == "result"), None)
         else:
-            data = json.loads(reply["output"])
-    except ValueError:
+            data = parse_json(reply["output"])
+    except (ValueError, RecursionError):
         raise ArvexError("Claude Code returned an invalid response. Check its installation or reconnect in General settings.") from None
     if not isinstance(data, dict):
         raise ArvexError("Claude Code returned an invalid response.")
@@ -203,4 +204,4 @@ class ClaudeAccountProvider:
         result = data.get("structured_output")
         if not isinstance(result, dict):
             raise ArvexError("Claude Code returned no structured output. Update Claude account support and retry.")
-        return result
+        return validate_step(result, schema, claude=True)

@@ -1,11 +1,11 @@
 """Placement is based on registered tool types, never model-provided locations."""
 
 from ..errors import ArvexError
-from ..tools.file_manager import FILE_OPERATIONS
+from ..tools.file_manager import FILE_OPERATIONS, SHOW_IMAGE
 
 
 class ToolRouter:
-    local_operations = frozenset((*FILE_OPERATIONS, "execute"))
+    local_operations = frozenset((*FILE_OPERATIONS, "execute", SHOW_IMAGE))
 
     def route(self, operation, *, remote=False, internet=False):
         if operation in self.local_operations:

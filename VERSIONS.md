@@ -1,5 +1,18 @@
 # Versions
 
+## 0.10.0
+
+- Validate structured responses against the requested schema across OpenAI, ChatGPT, Claude Console, and Claude account connections, including chat and memory recaps. [Validation details](docs/structured-output.md)
+- Reject duplicate JSON properties, non-finite numbers, invalid fields or operations, and structured actions followed by extra prose.
+- Validate MCP arguments against tool input schemas before approval and execution, and check structured results against output schemas without fetching external schema references.
+- Enforce cancellation and a cooperative 240-second deadline independently of planning and delegation, including checks before saving the final answer.
+- Recheck permissions and cancellation after approval waits and before file, terminal, sandbox, and MCP execution. Remote clients also refresh server permissions before executing tools.
+- Record state-changing actions durably before dispatch. Block replay of interrupted requests that may already have performed actions, while retaining cached answers for successful requests. [Agent loop safety](docs/agent-loop-safety.md)
+- Let agents run commands, scripts, tests, and file operations inside Docker sandboxes without per-action approvals, even in `ask` mode. Permitted scoped subagent writes also run without task approval.
+- Retain sandbox file access limits, tool enablement, scopes, cancellation checks, and resource limits. Require separate approval for network access once per sandbox session and for applying changes to the host. [Sandbox setup](docs/sandbox.md)
+- Display agent-produced PNG, JPEG, and WebP images inline in GUI chat using `show_image`, with up to three images of 2 MiB each per reply. Read images from the local project or active sandbox under existing file permissions.
+- Open chat images in a larger preview and download them. Save output images with assistant replies so they survive reloads and sandbox cleanup; remove them when chat history is cleared.
+
 ## 0.9.0
 
 - Give each agent one keyboard-accessible tabbed panel and dock entry. Keep drafts and chats when switching tabs.

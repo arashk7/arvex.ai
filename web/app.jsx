@@ -189,7 +189,8 @@ function Chat({ name, api, compact = false, onBusyChange }) {
       if (files.length) request.attachments = files.map(({ name, media_type, data }) => ({ name, media_type, data }));
       const response = await api(path + "/chat", { method: "POST", data: request });
       retry.current = null;
-      setAdded((current) => [...current, { role: "user", content: message, attachments: files }, { role: "assistant", content: response.answer }]);
+      setAdded((current) => [...current, { role: "user", content: message, attachments: files },
+        { role: "assistant", content: response.answer, attachments: response.attachments || [] }]);
     } catch (failure) {
       setError(failure.message);
       setDraft((current) => current || draft);
@@ -422,6 +423,7 @@ function SandboxForm({ api, config }) {
     <div className="editor-title"><h2>Project sandbox</h2><p>Isolate local project tools in rootless Docker. These settings apply to agents working on this machine.</p></div>
     <fieldset disabled={busy} className="fields">
       <label className="check-label"><input type="checkbox" aria-label="Enable sandboxing" checked={fields.enabled} onChange={(event) => change("enabled", event.target.checked)} /><span>Enable sandboxing<span className="field-note">Enabled sandboxes fail closed when Docker is unavailable. Provision a trusted image in rootless Docker before running tools.</span></span></label>
+      <p className="field-note">Commands and file changes inside the sandbox run without approval prompts. Network access and applying changes to your project still need approval.</p>
       <label>Sandbox image<input required value={fields.image} onChange={(event) => change("image", event.target.value)} /></label>
       <label>Sandbox internet limit<select aria-label="Sandbox internet limit" value={fields.network} onChange={(event) => change("network", event.target.value)}><option value="none">Offline</option><option value="bridge">Permit agent internet requests with local approval</option></select><span className="field-note">Each agent’s Internet access switch must also be on. Remote clients enforce their own local policy.</span></label>
       <div className="form-grid">{[["cpus", "CPU limit (core equivalents)", .1, 16, .1], ["memory_mb", "Memory (MiB)", 64, 16384, 1], ["timeout", "Tool timeout (seconds)", .1, 120, .1]].map(([key, label, min, max, step]) => <label key={key}>{label}<input type="number" required min={min} max={max} step={step} value={fields[key]} onChange={(event) => change(key, Number(event.target.value))} /></label>)}</div>
@@ -653,7 +655,7 @@ function EditorForm({ path, config, api, tab, channels, onSaved, onManageChannel
             <label>Approvals<select value={fields.approval_mode || "ask"} onChange={(event) => change("approval_mode", event.target.value)}>
               <option value="ask">Ask for writes, outside access, and terminal commands</option>
               <option value="always">Always allow; hazardous commands still ask</option>
-            </select></label>
+            </select><span className="field-note">Host and external tools use this approval setting. Sandbox commands and file changes run without prompts.</span></label>
           </div>
           <div className="automation-settings">
             <div className="panel-section-title"><h3><Radio size={17} /> Channels</h3><button type="button" className="quiet-button" onClick={onManageChannels}>Manage channels</button></div>
@@ -667,7 +669,7 @@ function EditorForm({ path, config, api, tab, channels, onSaved, onManageChannel
           <div className="automation-settings"><div className="panel-section-title"><h3><ListChecks size={17} /> How this agent works</h3></div>
             <label className="check-label"><input type="checkbox" aria-label="Enable planning" checked={fields.planning_enabled} onChange={(event) => change("planning_enabled", event.target.checked)} /><span>Plan complex tasks first<span className="field-note">Create steps, ask for missing details when needed, then work through the plan.</span></span></label>
             <label className="check-label"><input type="checkbox" aria-label="Enable subagents" checked={fields.subagents_enabled} onChange={(event) => change("subagents_enabled", event.target.checked)} /><span>Parallel subagents<span className="field-note">Delegate focused tasks with explicit file grants and a fast, balanced, or advanced model.</span></span></label>
-            <div className="form-grid"><label>Subagent file limit<select value={fields.subagent_access} onChange={(event) => change("subagent_access", event.target.value)}><option value="none">No files</option><option value="read">Read only (default)</option><option value="write">Allow scoped writes with approval</option></select></label>
+            <div className="form-grid"><label>Subagent file limit<select value={fields.subagent_access} onChange={(event) => change("subagent_access", event.target.value)}><option value="none">No files</option><option value="read">Read only (default)</option><option value="write">Allow scoped writes</option></select></label>
             <label>Parallel worker limit<select value={fields.max_subagents} onChange={(event) => change("max_subagents", Number(event.target.value))}>{Array.from({ length: 8 }, (_, index) => index + 1).map((count) => <option key={count} value={count}>{count} workers</option>)}</select></label></div>
             <p className="scope-note"><ShieldCheck size={15} /> Subagents cannot use shell or MCP, access private state, or create more subagents.</p>
             <div className="form-grid"><label>Context character limit<input type="number" min="16000" max="256000" required value={fields.context_limit ?? 64000} onChange={(event) => change("context_limit", Number(event.target.value))} /><span className="field-note">Includes instructions and selected evidence. Token counts depend on the model.</span></label>

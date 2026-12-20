@@ -38,6 +38,8 @@ class SandboxConfig:
     max_files: int = 10000
     file_access: str = "write"
     terminal_access: bool = True
+    # Kept for existing policy files. Work inside the copy needs no per-action
+    # approval; network access and applying output remain explicitly approved.
     approval_mode: str = "ask"
     include: tuple = ()
     exclude: tuple = ("node_modules", ".venv", "__pycache__", "dist")

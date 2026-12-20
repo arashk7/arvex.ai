@@ -21,7 +21,7 @@ class TerminalApprovalRequired(ArvexError):
         self.request = request
 
 
-def run_command(project, command, cwd=".", timeout=30, *, confirm=None, approval_mode="ask"):
+def run_command(project, command, cwd=".", timeout=30, *, confirm=None, approval_mode="ask", check=None):
     validate_approval_mode(approval_mode)
     if not isinstance(command, str) or not command.strip() or len(command) > 12_000 or "\x00" in command:
         raise ArvexError("Provide a shell command of 1–12,000 characters.")
@@ -38,6 +38,8 @@ def run_command(project, command, cwd=".", timeout=30, *, confirm=None, approval
                               "Terminal commands require explicit confirmation.", warning)
     if (approval_mode != "always" or warning is not None) and (confirm is None or confirm(request) is not True):
         raise TerminalApprovalRequired(request)
+    if check is not None:
+        check()
     return run_process(command, shell=True, cwd=directory, timeout=timeout)
 
 

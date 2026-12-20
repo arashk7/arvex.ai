@@ -108,6 +108,15 @@ attachments can total up to 6 MiB, and text files can total up to 8,000 bytes.
 Use **Table** and **Code block** to insert Markdown templates. Chat renders
 tables and fenced code in both messages and replies.
 
+Agents can also show PNG, JPEG, and WebP images in their replies. Ask, for
+example, **Show chart.png in chat**. The image is read from the agent's current
+project or Docker sandbox using its file permissions. Each reply can show up to
+three images, at most 2 MiB each. Click an image for a larger view or use
+**Download**. Images stay with the chat after reloads or sandbox cleanup;
+clearing history removes them. This is available for local workbench agents
+with filesystem access; remote terminal clients keep their existing text-tool
+protocol.
+
 General settings configure
 the LLM connection and three model choices: **Fast** for simple tasks,
 **Balanced** for everyday use, and **Advanced** for complex work. Each choice
@@ -117,7 +126,9 @@ configuration, instructions, or Markdown skills. Per-agent configuration control
 local plugins, access, approvals, model tier, enabled skills, and external
 MCP services. Model selectors fetch the models available to that agent's current
 provider credentials. The model catalog reflects account access; individual models
-may have different API or structured-output capabilities. The workbench
+may have different API or structured-output capabilities. See
+[structured output and schema validation](docs/structured-output.md) for provider
+contracts and local validation. The workbench
 opens in your browser on `127.0.0.1`, starting at port 9000. Use
 `--port 9100` to choose a port or `--no-browser` to print the address
 without opening it. To share the workbench and enable remote clients, use
@@ -240,7 +251,7 @@ directories. The client automatically fetches the selected agent's tool manifest
 before each chat and enables its supported local executors. No separate MCP or
 server installation is needed on the client machine. The command is `arvex-clt`.
 
-By default, reads inside the project are allowed; creating, editing, deleting,
+In host mode, reads inside the project are allowed by default; creating, editing, deleting,
 creating directories, reading or writing outside the project, and every terminal
 command require the client's user to approve the exact operation. Use
 `--file-access read` for a hard read-only limit, `--file-access none` to disable
@@ -259,7 +270,7 @@ with the local user's host permissions. Their full command and working directory
 approval. Arbitrary scripts and shell expressions are treated as potentially
 hazardous and always require confirmation.
 
-To explicitly allow file operations (including outside paths) and known safe
+For host execution, to explicitly allow file operations (including outside paths) and known safe
 terminal commands without a prompt, set `arvex config aras --approval-mode always`
 on the server and initialize the client with `--approval-mode always`. Either
 side retaining `ask` keeps the prompts. Potentially hazardous commands always
@@ -443,8 +454,9 @@ Delegation is constrained by enforced tool permissions:
 - Grants name specific project files or directories. Outside paths, traversal,
   links, hidden paths, private Arvex state, and known credential/key files are denied.
 - Writes require the user's delegated-write setting, parent/template write
-  permission, and an explicit task grant in `ask` mode. Remote clients still
-  apply their own permissions and approval prompts to each protected operation.
+  permission, and explicit path grants. Host writes require task approval in
+  `ask` mode. Sandbox writes need no approval; remote clients enforce their own
+  permission limits and host approval policy.
 - Children have no terminal, MCP, configuration editing, or further-delegation tools.
 - Default concurrency is three children per parent, configurable from one to eight.
   A process runs at most eight workers. A turn can spawn at most eight children.
@@ -559,7 +571,7 @@ Servers in other project directories use distinct listening ports.
 
 ## File manager
 
-New agents default to `file_access=write` with `approval_mode=ask`: reads
+New agents default to `file_access=write` with `approval_mode=ask`. In host mode, reads
 inside the current project and its children run automatically; all writes and
 outside reads require verification. Existing agents keep their configured tool
 limits and default to `ask` if no approval mode was saved.
@@ -583,10 +595,11 @@ callers can pass `confirm_tool_access=request_callback` to `agent.chat()`,
 `agent.chat_session()`, `Client()`, or `initialize()`. The callback receives an
 `ApprovalRequest` with the operation, absolute path, new contents or command,
 and any hazard warning, and must return exactly `True` to approve one action.
-Without a callback, protected operations are denied. In a terminal, callbacks
+Without a callback, protected host operations are denied. Sandbox operations
+run without per-action approval. In a terminal, callbacks
 can use `arvex_clt.tools.permissions.console_approval`.
 
-`arvex config aras --approval-mode always` explicitly skips file approval
+For host tools, `arvex config aras --approval-mode always` explicitly skips file approval
 prompts, including outside paths. This never enables disabled tools and never
 skips hazardous command confirmation. Client sessions must also allow this
 mode locally. [File manager demo](demo/7_file_manager.py)
@@ -603,8 +616,8 @@ arvex-clt chat aras -m "Run the project's tests and explain the result."
 
 The terminal plugin runs commands in the project directory and returns combined
 stdout/stderr, exit code, and timeout/truncation flags. Output is capped at
-12,000 bytes. Without sandboxing it runs with the host user's permissions. In `ask` mode, every
-command needs verification. Shell expressions, scripts, redirections, and other
+12,000 bytes. Without sandboxing it runs with the host user's permissions. In that
+host mode, every command needs verification with `ask`. Shell expressions, scripts, redirections, and other
 potentially hazardous commands require confirmation even in `always` mode.
 File access limits alone do not sandbox the shell.
 
@@ -642,6 +655,13 @@ run in filtered project copies. Networking is disabled by default; HTTP control
 traffic and explicitly registered server internet MCP tools stay outside the
 sandbox. Configure filesystem exposure, CPU, memory, process and time limits in
 `.arvex/sandbox.json` or the client's `.arvexclient/sandbox.json`.
+
+Enabling sandboxing lets agents run commands, execute code and tests, and
+create, edit, or delete files inside the isolated copy without per-operation
+approval, including with `approval_mode=ask`. Permitted subagent writes also
+run without a task approval prompt inside the sandbox. File access limits,
+enabled tools, explicit subagent scopes, and resource limits still apply.
+Host tools and external MCP services retain their approval rules.
 
 Set **Internet access** in each agent's Configuration tab, or use
 `arvex config NAME --internet` / `--no-internet`. It defaults to off and controls

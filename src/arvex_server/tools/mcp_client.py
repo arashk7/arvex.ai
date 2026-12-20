@@ -1,7 +1,6 @@
 """Arvex-only client connections to user-configured external MCP services."""
 
 from contextlib import ExitStack, suppress
-import json
 from urllib.parse import urlparse
 
 from anyio import Event
@@ -12,7 +11,8 @@ from arvex_clt.tools.permissions import ApprovalRequest
 from arvex_clt.sandbox import ToolRouter
 
 from ..settings import ArvexError, read_json
-from .plugins import PluginServices, internet_access
+from ..structured import parse_json, validate_json
+from .plugins import PluginServices, internet_access, permission_state
 
 
 def validate_mcp_servers(servers):
@@ -85,11 +85,19 @@ class MCPConnection:
     def call(self, tool, arguments):
         if tool not in self.tools:
             raise ArvexError(f"Unknown tool {tool!r} on MCP service {self.name}.")
+        validate_json(arguments, self.tools[tool].get("inputSchema"),
+                      error="MCP arguments do not match the tool's input schema.")
         try:
             reply = self.portal.call(self.client.call_tool, tool, arguments)
             if reply.is_error:
                 raise ArvexError("; ".join(block.text for block in reply.content if block.type == "text"))
-            return reply.model_dump(by_alias=True, exclude_none=True)
+            result = reply.model_dump(by_alias=True, exclude_none=True)
+            if "outputSchema" in self.tools[tool]:
+                if "structuredContent" not in result:
+                    raise ArvexError("MCP tool returned no structured result for its output schema.")
+                validate_json(result["structuredContent"], self.tools[tool]["outputSchema"],
+                              error="MCP result does not match the tool's output schema.")
+            return result
         except ArvexError:
             raise
         except Exception as error:
@@ -107,8 +115,16 @@ class ToolConnections:
     def __init__(self, agent, confirm=None):
         self.agent, self.confirm = agent, confirm
         self.cancelled = False
-        self.plugins = PluginServices(agent, confirm)
+        self.turn_check = None
+        self.plugins = PluginServices(agent, confirm, check=self.check)
         self.clients = {}
+
+    def check(self):
+        if self.cancelled:
+            raise ArvexError("The agent session was cancelled.")
+        self.agent.check_identity()
+        if self.turn_check is not None:
+            self.turn_check()
 
     def start(self, *, internet_only=False):
         data = read_json(self.agent.path / "agent.json")
@@ -139,14 +155,17 @@ class ToolConnections:
     def call_mcp(self, target, content, *, internet_grant=False):
         client, tool = self._available(target)
         data = read_json(self.agent.path / "agent.json")
-        if self.plugins.tools.sandbox_policy().enabled:
+        policy = self.plugins.tools.sandbox_policy()
+        if policy.enabled:
             ToolRouter().route("mcp", internet=ToolRouter.internet_service(client.config))
         try:
-            arguments = json.loads(content)
-        except ValueError:
+            arguments = parse_json(content)
+        except (ValueError, RecursionError):
             raise ArvexError("MCP arguments must be a JSON object.") from None
         if not isinstance(arguments, dict):
             raise ArvexError("MCP arguments must be a JSON object.")
+        validate_json(arguments, client.tools[tool].get("inputSchema"),
+                      error="MCP arguments do not match the tool's input schema.")
         mode = data.get("approval_mode", "ask")
         # execution: server is the administrator's explicit grant to remote client
         # tokens for this internet service. It never grants a host/stdio route.
@@ -156,6 +175,12 @@ class ToolConnections:
                                       f"Call external MCP tool {target} with arguments {content}?")
             if self.confirm is None or self.confirm(request) is not True:
                 raise ArvexError("External MCP tool access requires explicit confirmation.")
+        self.check()
+        current, current_tool = self._available(target)
+        if (current is not client or current_tool != tool
+                or permission_state(read_json(self.agent.path / "agent.json")) != permission_state(data)
+                or self.plugins.tools.sandbox_policy() != policy):
+            raise ArvexError("MCP permissions changed while the operation was pending.")
         return client.call(tool, arguments)
 
     def describe_mcp(self, target):
@@ -176,14 +201,12 @@ class ToolConnections:
         return client, tool
 
     def execute(self, operation, path, content):
-        if self.cancelled:
-            raise ArvexError("The agent session was cancelled.")
+        self.check()
         return self.plugins.execute(operation, path, content)
 
     def execute_scoped(self, operation, path, content, scope, **options):
-        if self.cancelled:
-            raise ArvexError("The agent session was cancelled.")
-        return self.plugins.execute(operation, path, content, scope=scope)
+        self.check()
+        return self.plugins.execute(operation, path, content, scope=scope, check=options.get("check"))
 
     def checkpoint(self):
         self.plugins.tools.checkpoint()

@@ -280,9 +280,17 @@ class ChatFields(BaseModel):
         return value
 
 
+class ChatImage(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    name: str
+    media_type: Literal["image/png", "image/jpeg", "image/webp"]
+
+
 class ChatResponse(BaseModel):
     agent: str
     answer: str
+    attachments: list[ChatImage] = Field(default_factory=list)
 
 
 class ChatRequest(ChatFields):
@@ -858,8 +866,9 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     @app.post("/v1/agents/{name}/chat", response_model=ChatResponse)
     def chat(body: ChatRequest, agent=Depends(selected_agent)):
         require_channel(agent, "workbench")
-        answer = runtime.runtime(agent).message(body.message, body.message_id, decode_attachments(body.attachments))
-        return {"agent": agent.name, "answer": answer}
+        message_id = body.message_id or secrets.token_hex(16)
+        answer = runtime.runtime(agent).message(body.message, message_id, decode_attachments(body.attachments))
+        return {"agent": agent.name, "answer": answer, "attachments": agent.output_images(message_id)}
 
     @app.get("/v1/agents/{name}/approvals")
     def approvals(message_id: str, agent=Depends(selected_agent)):

@@ -39,6 +39,7 @@ class RemoteTurn:
         self.error = None
         self.answer = None
         self.cancelled = False
+        self.turn_check = None
         self.created = time.monotonic()
         self.internet = None
         self.client = client
@@ -47,6 +48,7 @@ class RemoteTurn:
     def run(self):
         try:
             self.internet = ToolConnections(self.agent)
+            self.internet.turn_check = lambda: self.turn_check() if self.turn_check is not None else None
             self.internet.start(internet_only=True)
             if self.cancelled:
                 raise ClientDisconnected("The client turn was cancelled.")
@@ -110,6 +112,8 @@ class RemoteTurn:
             return self._execute(operation, path, content, scope=scope, cancelled=cancelled)
 
     def _execute(self, operation, path, content, scope=None, cancelled=None):
+        if self.turn_check is not None:
+            self.turn_check()
         ToolRouter().route(operation, remote=True)
         if operation != "execute" and operation not in self.file_operations:
             raise ArvexError("The client does not support this file operation.")

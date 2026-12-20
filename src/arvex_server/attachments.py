@@ -5,7 +5,8 @@ import json
 from typing import Literal, NamedTuple
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from arvex_clt.tools.file_manager import IMAGE_LIMIT as OUTPUT_IMAGE_LIMIT
 
 from .settings import ArvexError
 
@@ -64,6 +65,30 @@ def decode_attachments(inputs):
 
 def attachment_table(db):
     return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_attachments'").fetchone())
+
+
+def output_image_table(db):
+    return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_output_images'").fetchone())
+
+
+def decode_output_image(value):
+    try:
+        item = decode_attachments([AttachmentInput.model_validate(value)])[0]
+    except (ValidationError, TypeError, IndexError):
+        raise ArvexError("The image tool returned an invalid image.") from None
+    if item.media_type == "text/plain" or len(item.data) > OUTPUT_IMAGE_LIMIT:
+        raise ArvexError("Choose a PNG, JPEG, or WebP image of at most 2 MiB.")
+    return item
+
+
+def save_output_images(db, turn_id, images):
+    db.execute("""CREATE TABLE IF NOT EXISTS chat_output_images (
+        id TEXT PRIMARY KEY, turn_id INTEGER NOT NULL REFERENCES turns(id),
+        name TEXT NOT NULL, media_type TEXT NOT NULL, data BLOB NOT NULL
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS chat_output_images_turn ON chat_output_images(turn_id)")
+    db.executemany("INSERT INTO chat_output_images VALUES (?, ?, ?, ?, ?)",
+                   [(uuid4().hex, turn_id, *item) for item in images])
 
 
 def save_attachments(db, turn_id, attachments):

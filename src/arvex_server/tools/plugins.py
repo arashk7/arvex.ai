@@ -22,17 +22,23 @@ def internet_access(data):
     return enabled
 
 
+def permission_state(data):
+    return {key: data.get(key) for key in ("file_access", "terminal_access", "approval_mode", "internet_access",
+                                          "subagent_access", "subagents_enabled", "config_dir")}
+
+
 class PluginServices:
-    def __init__(self, agent, confirm=None):
+    def __init__(self, agent, confirm=None, *, check=None):
         self.agent, self.confirm = agent, confirm
+        self.check = check
         self.tools = LocalTools(agent.project, protected_directory=agent.config_dir, confirm=confirm,
                                 scratch=agent.path / ".cache", sandbox_client=False)
 
-    def execute(self, operation, path, content, *, scope=None):
+    def execute(self, operation, path, content, *, scope=None, check=None):
         with self.tools.lock:
-            return self._execute(operation, path, content, scope=scope)
+            return self._execute(operation, path, content, scope=scope, check=check)
 
-    def _execute(self, operation, path, content, *, scope=None):
+    def _execute(self, operation, path, content, *, scope=None, check=None):
         self.agent.check_identity()
         data = read_json(self.agent.path / "agent.json")
         name = "terminal" if operation == "execute" else "filesystem"
@@ -41,7 +47,17 @@ class PluginServices:
         self.tools.files.access = data.get("file_access", "none")
         self.tools.terminal_access = "terminal" in connected_tools(data)
         self.tools.approval_mode = data.get("approval_mode", "ask")
-        return self.tools.execute(operation, path, content, scope=scope, internet_access=internet_access(data))
+        policy = self.tools.sandbox_policy()
+        def revalidate():
+            self.agent.check_identity()
+            if self.check is not None:
+                self.check()
+            if check is not None:
+                check()
+            if (permission_state(read_json(self.agent.path / "agent.json")) != permission_state(data)
+                    or self.tools.sandbox_policy() != policy):
+                raise ArvexError("Tool permissions changed while the operation was pending. Request it again under the current permissions.")
+        return self.tools.execute(operation, path, content, scope=scope, internet_access=internet_access(data), check=revalidate)
 
     def close(self):
         self.tools.close()

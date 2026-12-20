@@ -10,6 +10,7 @@ from unicodedata import normalize
 import sqlite_vec
 
 from .settings import ArvexError
+from .structured import validate_step
 
 
 _RECENT_TURNS = 10
@@ -179,8 +180,8 @@ def _compact(db, previous, cutoff, recap, provider):
         )
         data = json.dumps({"prior_recap": recap, "turns": excerpts}, ensure_ascii=False)
         try:
-            result = provider.step(instructions, [{"role": "user", "content": data}], None)
-            if isinstance(result, dict) and result.get("status") == "final" and isinstance(result.get("text"), str):
+            result = validate_step(provider.step(instructions, [{"role": "user", "content": data}], None))
+            if result["status"] == "final":
                 if text := result["text"].strip():
                     return _excerpt(text, _RECAP_CHARS)
         except ArvexError:
@@ -242,6 +243,8 @@ def clear_history(db):
         db.execute("DELETE FROM message_receipts")
     if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_attachments'").fetchone():
         db.execute("DELETE FROM chat_attachments")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_output_images'").fetchone():
+        db.execute("DELETE FROM chat_output_images")
     removed = db.execute("DELETE FROM turns").rowcount
     db.execute("""CREATE TABLE IF NOT EXISTS history_state (
         id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL

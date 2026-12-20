@@ -169,7 +169,8 @@ class DockerBackend:
             raise ArvexError("Sandbox is not running.")
         try:
             reply = self._json(self._exec(worker_script()), data=json.dumps({**request, "timeout": self.config.timeout}).encode(),
-                               timeout=self.config.timeout + 2, limit=4_000_000 if request["operation"] == "snapshot" else 128000)
+                               timeout=self.config.timeout + 2,
+                               limit=4_000_000 if request["operation"] in ("snapshot", "show_image") else 128000)
         except BaseException:
             self.terminate()
             raise

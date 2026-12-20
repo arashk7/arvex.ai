@@ -19,6 +19,9 @@ tests/*
 !tests/test_connections.py
 !tests/test_efficiency.py
 !tests/test_claude_account.py
+!tests/test_structured.py
+!tests/test_loop_safety.py
+!tests/test_chat_images.py
 !tests/cli_fixture.py
 /agents/
 .arvex/

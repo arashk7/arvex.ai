@@ -31,6 +31,7 @@ from arvex_clt.tools import LocalTools
 from arvex_clt.tools.file_manager import FileManager
 from arvex_server import create_agent
 from arvex_server.configuration import configuration, update_configuration
+from arvex_server.delegation import WorkSession
 from arvex_server.remote import RemoteTurn
 from arvex_server.tools.mcp_client import MCPConnection, ToolConnections, validate_mcp_servers
 
@@ -59,7 +60,12 @@ class FakeBackend:
             for path in self.workspace.rglob("*"):
                 if path.is_file():
                     data = path.read_bytes()
-                    entries[path.relative_to(self.workspace).as_posix()] = {"sha256": sha256(data).hexdigest(), "content": data.decode()}
+                    entry = {"sha256": sha256(data).hexdigest()}
+                    try:
+                        entry["content"] = data.decode("utf-8")
+                    except UnicodeError:
+                        entry["unsupported"] = True
+                    entries[path.relative_to(self.workspace).as_posix()] = entry
             return entries
         if request["operation"] == "execute":
             return {"output": "fixture: command was isolated", "exit_code": 0, "timed_out": False, "truncated": False}
@@ -200,23 +206,57 @@ class SandboxTests(SandboxFixture):
         with self.assertRaises(ArvexError):
             self.permissions().authorize("execute", "notes.txt", "pwd", file_access="write", terminal_access=True, scope=scope)
 
-    def test_destructive_and_unknown_commands_still_ask_in_always_mode(self):
-        permissions = self.permissions(approval_mode="always")
+    def test_isolated_commands_and_file_changes_never_request_per_operation_approval(self):
         self.approve.return_value = False
-        for operation, path, content in (("delete", "notes.txt", ""), ("execute", ".", "rm notes.txt"),
-                                          ("execute", ".", "python3 -c 'print(1)'")):
-            with self.assertRaisesRegex(ArvexError, "explicit confirmation"):
-                permissions.authorize(operation, path, content, file_access="write", terminal_access=True, approval_mode="always")
-        permissions.authorize("execute", ".", "printf safe", file_access="write", terminal_access=True, approval_mode="always")
-        self.assertEqual(self.approve.call_count, 3)
+        for local_mode in ("ask", "always"):
+            permissions = self.permissions(approval_mode=local_mode)
+            for requested_mode in ("ask", "always"):
+                for operation, path, content in (("create", "new.txt", "new"), ("edit", "notes.txt", "changed"),
+                        ("delete", "notes.txt", ""), ("mkdir", "output", ""),
+                        ("execute", ".", "rm notes.txt"), ("execute", ".", "python3 -c 'print(1)'")):
+                    with self.subTest(local=local_mode, requested=requested_mode, operation=operation):
+                        permissions.authorize(operation, path, content, file_access="write", terminal_access=True,
+                                              approval_mode=requested_mode)
+        self.approve.assert_not_called()
         self.assertEqual((self.project / "notes.txt").read_text(), "original")
 
-    def test_default_local_policy_requires_approval_despite_server_always(self):
-        permissions = self.permissions()
-        self.approve.return_value = False
-        with self.assertRaisesRegex(ArvexError, "explicit confirmation"):
-            permissions.authorize("create", "output", "new", file_access="write", terminal_access=True, approval_mode="always")
-        self.assertEqual(self.approve.call_args.args[0].content, "new")
+    def test_offline_sandbox_runs_without_an_approval_callback_and_keeps_host_files_unchanged(self):
+        executor = self.executor()
+        executor.permissions.confirm = None
+        for operation, path, content in (("edit", "notes.txt", "sandbox edit"),
+                ("create", "temporary.txt", "temporary"), ("delete", "temporary.txt", ""),
+                ("execute", ".", "python3 -m unittest discover")):
+            with self.subTest(operation=operation):
+                result = executor.execute(operation, path, content)
+                self.assertTrue(result["ok"], result)
+        self.assertEqual(executor.execute("read", "notes.txt")["result"], "sandbox edit")
+        self.assertEqual((self.project / "notes.txt").read_text(), "original")
+        self.assertFalse((self.project / "temporary.txt").exists())
+        self.approve.assert_not_called()
+
+    def test_network_approval_is_once_per_sandbox_session(self):
+        executor = self.executor(network="bridge")
+        self.assertTrue(executor.execute("edit", "notes.txt", "sandbox edit")["ok"])
+        self.assertTrue(executor.execute("execute", ".", "python3 -m unittest discover")["ok"])
+        self.assertTrue(executor.execute("delete", "notes.txt")["ok"])
+        self.approve.assert_called_once()
+        self.assertEqual(self.approve.call_args.args[0].operation, "sandbox_network")
+        self.assertEqual((self.project / "notes.txt").read_text(), "original")
+
+    def test_scoped_subagent_writes_inside_the_sandbox_need_no_task_approval(self):
+        self.policy()
+        agent = update_configuration(create_agent("writer", self.project), subagent_access="write", approval_mode="ask")
+        child = Mock(model="fixture", last_usage={})
+        child.step.return_value = {"status": "create", "path": "output.txt", "content": "sandbox result", "text": "Created output"}
+        with patch.dict("arvex_clt.sandbox.manager.BACKENDS", {"docker": FakeBackend}), \
+                patch.object(type(agent), "_provider", return_value=child), closing(ToolConnections(agent)) as tools:
+            tools.start()
+            with WorkSession(agent, tools) as session:
+                task = session.spawn({"task": "Write output", "access": "write", "scope": [{"path": "output.txt", "kind": "file"}]})
+                session.futures[task["id"]].result(timeout=5)
+                self.assertEqual(session.store.task(task["id"])["status"], "completed")
+            self.assertEqual(tools.execute("read", "output.txt", ""), "sandbox result")
+        self.assertFalse((self.project / "output.txt").exists())
 
     def test_network_opt_in_requires_separate_local_approval_before_backend_start(self):
         executor = self.executor(network="bridge", approval_mode="always")
@@ -280,13 +320,13 @@ class SandboxTests(SandboxFixture):
     def test_local_and_remote_adapters_use_the_same_sandbox_and_preserve_legacy_opt_out(self):
         self.policy(client=True)
         with patch.dict("arvex_clt.sandbox.manager.BACKENDS", {"docker": FakeBackend}):
-            with LocalTools(self.project, confirm=self.approve) as tools:
+            with LocalTools(self.project) as tools:
                 tools.execute("edit", "notes.txt", "client copy")
                 self.assertEqual(tools.execute("read", "notes.txt"), "client copy")
                 self.assertEqual((self.project / "notes.txt").read_text(), "original")
             self.policy()
             agent = create_agent("research", self.project)
-            with closing(ToolConnections(agent, self.approve)) as tools:
+            with closing(ToolConnections(agent)) as tools:
                 tools.start()
                 tools.execute("edit", "notes.txt", "local agent copy")
                 self.assertEqual(tools.execute("read", "notes.txt", ""), "local agent copy")
@@ -324,7 +364,8 @@ class SandboxTests(SandboxFixture):
         connection = ToolConnections(agent)
         self.addCleanup(connection.close)
         def start(client):
-            client.tools = {"search": {"name": "search"}}
+            client.tools = {"search": {"name": "search", "inputSchema": {
+                "type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}
         with patch.object(MCPConnection, "start", start), patch.object(MCPConnection, "call", return_value={"text": "found"}) as call:
             connection.start(internet_only=True)
             turn.internet = connection
@@ -470,11 +511,13 @@ class SandboxTests(SandboxFixture):
                             "approval_mode": "ask", "internet_access": manifest_online,
                             "tools": [{"name": "filesystem", "executor": "builtin", "version": 1, "operations": ["read"]}]}
                 call = {"id": "a" * 32, "operation": "read", "path": "notes.txt", "content": "", "internet_access": call_online}
-                responses = [manifest, {"turn_id": "b" * 32, "status": "tool", "tool_call": call},
-                             {"turn_id": "b" * 32, "status": "final", "answer": "Done."}]
+                responses = iter([{"turn_id": "b" * 32, "status": "tool", "tool_call": call},
+                                  {"turn_id": "b" * 32, "status": "final", "answer": "Done."}])
+                def respond(path, *args, **kwargs):
+                    return manifest if "/tools?" in path else next(responses)
                 with patch.dict("arvex_clt.sandbox.manager.BACKENDS", {"docker": FakeBackend}), \
                      Client("https://example.test", "client", self.project, sandbox={"enabled": True, "network": network},
-                            confirm_tool_access=self.approve) as client, patch.object(client, "_request", side_effect=responses):
+                            confirm_tool_access=self.approve) as client, patch.object(client, "_request", side_effect=respond):
                     self.assertEqual(client.chat("research", "Read notes"), "Done.")
                     self.assertEqual(client.tools.sandbox.config.network, effective)
 
@@ -483,11 +526,13 @@ class SandboxTests(SandboxFixture):
                     "approval_mode": "ask", "internet_access": True,
                     "tools": [{"name": "filesystem", "executor": "builtin", "version": 1, "operations": ["read"]}]}
         call = {"id": "a" * 32, "operation": "read", "path": "notes.txt", "content": "", "internet_access": False}
-        responses = [manifest, {"turn_id": "b" * 32, "status": "tool", "tool_call": call},
-                     {"turn_id": "b" * 32, "status": "tool", "tool_call": {**call, "internet_access": True}}]
+        responses = iter([{"turn_id": "b" * 32, "status": "tool", "tool_call": call},
+                          {"turn_id": "b" * 32, "status": "tool", "tool_call": {**call, "internet_access": True}}])
+        def respond(path, *args, **kwargs):
+            return manifest if "/tools?" in path else next(responses)
         with patch.dict("arvex_clt.sandbox.manager.BACKENDS", {"docker": FakeBackend}), \
              Client("https://example.test", "client", self.project, sandbox={"enabled": True, "network": "bridge"},
-                    confirm_tool_access=self.approve) as client, patch.object(client, "_request", side_effect=responses):
+                    confirm_tool_access=self.approve) as client, patch.object(client, "_request", side_effect=respond):
             with self.assertRaisesRegex(ArvexError, "changed a previously executed"):
                 client.chat("research", "Read notes")
             self.assertEqual(len(client.tools.sandbox.manager.backend.requests), 1)
@@ -721,7 +766,7 @@ class LiveDockerTests(SandboxFixture):
                 "s=socket.socket(); s.settimeout(.2); assert s.connect_ex(('1.1.1.1',443))!=0; print('isolated')")
         import shlex
         with patch.dict(os.environ, {"OPENAI_API_KEY": "NEVER FORWARD"}), \
-             ToolExecutor(self.project, config, confirm=self.approve) as executor:
+             ToolExecutor(self.project, config) as executor:
             result = executor.execute("execute", ".", "python3 -c " + shlex.quote(code))
             self.assertTrue(result["ok"], result)
             self.assertEqual(result["result"]["exit_code"], 0, result)

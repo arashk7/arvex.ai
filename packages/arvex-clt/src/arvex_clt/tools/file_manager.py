@@ -1,6 +1,7 @@
-"""Permission-checked text file operations."""
+"""Permission-checked text files and bounded raster image previews."""
 
 from contextlib import contextmanager
+from base64 import b64encode
 from hashlib import sha256
 from itertools import islice
 import json
@@ -20,6 +21,10 @@ FILE_TOOLS = {"list": "list_directory", "read": "read_file", "create": "write_fi
 LEGACY_FILE_OPERATIONS = ("list", "read", "create", "edit", "delete", "mkdir")
 FILE_OPERATIONS = tuple(FILE_TOOLS)
 WRITE_OPERATIONS = ("create", "edit", "delete", "mkdir", "patch")
+# GUI-only read capability. Keep it out of portable manifests for clients that
+# negotiate the existing text-file protocol.
+SHOW_IMAGE = "show_image"
+IMAGE_LIMIT = 2 * 1024 * 1024
 _TEXT_LIMIT = 12_000
 _LIST_LIMIT = 80
 _SCAN_LIMIT = 1_000_000
@@ -87,13 +92,14 @@ def _open_directory(path):
 
 
 class FileManager:
-    def __init__(self, project, access, *, config_dir, confirm=None, scratch=None, approval_mode="ask"):
+    def __init__(self, project, access, *, config_dir, confirm=None, scratch=None, approval_mode="ask", check=None):
         validate_file_access(access)
         validate_approval_mode(approval_mode)
         self.project = Path(project).resolve(strict=True)
         self.access = access
         self.config_dir = Path(config_dir).resolve()
         self.confirm = confirm
+        self.check = check
         self.scratch = scratch
         self.approval_mode = approval_mode
         self.private_configs = [self.config_dir]
@@ -135,7 +141,7 @@ class FileManager:
                        if path.is_dir() and (path / "agent.json").is_file()))
 
     def execute(self, operation, path, content=""):
-        if (operation not in FILE_OPERATIONS or self.access == "none"
+        if (operation not in (*FILE_OPERATIONS, SHOW_IMAGE) or self.access == "none"
                 or (operation in WRITE_OPERATIONS and self.access != "write")):
             raise ArvexError("The agent lacks permission for this file operation.")
         if not path or "\x00" in path or len(path) > 4096:
@@ -150,9 +156,11 @@ class FileManager:
         sensitive = _sensitive(target)
         if self.approval_mode != "always" and (not inside or sensitive or operation in WRITE_OPERATIONS):
             if self.confirm is None or self.confirm(operation, target) is not True:
-                if sensitive and operation in ("read", "list", "read_range", "search"):
+                if sensitive and operation in ("read", "list", "read_range", "search", SHOW_IMAGE):
                     raise FileApprovalRequired(target, "Reading sensitive files requires explicit confirmation.")
                 raise OutsideFileAccess(target) if not inside else FileApprovalRequired(target)
+        if self.check is not None:
+            self.check()
         if operation not in ("list", "search") and target in (self.project, target.parent):
             raise ArvexError("Provide a file path for this operation.")
 
@@ -162,6 +170,14 @@ class FileManager:
             if operation == "search":
                 return self._search(target, content)
             with _open_directory(target.parent) as directory:
+                if operation == SHOW_IMAGE:
+                    data = self._read_bytes(directory, target.name, limit=IMAGE_LIMIT)
+                    media_type = ("image/png" if data.startswith(b"\x89PNG\r\n\x1a\n") else
+                                  "image/jpeg" if data.startswith(b"\xff\xd8\xff") else
+                                  "image/webp" if data.startswith(b"RIFF") and data[8:12] == b"WEBP" else None)
+                    if media_type is None:
+                        raise ArvexError("Choose a PNG, JPEG, or WebP image of at most 2 MiB.")
+                    return {"name": target.name, "media_type": media_type, "data": b64encode(data).decode("ascii")}
                 if operation == "read":
                     return self._read(directory, target.name)
                 if operation == "read_range":
@@ -235,6 +251,9 @@ class FileManager:
         return result
 
     def _read(self, directory, name, *, limit=_TEXT_LIMIT):
+        return self._read_bytes(directory, name, limit=limit).decode("utf-8")
+
+    def _read_bytes(self, directory, name, *, limit=_TEXT_LIMIT):
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         expected = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if not stat.S_ISREG(expected.st_mode) or expected.st_nlink != 1:
@@ -253,7 +272,7 @@ class FileManager:
             os.close(descriptor)
         if len(data) > limit:
             raise ArvexError(f"File exceeds the {limit:,}-byte read limit.")
-        return data.decode("utf-8")
+        return data
 
     def _search(self, target, content):
         options = _options(content, {"query", "offset", "limit"})

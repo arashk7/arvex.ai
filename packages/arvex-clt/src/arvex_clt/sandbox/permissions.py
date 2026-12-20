@@ -4,7 +4,7 @@ from pathlib import Path
 
 from ..errors import ArvexError
 from ..tools.file_manager import FileManager, WRITE_OPERATIONS
-from ..tools.permissions import ApprovalRequest, command_warning, validate_approval_mode
+from ..tools.permissions import ApprovalRequest, validate_approval_mode
 from ..tools.scopes import normalize_scope
 from .config import relative_path
 
@@ -73,18 +73,15 @@ class PermissionManager:
                                                   and path.startswith(grant["path"] + "/") for grant in grants):
                 raise ArvexError("This operation is outside the subagent's granted scope.")
             access = levels[min(levels.index(access), levels.index(scope["access"]))]
-        mode = "ask" if "ask" in (self.config.approval_mode, approval_mode) else "always"
+        # Enabling the sandbox grants autonomous work in its disposable copy.
+        # Host approval modes do not add prompts here; network enablement and
+        # applying changes to the original project have separate approval gates.
         if operation == "execute":
             if not self.config.terminal_access or terminal_access is not True:
                 raise ArvexError("Terminal access is disabled by the local sandbox policy.")
             if not content.strip():
                 raise ArvexError("Provide a nonempty sandbox command.")
-            warning = command_warning(content)
-            if mode == "ask" or warning:
-                self.approve(operation, path, content, warning=warning)
         else:
             if access == "none" or operation in WRITE_OPERATIONS and access != "write":
                 raise ArvexError("The local sandbox denies this file operation.")
-            if operation == "delete" or operation in WRITE_OPERATIONS and mode == "ask":
-                self.approve(operation, path, content)
         return {"operation": operation, "path": path, "content": content, "file_access": access, "scope": scope}
