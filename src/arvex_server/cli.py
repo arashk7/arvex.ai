@@ -7,11 +7,12 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from . import ArvexError, create_agent, load_agent, setup
+from . import ArvexError, load_agent, setup
 from .agent import agent_names, is_agent_directory
 from .channels import register_commands
 from .tools.file_manager import FILE_ACCESS
 from .models import MODEL_TIERS
+from . import platform_cli
 from arvex_clt.tools.permissions import console_approval
 from arvex_clt.sandbox.cli import register_commands as register_sandbox_commands, run as run_sandbox
 
@@ -83,6 +84,7 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command")
     setup_parser = commands.add_parser("setup", help="Prepare shared settings and credentials")
     setup_parser.add_argument("--config-dir")
+    setup_parser.add_argument("--user", action="store_true", help="Configure the user-level provider for portable agents")
     setup_parser.add_argument("--model")
     auth = setup_parser.add_mutually_exclusive_group()
     auth.add_argument("--prompt-key", action="store_true", help="Record an OpenAI API key using a hidden prompt")
@@ -95,16 +97,6 @@ def main(argv=None):
     auth.add_argument("--use-api-key", action="store_true", help="Use the configured or environment OpenAI API key")
     setup_parser.add_argument("--reconnect", action="store_true",
                               help="Explicitly reauthorize the selected saved ChatGPT or Claude connection")
-    create = commands.add_parser("create-agent", help="Create an agent in agents/NAME")
-    create.add_argument("name")
-    create.add_argument("--config-dir")
-    create.add_argument("--model")
-    create.add_argument("--model-tier", choices=MODEL_TIERS, help="Use a general model tier (default: balanced)")
-    create.add_argument("--instructions", default=argparse.SUPPRESS)
-    create.add_argument("--file-access", choices=FILE_ACCESS, default="write")
-    create.add_argument("--approval-mode", choices=("ask", "always"), default="ask")
-    create.add_argument("--internet", dest="internet_access", action=argparse.BooleanOptionalAction, default=False,
-                        help="Allow internet tools and request sandbox networking within the executing machine's policy")
     config = commands.add_parser("config", help="View and edit an agent in the current project")
     config.add_argument("name", nargs="?", help="Agent name; optional when exactly one exists here")
     config.add_argument("--show", action="store_true", help="Display settings without interactive editing")
@@ -131,10 +123,14 @@ def main(argv=None):
     history.add_argument("name", nargs="?")
     history.add_argument("--clear", action="store_true", help="Clear chat history while keeping saved memory")
     gui = commands.add_parser("gui", help="Open the project workbench in a browser")
+    gui.add_argument("target", nargs="?", help="Installed agent name or local agent directory")
+    gui.add_argument("--demo", action="store_true", help="Use the offline demo model in the local workbench")
     add_service_options(gui, 9000, inherit=True)
     gui.add_argument("--no-browser", action="store_true", help="Print the address without opening the browser")
     register_commands(commands)
-    register_sandbox_commands(commands)
+    sandbox = register_sandbox_commands(commands)
+    sandbox.add_argument("--agent", dest="sandbox_target", metavar="NAME_OR_DIRECTORY")
+    platform_cli.register(commands)
     args = parser.parse_args(argv)
 
     if args.command is not None and (args.terminal_agent or args.message is not None):
@@ -145,27 +141,32 @@ def main(argv=None):
             launch_parser.error("--host requires --server.")
         if args.command is None and args.port is not None and not args.serve_api:
             parser.error("--port requires --server in terminal mode.")
+        if args.command == "gui" and args.demo and args.serve_api:
+            gui.error("--demo uses the local workbench only.")
     elif args.serve_api or args.host is not None or args.port is not None:
         parser.error("--server, --host, and --port are for terminal chat or gui.")
 
     try:
-        if args.command != "setup" and is_agent_directory(Path.cwd()):
+        if args.command in platform_cli.COMMANDS:
+            return platform_cli.run(args)
+        if args.command not in ("setup", "gui", "sandbox") and is_agent_directory(Path.cwd()):
             raise ArvexError("Run this command from the project directory containing the agent folders.")
         if args.command == "sandbox":
-            run_sandbox(args)
+            from .project_config import sandbox_policy_root
+
+            project = platform_cli.resolve_target(args.sandbox_target).project if args.sandbox_target else Path.cwd()
+            run_sandbox(args, project=project, policy_directory=sandbox_policy_root(project))
         elif args.command == "setup":
+            from .registry import private_directory, registry_path
+
             key = getpass.getpass("OpenAI API key: ") if args.prompt_key else None
             openai = False if args.use_api_key else (True if args.openai else None)
-            print(setup(args.config_dir, api_key=key, model=args.model, openai=openai,
+            config = args.config_dir
+            if config is None and (args.user or is_agent_directory(Path.cwd())):
+                config = private_directory(registry_path()) / "provider"
+            print(setup(config, api_key=key, model=args.model, openai=openai,
                         claude=args.claude is not None, account=args.claude_account or args.claude or args.openai or "default",
                         reconnect=args.reconnect, **({"claude_account": True} if args.claude_account else {})))
-        elif args.command == "create-agent":
-            options = {"instructions": args.instructions} if hasattr(args, "instructions") else {}
-            agent = create_agent(args.name, config_dir=args.config_dir, model=args.model,
-                                 model_tier=args.model_tier,
-                                 file_access=args.file_access, approval_mode=args.approval_mode,
-                                 internet_access=args.internet_access, **options)
-            print(agent.path)
         elif args.command == "agents":
             for name in agent_names():
                 from .workflow import WorkflowStore
@@ -202,12 +203,15 @@ def main(argv=None):
         elif args.command == "gui":
             from .server import serve_gui
 
-            serve_gui(host=args.host, port=args.port, demo=False,
-                      open_browser=not args.no_browser, network=args.serve_api)
-    except (ArvexError, OSError, sqlite3.Error) as error:
+            serve_gui(host=args.host, port=args.port, demo=args.demo,
+                      open_browser=not args.no_browser, network=args.serve_api,
+                      **({"project": platform_cli.resolve_target(args.target).project} if args.target else {}))
+    except (ArvexError, OSError, sqlite3.Error, UnicodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
+        if args.command == "run":
+            return 130
         if args.command == "channel" and args.channel_action != "start":
             print("\nChannel setup cancelled.", file=sys.stderr)
             return 130

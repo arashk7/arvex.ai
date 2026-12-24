@@ -120,7 +120,6 @@ expose the same option:
 ```sh
 arvex config NAME --internet
 arvex config NAME --no-internet
-arvex create-agent NAME --internet
 ```
 
 ```python

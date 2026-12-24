@@ -1,5 +1,6 @@
 """Telegram long polling for an explicitly paired private chat."""
 
+from contextlib import contextmanager
 import getpass
 from functools import partial
 import json
@@ -7,6 +8,7 @@ import os
 import re
 import secrets
 import sys
+from threading import Event
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener
@@ -39,7 +41,8 @@ class TelegramAPI:
         try:
             request = Request(f"https://api.telegram.org/bot{self._token}/{method}",
                               data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
-            with build_opener(NoRedirect).open(request, timeout=40) as response:
+            timeout = payload.get("timeout", 0) + 8 if method == "getUpdates" else 8
+            with build_opener(NoRedirect).open(request, timeout=timeout) as response:
                 body = response.read(2_000_001)
         except HTTPError as error:
             error.close()
@@ -107,40 +110,55 @@ def _start_command(agent):
     return f"arvex channel start --agent {agent.name}"
 
 
-def install(agent, token, bot_id=None, *, show=print):
+def install(agent, token, bot_id=None, *, show=print, on_pairing=None, stop=None):
     """Wait for a private pairing and activate Telegram for this agent."""
-    from ..agent import agents_directory
+    from ..agent import agent_names, agents_directory, load_agent
     from .catalog import change_channel
 
     api = TelegramAPI(token)
+    stop = stop or Event()
     bot_id, username = _bot_details(api, bot_id)
     directory = agent.config_dir / "telegram"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        with FileLock(agent.path / "telegram.lock", timeout=0, mode=0o600), \
+        with FileLock(agent.state_dir / "telegram.lock", timeout=0, mode=0o600), \
                 FileLock(directory / f"{bot_id}.lock", timeout=0, mode=0o600):
             _require_polling(api)
             settings = {"bot_id": bot_id, "username": username}
-            worker = TelegramWorker(agent, api, settings, show=show)
+            worker = TelegramWorker(agent, api, settings, show=show, stop=stop)
             code = secrets.token_urlsafe(16)
-            show(f"Send /pair {code} in a private chat with @{username} within ten minutes.")
-            show("Waiting for Telegram pairing. Press Ctrl+C to cancel.")
-            update_id, user_id, chat_id = worker.wait_for_pairing(code)
+            if on_pairing is None:
+                show(f"Send /pair {code} in a private chat with @{username} within ten minutes.")
+                show("Waiting for Telegram pairing. Press Ctrl+C to cancel.")
+            else:
+                on_pairing(username, code)
+            update_id, user_id, chat_id = worker.wait_for_pairing(code, poll_timeout=2 if on_pairing else 25)
 
             settings.update(user_id=user_id, chat_id=chat_id)
             with FileLock(agents_directory(agent.project, create=True) / ".lock", mode=0o600):
+                if stop.is_set():
+                    raise ArvexError("Telegram pairing stopped.")
                 agent.check_identity()
+                for name in agent_names(agent.project):
+                    if name != agent.name:
+                        _, other_channels = _config(load_agent(name, agent.project))
+                        other_bot = other_channels.get("telegram")
+                        if is_paired(other_bot) and other_bot.get("bot_id") == bot_id:
+                            raise ArvexError(f"This Telegram bot is already paired with {name}.")
                 data, channels = _config(agent)
                 channels["telegram"] = settings
-                data["active_channel"] = "telegram"
+                if on_pairing is None:
+                    data["active_channel"] = "telegram"
                 write_json(directory / f"{bot_id}.json", {"token": token})
                 write_json(agent.path / "agent.json", data)
             worker._checkpoint(update_id)
-            worker._send(chat_id, f"Paired with {agent.name}. Run {_start_command(agent)} to begin chatting.")
+            worker._send(chat_id, f"Paired with {agent.name}." if on_pairing else
+                         f"Paired with {agent.name}. Run {_start_command(agent)} to begin chatting.")
     except Timeout:
         raise ArvexError("Stop the Telegram worker before configuring this channel.") from None
     change_channel(agent.project, "telegram", operation="ensure")
-    show(f"Telegram @{username} (bot ID {bot_id}) is paired and active for {agent.name}. Run {_start_command(agent)}.")
+    if on_pairing is None:
+        show(f"Telegram @{username} (bot ID {bot_id}) is paired and active for {agent.name}. Run {_start_command(agent)}.")
 
 
 def remove(agent):
@@ -148,7 +166,7 @@ def remove(agent):
     from ..agent import agents_directory
 
     try:
-        with FileLock(agent.path / "telegram.lock", timeout=0, mode=0o600), \
+        with FileLock(agent.state_dir / "telegram.lock", timeout=0, mode=0o600), \
                 FileLock(agents_directory(agent.project, create=True) / ".lock", mode=0o600):
             agent.check_identity()
             data, channels = _config(agent)
@@ -167,10 +185,11 @@ def remove(agent):
 
 
 class TelegramWorker:
-    def __init__(self, agent, api, settings, *, show=print, chat=None):
+    def __init__(self, agent, api, settings, *, show=print, chat=None, stop=None):
         self.agent, self.api, self.settings = agent, api, settings
         self.show, self.chat = show, chat
-        self.cursor_path = agent.path / "memory" / "telegram.json"
+        self.stop = stop or Event()
+        self.cursor_path = agent.memory_dir / "telegram.json"
         try:
             cursor = read_json(self.cursor_path)
         except FileNotFoundError:
@@ -180,11 +199,11 @@ class TelegramWorker:
                             or not isinstance(cursor.get("seen_at"), (int, float))):
             raise ArvexError("The Telegram update cursor is invalid.")
 
-    def _updates(self, poll_timeout=25):
+    def _updates(self, poll_timeout=25, *, allowed_updates=("message",)):
         if self.cursor and time.time() - self.cursor["seen_at"] >= _OFFSET_IDLE_SECONDS:
             # After a week without updates, Telegram can restart its sequence at a random ID.
             self.cursor = {}
-        options = {"timeout": poll_timeout, "limit": 20, "allowed_updates": ["message"]}
+        options = {"timeout": poll_timeout, "limit": 20, "allowed_updates": list(allowed_updates)}
         if self.cursor:
             options["offset"] = self.cursor["update_id"] + 1
         updates = self.api.call("getUpdates", **options)
@@ -204,12 +223,14 @@ class TelegramWorker:
         write_json(self.cursor_path, cursor)
         self.cursor = cursor
 
-    def wait_for_pairing(self, code):
+    def wait_for_pairing(self, code, *, poll_timeout=25):
         deadline = time.monotonic() + _PAIRING_SECONDS
         expired = f"Telegram pairing expired. Run {_setup_command(self.agent)} again."
-        while (remaining := deadline - time.monotonic()) > 0:
+        while not self.stop.is_set() and (remaining := deadline - time.monotonic()) > 0:
             try:
-                for update in self._updates(min(25, max(1, int(remaining)))):
+                for update in self._updates(min(poll_timeout, max(1, int(remaining)))):
+                    if self.stop.is_set():
+                        raise ArvexError("Telegram pairing stopped.")
                     if time.monotonic() >= deadline:
                         raise ArvexError(expired)
                     if identity := _private_message(update.get("message")):
@@ -224,34 +245,46 @@ class TelegramWorker:
                 if not error.retryable:
                     raise
                 self.show(f"{error} Retrying Telegram pairing.")
-                time.sleep(min(5, max(0, deadline - time.monotonic())))
+                self.stop.wait(min(5, max(0, deadline - time.monotonic())))
+        if self.stop.is_set():
+            raise ArvexError("Telegram pairing stopped.")
         raise ArvexError(expired)
 
-    def poll(self):
-        for update in self._updates():
+    def poll(self, poll_timeout=25):
+        for update in self._updates(poll_timeout):
+            if self.stop.is_set():
+                return
             reply = self._reply(update.get("message"))
             # Never replay a delivery with an unknown outcome. Agent chat keeps
             # its own receipt if a crash happens before this checkpoint.
             self._checkpoint(update["update_id"])
-            if reply is not None:
+            if reply is not None and not self.stop.is_set():
                 self._send(*reply)
 
     def _send(self, chat_id, text):
         try:
             # Each Python character uses at most two UTF-16 units.
             for start in range(0, len(text), 2048):
+                if self.stop.is_set():
+                    return
                 self.api.call("sendMessage", chat_id=chat_id, text=text[start:start + 2048])
         except TelegramError:
             self.show("Telegram delivery could not be confirmed.")
 
-    def _reply(self, message):
+    def _paired_message(self, message):
         identity = _private_message(message)
         if identity is None:
             return None
-        user_id, chat_id, text = identity
+        user_id, chat_id, _ = identity
         if (self.settings.get("user_id") != user_id or self.settings.get("chat_id") != chat_id
                 or type(message.get("message_id")) is not int):
             return None
+        return identity
+
+    def _reply(self, message):
+        if (identity := self._paired_message(message)) is None:
+            return None
+        _, chat_id, text = identity
         command = text.split(maxsplit=1)[0].split("@", 1)[0]
         if command == "/pair":
             return None
@@ -260,18 +293,18 @@ class TelegramWorker:
         key = f"telegram:{self.settings['bot_id']}:{chat_id}:{message['message_id']}"
         try:
             return chat_id, self.chat(text, message_id=key)
-        except (ClientError, OSError) as error:
+        except (ArvexError, ClientError, OSError) as error:
             self.show(f"Arvex could not answer a Telegram message ({type(error).__name__}).")
             return chat_id, "Arvex could not answer. Check the terminal and try again."
 
-def run(agent, *, show=print):
-    """Listen for messages until the user stops the worker."""
-    from ..server import project_client
+@contextmanager
+def polling_connection(agent):
     from .catalog import require_channel
 
     require_channel(agent, "telegram")
     try:
-        with FileLock(agent.path / "telegram.lock", timeout=0, mode=0o600):
+        with FileLock(agent.state_dir / "telegram.lock", timeout=0, mode=0o600):
+            agent.check_identity()
             data, channels = _config(agent)
             settings = channels.get("telegram")
             if not is_paired(settings) or type(settings.get("bot_id")) is not int or settings["bot_id"] <= 0:
@@ -288,25 +321,39 @@ def run(agent, *, show=print):
                     raise ArvexError(missing_token) from None
                 _, username = _bot_details(api, bot_id)
                 _require_polling(api)
-                with project_client(agent.project, file_access=data.get("file_access", "none"),
-                                    terminal_access=data.get("terminal_access") is True,
-                                    protected_directory=agent.config_dir,
-                                    approval_mode=data.get("approval_mode", "ask"), channel="telegram") as client:
-                    client.agents()
-                    worker = TelegramWorker(agent, api, settings, show=show,
-                                            chat=partial(client.chat, agent.name))
-                    show(f"Telegram @{username} is listening for {agent.name}. Press Ctrl+C to stop.")
-                    while True:
-                        require_channel(agent, "telegram")
-                        try:
-                            worker.poll()
-                        except TelegramError as error:
-                            if not error.retryable:
-                                raise
-                            show(f"{error} Retrying in five seconds.")
-                            time.sleep(5)
+                yield api, data, settings, username
     except Timeout:
         raise ArvexError("A Telegram worker is already running for this agent or bot.") from None
+
+
+def listen(worker, *, poll_timeout=25):
+    from .catalog import require_channel
+
+    while not worker.stop.is_set():
+        require_channel(worker.agent, "telegram")
+        try:
+            worker.poll(poll_timeout)
+        except TelegramError as error:
+            if not error.retryable:
+                raise
+            worker.show(f"{error} Retrying in five seconds.")
+            worker.stop.wait(5)
+
+
+def run(agent, *, show=print):
+    """Listen for messages until the user stops the worker."""
+    from ..server import project_client
+
+    try:
+        with polling_connection(agent) as (api, data, settings, username):
+            with project_client(agent.project, file_access=data.get("file_access", "none"),
+                                terminal_access=data.get("terminal_access") is True,
+                                protected_directory=agent.config_dir,
+                                approval_mode=data.get("approval_mode", "ask"), channel="telegram") as client:
+                client.agents()
+                worker = TelegramWorker(agent, api, settings, show=show, chat=partial(client.chat, agent.name))
+                show(f"Telegram @{username} is listening for {agent.name}. Press Ctrl+C to stop.")
+                listen(worker)
     except ClientError as error:
         raise ArvexError(str(error)) from error
 

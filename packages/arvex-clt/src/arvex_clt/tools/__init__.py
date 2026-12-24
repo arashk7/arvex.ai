@@ -11,7 +11,7 @@ from .permissions import validate_approval_mode
 
 class LocalTools:
     def __init__(self, directory, *, file_access="write", terminal_access=True, protected_directory=None,
-                 confirm=None, approval_mode="ask", scratch=None, sandbox=None, sandbox_client=True):
+                 confirm=None, approval_mode="ask", scratch=None, sandbox=None, sandbox_client=True, sandbox_policy_directory=None):
         self.directory = Path(directory).expanduser().resolve(strict=True)
         config_dir = (self.directory / ".arvexclient" if protected_directory is None
                       else Path(protected_directory).expanduser().resolve())
@@ -22,13 +22,14 @@ class LocalTools:
         self.approval_mode = approval_mode
         self.sandbox_client = sandbox_client
         self.sandbox_config = sandbox
+        self.sandbox_policy_directory = sandbox_policy_directory or self.directory
         self.sandbox = None
         self.lock = RLock()
 
     def sandbox_policy(self):
         from ..sandbox import SandboxConfig, load_config
         if self.sandbox_config is None:
-            return load_config(self.directory, client=self.sandbox_client)
+            return load_config(self.sandbox_policy_directory, client=self.sandbox_client)
         if isinstance(self.sandbox_config, SandboxConfig):
             return SandboxConfig.parse(self.sandbox_config.__dict__)
         return SandboxConfig.parse(self.sandbox_config)

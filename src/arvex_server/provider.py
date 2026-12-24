@@ -159,7 +159,15 @@ def _completed_stream(response, schema=STEP_SCHEMA):
 
 
 class DemoProvider:
-    def step(self, instructions, messages, draft):
+    def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
+        latest = messages[-1]["content"]
+        supported = schema["properties"]["status"]["enum"]
+        if isinstance(latest, str) and latest.startswith("/tool ") and "plugin_tool" in supported:
+            _, _, command = latest.partition(" ")
+            tool, _, arguments = command.partition(" ")
+            return {"status": "plugin_tool", "path": tool, "content": arguments or "{}", "text": ""}
+        if isinstance(latest, str) and latest.startswith("Tool result (quoted JSON):"):
+            return {"status": "final", "text": "Offline demo: " + latest.split("\n", 1)[-1]}
         if draft is None:
             return {"status": "continue", "text": "Prepare an offline echo of the latest request."}
         return {"status": "final", "text": f"Offline demo: {messages[-1]['content']}"}

@@ -5,14 +5,14 @@ from threading import Event, Lock, Thread
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from .settings import ArvexError, config_directory
-from .project_config import update_project_configuration
+from .settings import ArvexError
+from .project_config import provider_root, update_project_configuration
 
 
 class ConnectionManager:
     def __init__(self, project):
         self.project = project
-        self.root = config_directory(project / ".arvex")
+        self.root = provider_root(project)
         self.lock = Lock()
         self.jobs = {}
         self.closed = False

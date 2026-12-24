@@ -2,7 +2,8 @@
 
 from arvex_clt.tools import LocalTools
 
-from ..settings import ArvexError, read_json
+from ..agent_graph import effective_approval_mode, workflow_settings
+from ..settings import ArvexError
 from .file_manager import validate_file_access
 
 
@@ -24,7 +25,7 @@ def internet_access(data):
 
 def permission_state(data):
     return {key: data.get(key) for key in ("file_access", "terminal_access", "approval_mode", "internet_access",
-                                          "subagent_access", "subagents_enabled", "config_dir")}
+                                          "subagent_access", "subagents_enabled", "config_dir", "agent_graph")}
 
 
 class PluginServices:
@@ -32,7 +33,8 @@ class PluginServices:
         self.agent, self.confirm = agent, confirm
         self.check = check
         self.tools = LocalTools(agent.project, protected_directory=agent.config_dir, confirm=confirm,
-                                scratch=agent.path / ".cache", sandbox_client=False)
+                                scratch=agent.path / ".cache", sandbox_client=False,
+                                sandbox_policy_directory=agent.sandbox_policy_directory)
 
     def execute(self, operation, path, content, *, scope=None, check=None):
         with self.tools.lock:
@@ -40,13 +42,13 @@ class PluginServices:
 
     def _execute(self, operation, path, content, *, scope=None, check=None):
         self.agent.check_identity()
-        data = read_json(self.agent.path / "agent.json")
+        data = workflow_settings(self.agent)
         name = "terminal" if operation == "execute" else "filesystem"
         if name not in connected_tools(data):
             raise ArvexError(f"The {name} plugin is disabled for this agent.")
         self.tools.files.access = data.get("file_access", "none")
         self.tools.terminal_access = "terminal" in connected_tools(data)
-        self.tools.approval_mode = data.get("approval_mode", "ask")
+        self.tools.approval_mode = effective_approval_mode(data)
         policy = self.tools.sandbox_policy()
         def revalidate():
             self.agent.check_identity()
@@ -54,7 +56,7 @@ class PluginServices:
                 self.check()
             if check is not None:
                 check()
-            if (permission_state(read_json(self.agent.path / "agent.json")) != permission_state(data)
+            if (permission_state(workflow_settings(self.agent)) != permission_state(data)
                     or self.tools.sandbox_policy() != policy):
                 raise ArvexError("Tool permissions changed while the operation was pending. Request it again under the current permissions.")
         return self.tools.execute(operation, path, content, scope=scope, internet_access=internet_access(data), check=revalidate)

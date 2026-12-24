@@ -131,6 +131,12 @@ class FileManager:
             return True
         if any(target.is_relative_to(directory) for directory in self.private_configs):
             return True
+        if self.config_dir.name == "provider" and (self.config_dir.parent / "registry.json").is_file() and target.is_relative_to(self.config_dir.parent):
+            return True
+        if (self.project / "agent.json").is_file() and (self.project / "instructions.md").is_file():
+            if any(target.is_relative_to(self.project / name) for name in
+                   ("agent.json", "instructions.md", "workflows", "evals", "skills", "memory", "state")):
+                return True
         if self.scratch is not None and target.is_relative_to(self.scratch):
             return False
         agents = self.project / "agents"

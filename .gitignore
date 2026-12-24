@@ -22,9 +22,12 @@ tests/*
 !tests/test_structured.py
 !tests/test_loop_safety.py
 !tests/test_chat_images.py
+!tests/test_agent_platform.py
+!tests/test_packages.py
 !tests/cli_fixture.py
 /agents/
 .arvex/
 .arvex-gui/
 .arvex-sandbox/
+.arvex-scaffold.lock
 test_projs

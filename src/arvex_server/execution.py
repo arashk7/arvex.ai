@@ -1,5 +1,6 @@
 """Bounded context and private execution evidence; no extra inference calls."""
 
+from contextlib import contextmanager
 from hashlib import sha256
 import json
 import re
@@ -106,13 +107,46 @@ def project_token_usage(project):
 
 
 class ExecutionTrace:
-    def __init__(self, agent, *, worker="main", max_calls=32, on_usage=None):
+    def __init__(self, agent, *, worker="main", max_calls=32, on_usage=None, channel=None, graph_revision="",
+                 record_actions=True, max_cost=None, pricing=None):
         self.store = WorkflowStore(agent)
         self.id, self.worker = uuid4().hex, worker
         if type(max_calls) is not int or not 1 <= max_calls <= 32:
             raise ArvexError("max_model_calls must be between 1 and 32.")
         self.max_calls, self.calls = max_calls, 0
         self.on_usage = on_usage
+        self.channel, self.graph_revision = channel, graph_revision
+        self.record_actions = record_actions
+        self.max_cost, self.pricing, self.cost = max_cost, pricing, 0.0
+
+    @contextmanager
+    def run(self):
+        from .approval_store import ApprovalPending
+
+        started = time.time()
+        with self.store.connect() as db:
+            db.execute("INSERT INTO turn_runs(id, channel, revision, started, status) VALUES (?, ?, ?, ?, 'running')",
+                       (self.id, self.channel, self.graph_revision, started))
+            db.execute("DELETE FROM turn_runs WHERE id NOT IN "
+                       "(SELECT id FROM turn_runs WHERE started >= ? ORDER BY started DESC LIMIT 200)",
+                       (started - 30 * 86400,))
+            db.execute("DELETE FROM run_actions WHERE run_id NOT IN (SELECT id FROM turn_runs)")
+        status = "failed"
+        try:
+            yield
+            status = "completed"
+        except ApprovalPending:
+            status = "waiting"
+            raise
+        finally:
+            with self.store.connect() as db:
+                db.execute("UPDATE turn_runs SET status = ?, finished = ? WHERE id = ?", (status, time.time(), self.id))
+
+    def action(self, operation, status, duration):
+        if self.channel is not None and self.record_actions:
+            with self.store.connect() as db:
+                db.execute("INSERT INTO run_actions(run_id, operation, status, duration_seconds) VALUES (?, ?, ?, ?)",
+                           (self.id, operation, status, round(duration, 3)))
 
     def artifact(self, operation, result):
         text = json.dumps(result, ensure_ascii=False)
@@ -148,6 +182,8 @@ class ExecutionTrace:
                 "truncated": len(row[0]) < row[1], "sha256": row[2]}
 
     def call(self, provider, instructions, messages, draft, *, context, **options):
+        if self.max_cost is not None and self.cost >= self.max_cost:
+            raise ArvexError("The turn reached its configured estimated cost limit.")
         if self.calls >= self.max_calls:
             raise ArvexError("The turn reached its configured model-call limit.")
         self.calls += 1
@@ -168,6 +204,14 @@ class ExecutionTrace:
                                if key in _TOKEN_FIELDS
                                and type(count) is int and count >= 0} if isinstance(usage, dict) else {}}
             totals = _call_usage(value)
+            if self.pricing and "input_tokens" in value["usage"] and "output_tokens" in value["usage"]:
+                cost = (value["usage"]["input_tokens"] * self.pricing["input_per_million"]
+                        + value["usage"]["output_tokens"] * self.pricing["output_per_million"]) / 1_000_000
+                self.cost += cost
+                value["estimated_cost_usd"] = round(cost, 9)
+            elif self.max_cost is not None:
+                # Unknown totals cannot authorize any more calls in this run.
+                self.cost = self.max_cost
             if self.on_usage is not None:
                 self.on_usage(totals)
             with self.store.connect() as db:
@@ -247,6 +291,26 @@ def execution_report(agent):
     calls = [{"run_id": row[0], "worker": row[1], "created": row[2], **json.loads(row[3])} for row in rows]
     totals = {"calls": len(calls), "usage_reported_calls": sum(bool(call["usage"]) for call in calls),
               "duration_seconds": round(sum(call["duration_seconds"] for call in calls), 3)}
+    if any("estimated_cost_usd" in call for call in calls):
+        totals["estimated_cost_usd"] = round(sum(call.get("estimated_cost_usd", 0) for call in calls), 9)
     for key in ("input_tokens", "output_tokens", "cached_input_tokens", "cache_creation_input_tokens"):
         totals[key] = sum(call["usage"].get(key, 0) for call in calls)
     return {"calls": calls[:30], "totals": totals, "retention_days": 30}
+
+
+def recent_runs(agent):
+    store = WorkflowStore(agent)
+    if not store.path.exists():
+        return []
+    now = time.time()
+    with store.connect() as db:
+        runs = [dict(row) for row in db.execute(
+            "SELECT id, channel, revision, started, finished, status FROM turn_runs "
+            "WHERE started >= ? ORDER BY started DESC LIMIT 20", (now - 30 * 86400,))]
+        for run in runs:
+            if run["status"] == "running" and now - run["started"] >= 240:
+                run["status"] = "interrupted"
+            run["actions"] = [dict(row) for row in db.execute(
+                "SELECT operation, status, duration_seconds FROM run_actions WHERE run_id = ? ORDER BY id", (run["id"],))]
+            run["model_calls"] = db.execute("SELECT COUNT(*) FROM model_calls WHERE run_id = ?", (run["id"],)).fetchone()[0]
+    return runs

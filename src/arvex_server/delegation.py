@@ -15,6 +15,7 @@ from arvex_clt.tools.permissions import ApprovalRequest
 from arvex_clt.tools.file_manager import FILE_OPERATIONS
 from arvex_clt.tools.scopes import ScopedFileManager, normalize_scope
 
+from .agent_graph import effective_approval_mode
 from .models import MODEL_TIERS
 from .settings import ArvexError, read_json
 from .skills import load_skill, skill_instructions
@@ -140,7 +141,7 @@ class ScopedTools:
             return self.session.files.execute_scoped(operation, path, content, {"paths": self.scope, "access": access}, cancelled=self.cancelled)
         if self.session.files is not None and self.session.files.plugins.tools.sandbox_policy().enabled:
             return self.session.files.execute_scoped(operation, path, content, {"paths": self.scope, "access": access}, check=revalidate)
-        approved = self.write_granted or parent.get("approval_mode", "ask") == "always"
+        approved = self.write_granted or effective_approval_mode(parent) == "always"
         return ScopedFileManager(self.session.agent.project, access, scope=self.scope,
                                  config_dir=self.session.agent.config_dir,
                                  approval_mode="always" if approved else "ask", check=revalidate).execute(operation, path, content)
@@ -154,7 +155,7 @@ class ScopedTools:
 
 
 class WorkSession:
-    def __init__(self, agent, files, *, confirm=None, remote=False):
+    def __init__(self, agent, files, *, confirm=None, remote=False, capabilities=None, fixed_model=False):
         self.agent, self.files, self.confirm, self.remote = agent, files, confirm, remote
         self.store = WorkflowStore(agent)
         self.plan = Planning(self.store)
@@ -163,6 +164,9 @@ class WorkSession:
         self.batch_request_namespace = uuid4().hex
         self.deadline = time.monotonic() + 240
         self.settings = read_json(agent.path / "agent.json")
+        self.fixed_model = fixed_model
+        if capabilities is not None:
+            self.settings.update(planning_enabled="planning" in capabilities, subagents_enabled="delegation" in capabilities)
         self.waiting = False
         self.paused_workers = []
         self.reported = set()
@@ -228,8 +232,9 @@ class WorkSession:
                 "Keep child history by default until the result is checked and tested. Use 'review_subagent' with the child ID in path "
                 "and JSON content {verified:true,evidence:what was actually checked,clear_history:false} to record verification. "
                 "Only after verification, you may use clear_history:true to remove that completed child's history, or retain it for more testing. "
-                "Use verified:false if checks fail. Never claim tests passed without evidence. You can review or clear only your own children. "
-                "Use 'select_model' with the desired tier in path to switch your own model for this turn if appropriate.")
+                "Use verified:false if checks fail. Never claim tests passed without evidence. You can review or clear only your own children.")
+        if not self.fixed_model:
+            text += " Use 'select_model' with the desired tier in path to switch your own model for this turn if appropriate."
         text += "\nAvailable agent templates: " + json.dumps(agent_names(self.agent.project))
         if self.paused_workers:
             text += "\nUse 'list_subagents' to retrieve results from your previous paused turn when resuming the same task."
@@ -250,7 +255,9 @@ class WorkSession:
         operations = []
         if self.settings.get("subagents_enabled", True):
             operations += ["spawn_subagent", "spawn_subagents", "message_subagent", "wait_subagents",
-                           "list_subagents", "cancel_subagent", "select_model", "review_subagent"]
+                           "list_subagents", "cancel_subagent", "review_subagent"]
+            if not self.fixed_model:
+                operations.append("select_model")
         if self.settings.get("planning_enabled", False):
             operations += ["plan", "plan_step", "ask_user", "cancel_plan"]
         return operations
@@ -390,7 +397,7 @@ class WorkSession:
 
     def spawn(self, data):
         self.agent.check_identity()
-        with FileLock(self.agent.path / ".delegation.lock", mode=0o600):
+        with FileLock(self.agent.state_dir / ".delegation.lock", mode=0o600):
             return self._spawn(data)
 
     def _spawn(self, data):
@@ -447,7 +454,7 @@ class WorkSession:
         write_granted = False
         sandboxed = (not self.remote and self.files is not None
                      and self.files.plugins.tools.sandbox_policy().enabled)
-        if access == "write" and not self.remote and not sandboxed and current.get("approval_mode", "ask") != "always":
+        if access == "write" and not self.remote and not sandboxed and effective_approval_mode(current) != "always":
             request = ApprovalRequest("delegate_write", self.agent.project, json.dumps(scope),
                                       f"Allow {template.name}'s subagent ({tier}) to write only these paths for this task: {task[:400]}?")
             if self.confirm is None or self.confirm(request) is not True:

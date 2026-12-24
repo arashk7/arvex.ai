@@ -6,7 +6,7 @@ const isActive = (task) => ["queued", "running"].includes(task.status);
 const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
 const agentSize = { width: 212, height: 84 };
 const workerSize = { width: 132, height: 68 };
-const agentActions = [["chat", "Chat", MessageSquare], ["settings", "Configuration", Settings2], ["instructions", "Instructions", FileText], ["skills", "Skills", Sparkles], ["activity", "Activity & subagents", Activity]];
+const agentActions = [["chat", "Chat", MessageSquare], ["graph", "Workflow", GitBranch], ["settings", "Configuration", Settings2], ["instructions", "Instructions", FileText], ["skills", "Skills", Sparkles], ["activity", "Activity & subagents", Activity]];
 const skillColors = ["#f3a83b", "#37c79a", "#55a9f5", "#b28afb", "#ef77ad", "#39c6d6", "#f2806b", "#97bd52"];
 
 function SkillLights({ skills, onSelect }) {
@@ -117,13 +117,22 @@ function layoutGraph(agents, states, clients, placements) {
   return { families, peers, placed };
 }
 
-export function Constellation({ treeOpen, onToggleTree, agents, states, clients, usage, project, selectedAgent, placementRequest, onSelect, onSelectChild, onSelectClient, onDeleteChild, onCreate, onSettings }) {
+export function Constellation({ treeOpen, onToggleTree, agents, states, clients, usage, project, selectedAgent, placementRequest, onSelect, onSelectChild, onSelectClient, onDeleteChild, onCreate, onSettings, workflowAgent, children }) {
   const ref = useRef(null), gesture = useRef(null), suppressClick = useRef(false), fitted = useRef(false);
   const [size, setSize] = useState({ width: 1200, height: 800 });
   const [camera, setCamera] = useState({ x: 600, y: 400, scale: 1 });
   const [placements, setPlacements] = useState({});
   const [menu, setMenu] = useState(null), [query, setQuery] = useState("");
+  const [zooming, setZooming] = useState(false);
+  const previousWorkflow = useRef("");
   const { families, peers, placed } = useMemo(() => layoutGraph(agents, states, clients, placements), [agents, states, clients, placements]);
+  const workflowFamily = families.find((family) => family.name === workflowAgent);
+  const workflowScale = clamp(size.width / agentSize.width * .8, 2, 6);
+  const view = workflowFamily ? {
+    x: size.width / 2 - workflowFamily.center.x * workflowScale,
+    y: size.height / 2 - workflowFamily.center.y * workflowScale,
+    scale: workflowScale,
+  } : camera;
   const projectName = project?.split(/[\\/]/).filter(Boolean).at(-1) || "Project";
   const workers = states.flatMap((state) => state.subagents || []);
   const busy = clients.some((client) => client.status === "running") || families.some((family) => family.working || family.children.some(isActive));
@@ -144,15 +153,28 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
   const previousSize = useRef(size);
   useEffect(() => { const previous = previousSize.current; setCamera((current) => ({ ...current, x: current.x + (size.width - previous.width) / 2, y: current.y + (size.height - previous.height) / 2 })); previousSize.current = size; }, [size]);
   useEffect(() => { if (placementRequest) { setPlacements((current) => ({ ...current, [placementRequest.name]: placementRequest.point })); } }, [placementRequest]);
+  useLayoutEffect(() => {
+    const previous = previousWorkflow.current;
+    previousWorkflow.current = workflowAgent;
+    if (!workflowAgent && !previous) return;
+    setZooming(true);
+    if (!workflowAgent) {
+      const index = agents.indexOf(previous);
+      const action = ref.current.querySelector(`[data-agent-index="${index}"] .graph-node-menu`);
+      (action || ref.current).focus({ preventScroll: true });
+    }
+    const timer = setTimeout(() => setZooming(false), 290);
+    return () => clearTimeout(timer);
+  }, [workflowAgent]);
   function zoom(factor, point = { x: size.width / 2, y: size.height / 2 }) {
     setCamera((current) => { const scale = clamp(current.scale * factor, .2, 2); return { scale, x: point.x - (point.x - current.x) * scale / current.scale, y: point.y - (point.y - current.y) * scale / current.scale }; });
     setMenu(null);
   }
   useEffect(() => {
     const element = ref.current;
-    const wheel = (event) => { if (event.target.closest(".graph-search, .constellation-menu, .canvas-controls")) return; event.preventDefault(); const box = element.getBoundingClientRect(); zoom(Math.exp(-clamp(event.deltaY, -100, 100) * .004), { x: event.clientX - box.left, y: event.clientY - box.top }); };
+    const wheel = (event) => { if (workflowAgent || event.target.closest(".graph-search, .constellation-menu, .canvas-controls")) return; event.preventDefault(); const box = element.getBoundingClientRect(); zoom(Math.exp(-clamp(event.deltaY, -100, 100) * .004), { x: event.clientX - box.left, y: event.clientY - box.top }); };
     element.addEventListener("wheel", wheel, { passive: false }); return () => element.removeEventListener("wheel", wheel);
-  }, [size]);
+  }, [size, workflowAgent]);
   function worldPoint(event) { const box = ref.current.getBoundingClientRect(); return { x: (event.clientX - box.left - camera.x) / camera.scale, y: (event.clientY - box.top - camera.y) / camera.scale }; }
   function openMenu(event, agent, child, anchor) {
     event.preventDefault(); event.stopPropagation();
@@ -179,17 +201,18 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
   function focusFamily(family) { setCamera({ scale: 1, x: size.width / 2 - family.center.x, y: size.height / 2 - family.center.y }); setQuery(""); ref.current.querySelector(`[data-agent-index="${agents.indexOf(family.name)}"] .graph-agent-button`)?.focus(); }
   function keyboardMenu(event, agent, child) { if (event.key === "ContextMenu" || event.key === "F10" && event.shiftKey) openMenu(event, agent, child); }
   const searchResults = families.filter((family) => family.name.toLowerCase().includes(query.trim().toLowerCase()) || family.children.some((child) => child.name.toLowerCase().includes(query.trim().toLowerCase())));
-  return <section ref={ref} className={`constellation-canvas ${busy ? "has-live-work" : ""}`} aria-label="Live agent constellation" tabIndex={0}
-    onPointerDown={(event) => start(event)} onPointerMove={move} onPointerUp={stop} onPointerCancel={stop}
-    onContextMenu={(event) => openMenu(event)} onKeyDown={(event) => {
-      if (event.target !== event.currentTarget) return;
+  return <section ref={ref} className={`constellation-canvas ${busy ? "has-live-work" : ""} ${zooming ? "camera-transition" : ""}`} aria-label="Live agent constellation" tabIndex={workflowAgent ? -1 : 0}
+    onPointerDown={workflowAgent ? undefined : start} onPointerMove={move} onPointerUp={stop} onPointerCancel={stop}
+    onContextMenu={workflowAgent ? undefined : (event) => openMenu(event)} onKeyDown={(event) => {
+      if (workflowAgent || event.target !== event.currentTarget) return;
       if (event.key === "Home") { event.preventDefault(); fit(); }
       if (event.key === "+" || event.key === "=") zoom(1.2);
       if (event.key === "-") zoom(1 / 1.2);
       if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) { event.preventDefault(); setCamera((current) => ({ ...current, x: current.x + (event.key === "ArrowLeft" ? 60 : event.key === "ArrowRight" ? -60 : 0), y: current.y + (event.key === "ArrowUp" ? 60 : event.key === "ArrowDown" ? -60 : 0) })); }
     }}>
-    <div className="canvas-aura" aria-hidden="true" /><div className="canvas-grid" style={{ backgroundSize: `${30 * camera.scale}px ${30 * camera.scale}px`, backgroundPosition: `${camera.x}px ${camera.y}px` }} aria-hidden="true" />
-    <div className="constellation-world" style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.scale})` }}>
+    <div className="constellation-view" inert={workflowAgent ? "" : undefined}>
+    <div className="canvas-aura" aria-hidden="true" /><div className="canvas-grid" style={{ backgroundSize: `${30 * view.scale}px ${30 * view.scale}px`, backgroundPosition: `${view.x}px ${view.y}px` }} aria-hidden="true" />
+    <div className="constellation-world" style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}>
       <svg className="graph-lines" aria-hidden="true"><defs><radialGradient id="project-aura"><stop stopColor="var(--accent)" stopOpacity=".15" /><stop offset="1" stopColor="var(--accent)" stopOpacity="0" /></radialGradient></defs>
         <circle r="480" fill="url(#project-aura)" /><g className="graph-orbits" fill="none"><ellipse rx="330" ry="235" /><ellipse rx="490" ry="355" /><ellipse rx="185" ry="310" transform="rotate(-35)" /><path d="M-750 0H750M0-600V600" strokeDasharray="3 14" /></g>
         {families.map((family) => <React.Fragment key={family.name}>
@@ -230,17 +253,23 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
     <div className="canvas-controls" aria-label="Canvas controls"><button aria-label="Zoom out" onClick={() => zoom(1 / 1.2)}><ZoomOut size={17} /></button><output aria-label="Canvas zoom">{Math.round(camera.scale * 100)}%</output><button aria-label="Zoom in" onClick={() => zoom(1.2)}><ZoomIn size={17} /></button><span /><button aria-label="Fit constellation" title="Fit constellation (Home)" onClick={fit}><Focus size={17} /></button></div>
     <div className="canvas-help">Drag to explore<span>·</span>Scroll to zoom<span>·</span>Right-click a node for actions</div>
     {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} onSelect={onSelect} onSelectChild={onSelectChild} onDeleteChild={onDeleteChild} onCreate={onCreate} onSettings={onSettings} onFit={fit} />}
+    </div>
+    {children}
   </section>;
 }
 
-export function WorkspaceWindow({ window: item, active, title, icon: Icon = Command, status, activity, onClose, onMinimise, children, actions }) {
+export function WorkspaceWindow({ window: item, active, title, icon: Icon = Command, status, activity, onClose, onMinimise, onWorkflow, children, actions }) {
   const ref = useRef(null);
-  const [maximised, setMaximised] = useState(false);
+  const [expanded, setMaximised] = useState(false);
   const titleId = React.useId();
   useEffect(() => { if (active && !item.minimised) ref.current.focus({ preventScroll: true }); }, [active, item.minimised]);
-  return <section ref={ref} role="dialog" aria-labelledby={titleId} tabIndex={-1} hidden={!active || item.minimised} className={`constellation-window ${maximised ? "is-maximised" : ""}`}>
-    <header className="constellation-window-bar" onDoubleClick={(event) => { if (!event.target.closest("button")) setMaximised(!maximised); }}>
-      <span className="window-icon"><Icon size={17} /></span><h2 id={titleId}>{title}</h2>{status && <Status value={status} activity={activity} />}<div className="window-actions"><button aria-label={`Minimise ${title}`} onClick={onMinimise}><Minus size={16} /></button><button aria-label={`${maximised ? "Restore" : "Maximise"} ${title}`} onClick={() => setMaximised(!maximised)}><Maximize2 size={14} /></button><button aria-label={`Close ${title}`} onClick={onClose}><X size={17} /></button></div>
+  return <section ref={ref} role="dialog" aria-labelledby={titleId} tabIndex={-1} hidden={!active || item.minimised} className={`constellation-window ${expanded ? "is-maximised" : ""}`}>
+    <header className="constellation-window-bar" onDoubleClick={(event) => { if (!event.target.closest("button")) setMaximised(!expanded); }}>
+      <span className="window-icon"><Icon size={17} /></span><h2 id={titleId}>{title}</h2>{status && <Status value={status} activity={activity} />}
+      <div className="window-actions">
+        {onWorkflow && <button aria-label="Open workflow" title="Open workflow" onClick={onWorkflow}><GitBranch size={16} /></button>}
+        <button aria-label={`Minimise ${title}`} onClick={onMinimise}><Minus size={16} /></button><button aria-label={`${expanded ? "Restore" : "Maximise"} ${title}`} onClick={() => setMaximised(!expanded)}><Maximize2 size={14} /></button><button aria-label={`Close ${title}`} onClick={onClose}><X size={17} /></button>
+      </div>
     </header>
     {actions && <nav className="window-shortcuts" role="tablist" aria-label={`${item.agent || "Project settings"} tabs`}>{actions}</nav>}
     <div className="constellation-window-content">{children}</div>

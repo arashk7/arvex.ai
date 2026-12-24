@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Activity, ArrowRight, Check, Circle, GitBranch, ListChecks, Loader2, MessageSquare, Plus, Send, ShieldCheck, Sparkles, Square, Trash2, X, Zap } from "lucide-react";
+import { Activity, ArrowRight, Check, ChevronRight, Circle, GitBranch, ListChecks, Loader2, MessageSquare, Plus, Send, ShieldCheck, Sparkles, Square, Trash2, X, Zap } from "lucide-react";
 
 export function useLiveData(api, path, interval = 1500, revision = 0) {
   const [state, setState] = useState({ loading: true });
@@ -90,11 +90,25 @@ function ExecutionUsage({ name, api }) {
     {error && <p className="error" role="alert">{error}</p>}
     {!data && !error && <p>Loading usage…</p>}
     {totals && <><p>{format(totals.calls)} model calls · {totals.duration_seconds}s in model requests</p>
+      {totals.estimated_cost_usd !== undefined && <p>Estimated model cost ${totals.estimated_cost_usd.toFixed(5)}</p>}
       <p>{format(totals.input_tokens)} input · {format(totals.output_tokens)} output · {format(totals.cached_input_tokens)} cached input · {format(totals.cache_creation_input_tokens)} cache creation tokens</p>
       <p className="field-note">Provider usage available for {format(totals.usage_reported_calls)} of {format(totals.calls)} calls. OpenAI cached tokens are included in input; Claude cache reads and creation are separate counters. Shows up to 2,000 calls over {data.retention_days} days. These are usage counters, not a bill.</p>
       {!!data.calls.length && <div className="execution-calls"><table><caption>Recent model requests</caption><thead><tr><th>Model / worker</th><th>Duration</th><th>Context characters</th><th>Omitted messages</th></tr></thead><tbody>{data.calls.slice(0, 10).map((call, index) => <tr key={`${call.run_id}-${index}`}><td>{call.model}<small>{call.provider || "unknown"} · {call.context.phase === "memory_recap" ? "Memory recap" : call.worker === "main" ? "Main agent" : "Subagent"} · {call.status}</small></td><td>{call.duration_seconds}s</td><td>{format(call.context.selected_characters)} / {format(call.context.limit_characters)}</td><td>{format(call.context.omitted_messages)}</td></tr>)}</tbody></table></div>}
     </>}
   </div>;
+}
+
+function RunHistory({ name, api }) {
+  const { data, error } = useLiveData(api, `/v1/agents/${encodeURIComponent(name)}/runs`, 3000);
+  if (error) return <p className="error" role="alert">{error}</p>;
+  if (!data) return <p role="status">Loading runs…</p>;
+  if (!data.runs.length) return <p className="field-note">Run the agent to see its trace here.</p>;
+  return <div className="run-list">{data.runs.map((run) => <details key={run.id}><summary><ChevronRight size={13} />
+    <strong>{run.channel}</strong><Status value={run.status} />
+    <span>{run.model_calls} model calls</span><time dateTime={new Date(run.started * 1000).toISOString()}>{new Date(run.started * 1000).toLocaleString()}</time></summary>
+    <p className="field-note">Workflow revision {run.revision.slice(0, 12)}{run.finished && ` · ${(run.finished - run.started).toFixed(2)}s`}</p>
+    {!!run.actions.length && <ol>{run.actions.map((action, index) => <li key={index}>{action.operation.replaceAll("_", " ")} · {action.status} · {action.duration_seconds}s</li>)}</ol>}
+  </details>)}</div>;
 }
 
 export function WorkPanel({ name, api, expanded = false, revision = 0, onWorkChange, usage }) {
@@ -104,6 +118,7 @@ export function WorkPanel({ name, api, expanded = false, revision = 0, onWorkCha
   const data = live.data;
   const [selected, setSelected] = useState(""), [creating, setCreating] = useState(false), [error, setError] = useState("");
   const [showUsage, setShowUsage] = useState(false);
+  const [showRuns, setShowRuns] = useState(false);
   function refreshWork() {
     setLocalRevision((value) => value + 1);
     onWorkChange?.();
@@ -140,6 +155,7 @@ export function WorkPanel({ name, api, expanded = false, revision = 0, onWorkCha
       <div><dt>Combined</dt><dd><TokenCount usage={usage.total} /></dd></div>
     </dl>}
     <details className="execution-section" onToggle={(event) => setShowUsage(event.currentTarget.open)}><summary><Zap size={15} /> Usage and context</summary>{showUsage && <ExecutionUsage name={name} api={api} />}</details>
+    <details className="execution-section" onToggle={(event) => setShowRuns(event.currentTarget.open)}><summary><Activity size={15} /> Run history</summary>{showRuns && <RunHistory name={name} api={api} />}</details>
     <section className="plan-section"><div className="panel-section-title"><h3><ListChecks size={16} /> Task plan</h3>{plan && <span>{completed}/{plan.steps.length}</span>}</div>
       {plan ? <><progress value={completed} max={plan.steps.length} aria-label="Plan completion" /><ol className="plan-steps">{plan.steps.map((step, index) => <li key={index} data-status={step.status}><span className="step-mark">{step.status === "completed" ? <Check size={13} /> : step.status === "in_progress" ? <Loader2 className="spin" size={13} /> : index + 1}</span><div><span>{step.title}</span><small>{step.status.replaceAll("_", " ")}</small></div></li>)}</ol>{plan.question && <p className="waiting-question"><MessageSquare size={15} />{plan.question}</p>}</> : <div className="plan-empty"><svg viewBox="0 0 160 65" fill="none" aria-hidden="true"><path d="M20 33H140" stroke="var(--line)" strokeDasharray="4 5" />{[25,80,135].map((x, i) => <g key={x}><path d={`M${x} 19l14 14-14 14-14-14Z`} fill="var(--surface)" stroke="var(--accent)" opacity={1 - i * .2} /><circle cx={x} cy="33" r="3" fill="var(--accent)" /></g>)}</svg><p>{data?.capabilities?.planning ? "Complex tasks start with a plan. Steps appear here as your agent works." : "Enable planning in Configuration to break complex tasks into clear steps."}</p></div>}
     </section>

@@ -11,6 +11,7 @@ from .tools.file_manager import WRITE_OPERATIONS, validate_file_access
 from arvex_clt.tools.permissions import validate_approval_mode
 from arvex_clt.sandbox import ToolRouter
 from .tools.mcp_client import ToolConnections
+from .agent_graph import AgentGraph, effective_approval_mode, workflow_settings
 from .tools.plugins import internet_access
 from arvex_clt.tools.file_manager import LEGACY_FILE_OPERATIONS
 
@@ -24,7 +25,7 @@ class ClientDisconnected(Exception):
 
 
 class RemoteTurn:
-    def __init__(self, agent, message, message_id, file_access, terminal_access, demo, *, file_operations=None, client=None):
+    def __init__(self, agent, message, message_id, file_access, terminal_access, demo, *, file_operations=None, client=None, channel="client"):
         self.id = uuid4().hex
         self.agent, self.demo = agent, demo
         self.message, self.message_id = message, message_id
@@ -43,19 +44,22 @@ class RemoteTurn:
         self.created = time.monotonic()
         self.internet = None
         self.client = client
+        self.channel = channel
         self.on_usage = client.record_usage if client is not None else None
 
     def run(self):
         try:
             self.internet = ToolConnections(self.agent)
             self.internet.turn_check = lambda: self.turn_check() if self.turn_check is not None else None
-            self.internet.start(internet_only=True)
+            graph = AgentGraph(workflow_settings(self.agent))
+            if graph.accepts(self.channel) and graph.allows("mcp"):
+                self.internet.start(internet_only=True)
             if self.cancelled:
                 raise ClientDisconnected("The client turn was cancelled.")
             # Receipts for remote-client turns cannot collide with normal chat requests.
             receipt = "client:" + sha256(self.message_id.encode()).hexdigest()
             answer = self.agent._chat(self.message, demo=self.demo, files=self, message_id=receipt,
-                                      tool_access=self.permissions(), remote=True)
+                                      tool_access=self.permissions(), remote=True, channel=self.channel)
             with self.condition:
                 self.answer = answer
         except Exception as error:
@@ -93,13 +97,13 @@ class RemoteTurn:
 
     def permissions(self):
         self.agent.check_identity()
-        data = read_json(self.agent.path / "agent.json")
+        data = workflow_settings(self.agent)
         validate_file_access(data.get("file_access", "none"))
         validate_approval_mode(data.get("approval_mode", "ask"))
         levels = ("none", "read", "write")
         access = levels[min(levels.index(data.get("file_access", "none")), levels.index(self.file_access))]
         return {"file_access": access, "terminal_access": data.get("terminal_access") is True and self.terminal_access,
-                "approval_mode": data.get("approval_mode", "ask"), "internet_access": internet_access(data)}
+                "approval_mode": effective_approval_mode(data), "internet_access": internet_access(data)}
 
     def execute(self, operation, path, content):
         with self.tool_lock:

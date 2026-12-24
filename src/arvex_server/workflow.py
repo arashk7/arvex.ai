@@ -35,7 +35,7 @@ def operation_activity(operation):
 class WorkflowStore:
     def __init__(self, agent):
         self.agent = agent
-        self.path = agent.path / "work.sqlite3"
+        self.path = agent.state_dir / "work.sqlite3"
 
     @contextmanager
     def connect(self):
@@ -65,6 +65,15 @@ class WorkflowStore:
                     id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, worker TEXT NOT NULL,
                     created REAL NOT NULL, value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS turn_runs (
+                    id TEXT PRIMARY KEY, channel TEXT NOT NULL, revision TEXT NOT NULL,
+                    started REAL NOT NULL, finished REAL, status TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS run_actions (
+                    id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, operation TEXT NOT NULL,
+                    status TEXT NOT NULL, duration_seconds REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS run_actions_by_run ON run_actions(run_id);
                 CREATE TABLE IF NOT EXISTS task_requests (
                     request_id TEXT PRIMARY KEY, signature TEXT NOT NULL, task_id TEXT NOT NULL
                 );
@@ -99,7 +108,7 @@ class WorkflowStore:
             row = db.execute("SELECT value FROM state WHERE id = 1").fetchone()
         state = json.loads(row[0]) if row else {"status": "idle", "plan": None}
         if state.get("status") == "running" and state.get("pid"):
-            dead = time.time() > state.get("deadline", 0)
+            dead = time.time() > (state.get("deadline") or 0)
             try:
                 os.kill(state["pid"], 0)
             except ProcessLookupError:

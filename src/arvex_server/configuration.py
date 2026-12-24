@@ -60,12 +60,14 @@ def update_configuration(agent, **changes):
     name = changes.pop("name", agent.name)
     validate_name(name)
     renaming = name != agent.name
+    if renaming and agent.packaged:
+        raise ArvexError("Package names are stable. Create a new package to use a different name.")
     if renaming and name == "skills":
         raise ArvexError("The name skills is reserved for project skills.")
     try:
         with ExitStack() as locks:
             root = agents_directory(agent.project, create=True)
-            locks.enter_context(FileLock(root / ".lock", mode=0o600))
+            locks.enter_context(agent.definition_lock())
             if renaming:
                 from .workflow import WorkflowStore, ACTIVE
                 if any(task["status"] in ACTIVE for task in WorkflowStore(agent).tasks()):
@@ -80,7 +82,7 @@ def update_configuration(agent, **changes):
                     raise ArvexError(f"An agent named {name} already exists. Choose another name.")
             agent.check_identity()
             if renaming or changes.keys() - {"disabled_channels", "skills"}:
-                locks.enter_context(FileLock(agent.path / "telegram.lock", timeout=0, mode=0o600))
+                locks.enter_context(FileLock(agent.state_dir / "telegram.lock", timeout=0, mode=0o600))
             agent = load_agent(agent.name, agent.project)
             path = agent.path / "agent.json"
             original = read_json(path)
@@ -161,7 +163,7 @@ def update_configuration(agent, **changes):
             if renaming:
                 prepare_agent_templates(agent.path, agent.instructions)
                 data.pop("name", None)
-            instruction_path = agent.path / "instruction.md"
+            instruction_path = agent.path / ("instructions.md" if agent.packaged else "instruction.md")
             previous = None
             if "instructions" in changes:
                 if instruction_path.exists():

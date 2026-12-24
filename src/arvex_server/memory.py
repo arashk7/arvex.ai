@@ -27,6 +27,12 @@ _COMMON_WORDS = frozenset(
 )
 
 
+def _initialize_state(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS memory_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1), archived_through INTEGER NOT NULL, recap TEXT NOT NULL
+    )""")
+
+
 def _initialize(db):
     try:
         db.enable_load_extension(True)
@@ -37,9 +43,7 @@ def _initialize(db):
     except (AttributeError, sqlite3.Error) as error:
         raise ArvexError("Agent memory requires Python SQLite with loadable extension support for sqlite-vec.") from error
 
-    db.execute("""CREATE TABLE IF NOT EXISTS memory_state (
-        id INTEGER PRIMARY KEY CHECK (id = 1), archived_through INTEGER NOT NULL, recap TEXT NOT NULL
-    )""")
+    _initialize_state(db)
     db.execute("""CREATE TABLE IF NOT EXISTS memory_passages (
         id INTEGER PRIMARY KEY, turn_id INTEGER NOT NULL,
         role TEXT NOT NULL, start INTEGER NOT NULL, size INTEGER NOT NULL,
@@ -255,6 +259,7 @@ def clear_history(db):
 
 def next_turn_id(db):
     """Keep memory identifiers unique even after the transcript has been cleared."""
+    _initialize_state(db)
     return db.execute("""SELECT MAX(
         COALESCE((SELECT MAX(id) FROM turns), 0),
         COALESCE((SELECT archived_through FROM memory_state WHERE id = 1), 0)

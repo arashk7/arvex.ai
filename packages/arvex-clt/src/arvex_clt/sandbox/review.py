@@ -87,10 +87,10 @@ def read_bundle(project, session):
     return bundle
 
 
-def apply_bundle(project, session, *, confirm):
+def apply_bundle(project, session, *, confirm, policy_directory=None):
     """Only a local user/API caller invokes this; no HTTP/model apply operation exists."""
     bundle = read_bundle(project, session)
-    config = load_config(project, client=bundle["client"])
+    config = load_config(policy_directory or project, client=bundle["client"])
     permissions = PermissionManager(project, config, confirm=confirm)
     if not config.enabled or config.file_access != "write" or bundle.get("file_access") != "write":
         raise ArvexError("The local sandbox policy does not permit applying project changes.")

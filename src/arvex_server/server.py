@@ -10,13 +10,14 @@ import json
 import logging
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import re
 import secrets
 import socket
 import sqlite3
 import subprocess
 import sys
-from threading import Condition, Lock
+from threading import Condition, Event, Lock, Thread
 import time
 from typing import Annotated, Any, Literal
 from urllib.error import URLError
@@ -28,7 +29,7 @@ from filelock import FileLock, Timeout
 from anyio import to_thread
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request as APIRequest
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -40,11 +41,11 @@ from arvex_clt.tools.file_manager import FILE_TOOLS, LEGACY_FILE_OPERATIONS, WRI
 from arvex_clt.tools.permissions import validate_approval_mode
 from arvex_clt.tools.project_files import ProjectFiles
 
-from .agent import agent_names, create_agent, load_agent, project_directory, validate_name
+from .agent import agent_names, agents_directory, create_agent, load_agent, project_directory, validate_name
 from .attachments import ATTACHMENT_LIMIT, AttachmentInput, decode_attachments
-from .channels.catalog import CHANNELS, change_channel, channel_options, project_channels, require_channel
+from .channels.catalog import CHANNELS, change_channel, channel_options, disabled_channels, project_channels, require_channel
 from .configuration import configuration, update_configuration
-from .project_config import (available_models, project_configuration, update_project_configuration,
+from .project_config import (available_models, project_configuration, provider_root, update_project_configuration,
                              sandbox_configuration, update_sandbox_configuration)
 from .connections import ConnectionManager
 from .skills import available_skills, project_skill, project_skill_files, save_skill, skill_catalog, skill_metadata
@@ -52,7 +53,10 @@ from .tools.plugins import internet_access
 from .settings import ArvexError, read_json, write_json
 from .remote import RemoteTurn, TurnConflict
 from .workflow import MAX_SUBAGENTS, WorkflowStore, project_subagents
-from .execution import execution_report, project_token_usage
+from .execution import execution_report, project_token_usage, recent_runs
+from .agent_graph import AgentGraph, CAPABILITIES, catalog as graph_catalog, graph_checks, read_graph, save_graph, workflow_settings
+from .registry import Registry, scaffold_agent, set_plugin
+from .channels.telegram_workbench import TelegramWorkbench
 from .delegation import WorkSession, cancel_project_subagents, cancel_subagent, delete_subagent, message_subagent
 from .workbench import ClientConnections, reported_client_directory
 
@@ -79,6 +83,7 @@ class AgentRuntime:
         self.approval_condition = Condition()
         self.pending_approvals = {}
         self.local_message_id = None
+        self.local_stop = None
         self.history_revision = agent.history_revision()
 
     def request_approval(self, request):
@@ -90,12 +95,14 @@ class AgentRuntime:
             self.pending_approvals[approval_id] = approval
             deadline = time.monotonic() + 600
             try:
-                while approval["answer"] is None and not self.closed and self.local_message_id == approval["message_id"]:
+                while (approval["answer"] is None and not self.closed and self.local_message_id == approval["message_id"]
+                       and (self.local_stop is None or not self.local_stop.is_set())):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     self.approval_condition.wait(remaining)
-                return approval["answer"] is True and not self.closed and self.local_message_id == approval["message_id"]
+                return (approval["answer"] is True and not self.closed and self.local_message_id == approval["message_id"]
+                        and (self.local_stop is None or not self.local_stop.is_set()))
             finally:
                 self.pending_approvals.pop(approval_id, None)
 
@@ -120,7 +127,8 @@ class AgentRuntime:
     def _initialize(self):
         self.agent.check_identity()
         agent = load_agent(self.agent.name, self.agent.project)
-        settings = {**read_json(agent.path / "agent.json"), "instructions": agent.instructions}
+        settings = {**workflow_settings(agent), "instructions": agent.instructions}
+        settings.pop("graph_checks", None)
         if settings != self.settings:
             self.context.close()
             self.settings = None
@@ -150,18 +158,31 @@ class AgentRuntime:
             self.client_turns = {key: turn for key, turn in self.client_turns.items() if not turn.finished}
             self.history_revision = revision
 
-    def message(self, message, message_id, attachments=()):
+    def message(self, message, message_id, attachments=(), *, channel="chat", stop=None, confirm_tool_access=None,
+                on_event=None):
         def turn():
             if self.closed:
                 raise TurnConflict("The agent session has closed.")
+            if channel == "telegram":
+                agent = load_agent(self.agent.name, self.agent.project)
+                self.agent.check_identity()
+                require_channel(agent, channel)
+                with agent.chat_session(demo=self.demo, channel=channel, confirm_tool_access=confirm_tool_access) as chat:
+                    return chat(message, message_id=message_id, stop=stop)
             self._initialize()
+            local_stop = Event()
             with self.approval_condition:
                 self.local_message_id = message_id
+                self.local_stop = local_stop
             try:
-                return self.chat(message, message_id=message_id, **({"attachments": attachments} if attachments else {}))
+                return self.chat(message, message_id=message_id,
+                                 **({"stop": local_stop} if self.interactive else {}),
+                                 **({"on_event": on_event} if on_event else {}),
+                                 **({"attachments": attachments} if attachments else {}))
             finally:
                 with self.approval_condition:
                     self.local_message_id = None
+                    self.local_stop = None
                     self.approval_condition.notify_all()
 
         with self.turn_lock:
@@ -169,6 +190,14 @@ class AgentRuntime:
                 raise TurnConflict("The agent has been renamed. Select it again.")
             future = self.executor.submit(turn)
         return future.result()
+
+    def cancel_message(self, message_id):
+        with self.approval_condition:
+            if self.local_message_id != message_id or self.local_stop is None:
+                raise TurnConflict("This chat turn is no longer active.")
+            self.local_stop.set()
+            self.approval_condition.notify_all()
+        return {"status": "cancelling"}
 
     def cancel_client_turns(self):
         with self.turn_lock:
@@ -189,14 +218,14 @@ class AgentRuntime:
         finally:
             self.executor.shutdown(wait=True)
 
-    def client_message(self, body, client=None):
+    def client_message(self, body, client=None, *, channel="client"):
         with self.turn_lock:
             if self.closed:
                 raise TurnConflict("The agent has been renamed. Select it again.")
             self.refresh_history_revision()
             if body.message_id in self.client_turns:
                 turn = self.client_turns[body.message_id]
-                if (turn.message, turn.file_access, turn.terminal_access, turn.file_operations) != (
+                if turn.channel != channel or (turn.message, turn.file_access, turn.terminal_access, turn.file_operations) != (
                         body.message, body.file_access, body.terminal_access,
                         tuple(LEGACY_FILE_OPERATIONS if body.file_operations is None else body.file_operations)):
                     raise TurnConflict("This message ID is already bound to another client request.")
@@ -208,7 +237,7 @@ class AgentRuntime:
                     raise TurnConflict("Too many client turns are pending for this agent.")
                 turn = RemoteTurn(self.agent, body.message, body.message_id,
                                   body.file_access, body.terminal_access, self.demo, file_operations=body.file_operations,
-                                  client=client)
+                                  client=client, channel=channel)
                 self.client_turns[body.message_id] = turn
                 if client is not None:
                     client.start(turn.id)
@@ -478,6 +507,46 @@ class ChannelCreate(ChannelUpdate):
     id: Literal["terminal", "workbench", "client", "telegram"]
 
 
+class GraphSave(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    graph: dict[str, Any]
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class GraphCase(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    name: str = Field(min_length=1, max_length=100)
+    trigger: Literal["chat", "telegram"]
+    enabled: bool
+    capabilities: list[Literal["memory", "skills", "filesystem", "terminal", "mcp", "planning", "delegation"]] = Field(max_length=len(CAPABILITIES))
+
+
+class GraphEvaluation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    cases: list[GraphCase] = Field(min_length=1, max_length=30)
+
+
+class GraphChecks(GraphEvaluation):
+    cases: list[GraphCase] = Field(max_length=30)
+
+
+class TelegramPair(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    token: str = Field(min_length=3, max_length=200)
+
+
+class PluginActivation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    enabled: bool
+    version: str | None = None
+    settings: dict[str, Any] | None = None
+
+
+class StoredDecision(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    approved: bool
+
+
 def _telegram_client_token(admin_token):
     return hmac.digest(admin_token.encode(), b"arvex-telegram-client", "sha256").hex()
 
@@ -487,6 +556,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     project = project_directory(project).resolve()
     runtime = ProjectRuntime(project, demo, interactive=gui)
     connections = ConnectionManager(project)
+    telegram = TelegramWorkbench(runtime)
     clients = ClientConnections()
     security = HTTPBearer(auto_error=False)
     show_api_docs = not gui or client_token is not None
@@ -515,6 +585,8 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
             await to_thread.run_sync(runtime.initialize)
             yield
         finally:
+            await to_thread.run_sync(runtime.cancel_client_turns)
+            await to_thread.run_sync(telegram.close)
             await to_thread.run_sync(connections.close)
             await to_thread.run_sync(runtime.close)
 
@@ -541,9 +613,10 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         ) or (
             request.method == "PATCH" and (path.endswith("/config") or path.startswith("/v1/project/channels/"))
         ) or (
-            request.method == "PUT" and "/skills/" in path
+            request.method == "PUT" and ("/skills/" in path or path.endswith(("/graph", "/graph/checks")))
         ) or (
-            request.method == "POST" and path.rstrip("/").endswith(("/chat", "/results", "/agents", "/subagents", "/messages", "/review"))
+            request.method == "POST" and path.rstrip("/").endswith(("/chat", "/results", "/agents", "/subagents", "/messages", "/review",
+                                                                  "/graph/evaluate", "/telegram/pair"))
         ) or (
             request.method == "POST" and "/approvals/" in path
         ):
@@ -557,7 +630,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                     size = int(request.headers.get("content-length", "0"))
                 except ValueError:
                     size = 0
-                limit = _CHAT_BODY_LIMIT if request.method == "POST" and re.fullmatch(r"/v1/agents/[^/]+/chat", path) else _BODY_LIMIT
+                limit = _CHAT_BODY_LIMIT if request.method == "POST" and re.fullmatch(r"/v1/agents/[^/]+/chat(?:/stream)?", path) else _BODY_LIMIT
                 if not 0 < size <= limit:
                     error = f"JSON request bodies must contain 1–{limit:,} bytes."
             if error:
@@ -640,9 +713,13 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     @app.get("/v1/workbench")
     def workbench_state():
         states = []
+        catalog = project_channels(project)
         for name in agent_names(project):
             agent = load_agent(name, project)
             state = WorkflowStore(agent).snapshot()
+            state["packaged"] = agent.packaged
+            disabled = disabled_channels(read_json(agent.path / "agent.json"))
+            state["channels"] = [channel for channel in catalog if channel not in disabled]
             state["subagents"] = [{key: task[key] for key in ("id", "name", "status", "activity", "tier", "template", "review_status", "history_cleared")} for task in state["subagents"]]
             try:
                 state["skills"] = [{"id": skill["id"], "name": skill["name"]}
@@ -683,6 +760,55 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     @app.get("/v1/agents/{name}/execution")
     def agent_execution(agent=Depends(selected_agent)):
         return execution_report(agent)
+
+    @app.get("/v1/agents/{name}/runs")
+    def agent_runs(agent=Depends(selected_agent)):
+        return {"runs": recent_runs(agent)}
+
+    @app.get("/v1/workbench/graph-components")
+    def graph_components():
+        return graph_catalog()
+
+    @app.get("/v1/agents/{name}/graph")
+    def agent_graph(agent=Depends(selected_agent)):
+        return read_graph(agent)
+
+    @app.put("/v1/agents/{name}/graph")
+    def update_graph(body: GraphSave, agent=Depends(selected_agent)):
+        return save_graph(agent, body.graph, body.revision)
+
+    @app.post("/v1/agents/{name}/graph/evaluate")
+    def evaluate_graph(body: GraphEvaluation, agent=Depends(selected_agent)):
+        return AgentGraph(workflow_settings(agent)).evaluate([case.model_dump() for case in body.cases])
+
+    @app.get("/v1/agents/{name}/graph/checks")
+    def saved_graph_checks(agent=Depends(selected_agent)):
+        return {"cases": graph_checks(agent)}
+
+    @app.put("/v1/agents/{name}/graph/checks")
+    def save_graph_checks(body: GraphChecks, agent=Depends(selected_agent)):
+        return {"cases": graph_checks(agent, [case.model_dump() for case in body.cases])}
+
+    if gui:
+        @app.get("/v1/agents/{name}/telegram")
+        def telegram_status(agent=Depends(selected_agent)):
+            return telegram.status(agent)
+
+        @app.post("/v1/agents/{name}/telegram/pair", status_code=202)
+        def pair_telegram(body: TelegramPair, agent=Depends(selected_agent)):
+            return telegram.start(agent, body.token.strip())
+
+        @app.post("/v1/agents/{name}/telegram/start", status_code=202)
+        def start_telegram(agent=Depends(selected_agent)):
+            return telegram.start(agent)
+
+        @app.post("/v1/agents/{name}/telegram/stop")
+        def stop_telegram(agent=Depends(selected_agent)):
+            return telegram.stop(agent)
+
+        @app.delete("/v1/agents/{name}/telegram")
+        def disconnect_telegram(agent=Depends(selected_agent)):
+            return telegram.disconnect(agent)
 
     @app.post("/v1/agents/{name}/subagents", status_code=201)
     def delegate_task(body: SubagentTask, agent=Depends(selected_agent)):
@@ -779,7 +905,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
 
     @app.get("/v1/models")
     def project_models():
-        return available_models(project / ".arvex")
+        return available_models(provider_root(project))
 
     @app.get("/v1/sandbox")
     def sandbox_config():
@@ -794,7 +920,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         from .chatgpt import saved_accounts
         from .claude import saved_profiles
         from .claude_account import saved_accounts as claude_accounts
-        return {"chatgpt": saved_accounts(project / ".arvex"), "claude": saved_profiles(), "claude_account": claude_accounts()}
+        return {"chatgpt": saved_accounts(provider_root(project)), "claude": saved_profiles(), "claude_account": claude_accounts()}
 
     @app.post("/v1/connections", status_code=202)
     def connect_provider(body: ConnectionStart):
@@ -834,7 +960,49 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
 
     @app.post("/v1/agents", status_code=201)
     def new_agent(body: AgentCreate):
+        if gui:
+            validate_name(body.name)
+            if body.name == "skills" or body.name in agent_names(project):
+                raise ArvexError("Choose an unused agent name.")
+            root = agents_directory(project, create=True)
+            destination = root / body.name
+            with FileLock(root / ".lock", mode=0o600):
+                try:
+                    destination.mkdir(mode=0o700)
+                except FileExistsError:
+                    raise ArvexError("An agent directory with this name already exists.") from None
+                scaffold_agent(destination, body.name)
+            return configuration(load_agent(body.name, project))
         return configuration(create_agent(body.name, project))
+
+    @app.get("/v1/agents/{name}/plugins")
+    def agent_plugins(agent=Depends(selected_agent)):
+        registry = Registry()
+        installed = []
+        for plugin, entry in sorted(registry.entries()["plugin"].items()):
+            manifest = read_json(registry.locate("plugin", plugin) / "plugin.json")
+            installed.append({"name": plugin, "version": entry["active"], "versions": list(entry["versions"]),
+                              "capabilities": manifest["capabilities"], "permissions": manifest["permissions"]})
+        return {"enabled": read_json(agent.path / "agent.json").get("plugins", {}), "installed": installed}
+
+    @app.put("/v1/agents/{name}/plugins/{plugin}")
+    def update_plugin(plugin: str, body: PluginActivation, agent=Depends(selected_agent)):
+        return {"enabled": set_plugin(agent, plugin, **body.model_dump())}
+
+    @app.get("/v1/agents/{name}/pending-approvals")
+    def pending_approvals(agent=Depends(selected_agent)):
+        from .approval_store import ApprovalStore
+
+        return {"approvals": ApprovalStore(agent).pending() if agent.packaged else []}
+
+    @app.post("/v1/agents/{name}/pending-approvals/{identifier}")
+    def decide_pending_approval(identifier: str, body: StoredDecision, agent=Depends(selected_agent)):
+        from .approval_store import ApprovalStore
+
+        if not agent.packaged:
+            raise ArvexError("Stored approvals require a portable agent.")
+        ApprovalStore(agent).decide(identifier, body.approved)
+        return {"status": "recorded"}
 
     @app.get("/v1/agents/{name}", response_model=dict[str, Any], include_in_schema=False)
     @app.get("/v1/agents/{name}/config", response_model=dict[str, Any])
@@ -869,6 +1037,36 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         message_id = body.message_id or secrets.token_hex(16)
         answer = runtime.runtime(agent).message(body.message, message_id, decode_attachments(body.attachments))
         return {"agent": agent.name, "answer": answer, "attachments": agent.output_images(message_id)}
+
+    @app.post("/v1/agents/{name}/chat/stream")
+    def stream_chat(body: ChatRequest, agent=Depends(selected_agent)):
+        require_channel(agent, "workbench")
+        attachments = decode_attachments(body.attachments)
+        message_id = body.message_id or secrets.token_hex(16)
+        events = SimpleQueue()
+
+        def work():
+            try:
+                answer = runtime.runtime(agent).message(body.message, message_id, attachments, on_event=events.put)
+                events.put({"type": "final", "agent": agent.name, "answer": answer, "attachments": agent.output_images(message_id)})
+            except ArvexError as error:
+                events.put({"type": "error", "error": str(error)})
+            except Exception:
+                logging.exception("Streaming chat failed")
+                events.put({"type": "error", "error": "The run failed. See the server log."})
+            finally:
+                events.put(None)
+
+        def stream():
+            Thread(target=work, daemon=True, name="arvex-chat-stream").start()
+            for event in iter(events.get, None):
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+
+        return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"X-Accel-Buffering": "no"})
+
+    @app.post("/v1/agents/{name}/chat/{message_id}/cancel")
+    def cancel_chat(message_id: str, agent=Depends(selected_agent)):
+        return runtime.runtime(agent).cancel_message(message_id)
 
     @app.get("/v1/agents/{name}/approvals")
     def approvals(message_id: str, agent=Depends(selected_agent)):
@@ -943,7 +1141,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         authorization = request.headers.get("Authorization", "").encode()
         channel = "telegram" if telegram_auth and hmac.compare_digest(authorization, telegram_auth) else "client"
         require_channel(agent, channel)
-        return runtime.runtime(agent).client_message(body, request.state.client_connection)
+        return runtime.runtime(agent).client_message(body, request.state.client_connection, channel=channel)
 
     @client_api.post("/agents/{name}/turns/{turn_id}/results",
                      response_model=ClientToolResponse | ClientFinalResponse)
@@ -960,6 +1158,10 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
 
 
 def _directory(project, *, gui=False, create=True):
+    from .agent import is_agent_directory, load_package_agent
+
+    if is_agent_directory(project) and "schema_version" in read_json(project / "agent.json"):
+        project = load_package_agent(project).control_dir
     directory = project / (".arvex-gui" if gui else ".arvex-server")
     if directory.is_symlink():
         raise ArvexError("The server directory cannot be a symbolic link.")
@@ -1145,10 +1347,11 @@ def _stop_worker(process, directory, token, instance):
             path.unlink()
 
 
-def serve_gui(*, host, port, demo, open_browser, network):
-    with serve_project(host=host, port=port, demo=demo, gui=True, network=network) as (state, process):
+def serve_gui(*, host, port, demo, open_browser, network, project=None):
+    project = project_directory(project)
+    with serve_project(project, host=host, port=port, demo=demo, gui=True, network=network) as (state, process):
         if open_browser:
-            token = _token(_directory(Path.cwd(), gui=True))
+            token = _token(_directory(project, gui=True))
             webbrowser.open(_local_url(state) + "/#token=" + quote(token, safe=""))
         if process.wait():
             raise ArvexError("The workbench exited unexpectedly. Check its server.log.")

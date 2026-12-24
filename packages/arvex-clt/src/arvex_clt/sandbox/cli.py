@@ -27,19 +27,21 @@ def register_commands(commands):
     for action in ("diff", "apply"):
         command = actions.add_parser(action, help=f"{action.capitalize()} a saved sandbox change set")
         command.add_argument("session", help="Session ID from sandbox list")
+    return parser
 
 
-def run(args, *, client=False):
-    project = Path.cwd().resolve()
+def run(args, *, client=False, project=None, policy_directory=None):
+    project = Path(project or Path.cwd()).resolve()
+    policy_directory = Path(policy_directory or project)
     if args.sandbox_action == "init":
         name = ".arvexclient" if client else ".arvex"
-        with _open_directory(project) as directory:
+        with _open_directory(policy_directory) as directory:
             try:
                 os.mkdir(name, 0o700, dir_fd=directory)
             except FileExistsError:
                 pass
         config = SandboxConfig.parse({"enabled": True, "image": args.image})
-        with _open_directory(project / name) as directory:
+        with _open_directory(policy_directory / name) as directory:
             try:
                 descriptor = os.open("sandbox.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                      0o600, dir_fd=directory)
@@ -48,10 +50,10 @@ def run(args, *, client=False):
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
                 json.dump(asdict(config), stream, indent=2)
                 stream.write("\n")
-        print(project / name / "sandbox.json")
+        print(policy_directory / name / "sandbox.json")
         return
     if args.sandbox_action == "check":
-        config = load_config(project, client=client)
+        config = load_config(policy_directory, client=client)
         if not config.enabled:
             raise ArvexError("Enable sandboxing with sandbox init before checking the backend.")
         with ToolExecutor(project, config, confirm=console_approval, client=client) as executor:
@@ -70,7 +72,7 @@ def run(args, *, client=False):
         print(f"Removed {cleanup_stale(project)} stale project copies.")
         return
     if args.sandbox_action == "apply":
-        applied = apply_bundle(project, args.session, confirm=console_approval)
+        applied = apply_bundle(project, args.session, confirm=console_approval, policy_directory=policy_directory)
         print(f"Applied {len(applied)} files. Each host write was approved locally.")
         return
     bundle = read_bundle(project, args.session)

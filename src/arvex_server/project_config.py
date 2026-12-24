@@ -13,15 +13,32 @@ from .models import connection_key, model_tiers as effective_model_tiers, openai
 from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json
 
 
+def provider_root(project):
+    from .agent import is_agent_directory, load_package_agent
+
+    if is_agent_directory(project) and "schema_version" in read_json(project / "agent.json"):
+        return load_package_agent(project).config_dir
+    return config_directory(project / ".arvex")
+
+
+def sandbox_policy_root(project):
+    from .agent import is_agent_directory, load_package_agent
+
+    if is_agent_directory(project) and "schema_version" in read_json(project / "agent.json"):
+        return load_package_agent(project).sandbox_policy_directory
+    return project
+
+
 def sandbox_configuration(project):
     from arvex_clt.sandbox import load_config
-    return asdict(load_config(project))
+    return asdict(load_config(sandbox_policy_root(project)))
 
 
 def update_sandbox_configuration(project, changes):
     from arvex_clt.sandbox import SandboxConfig, load_config
     from arvex_clt.sandbox.review import write_private
     from arvex_clt.tools.file_manager import _open_directory
+    project = sandbox_policy_root(project)
     root = project / ".arvex"
     root.mkdir(mode=0o700, exist_ok=True)
     with _open_directory(root), FileLock(root / "sandbox.lock", mode=0o600):
@@ -34,7 +51,7 @@ def update_sandbox_configuration(project, changes):
 
 
 def project_configuration(project):
-    root = config_directory(project / ".arvex")
+    root = provider_root(project)
     data = shared_settings(root)
     provider, account, model = "openai", "", data["model"]
     connected = bool(load_credentials(root).get("openai_api_key"))
@@ -59,7 +76,7 @@ def project_configuration(project):
 
 
 def update_project_configuration(project, *, model=None, model_tiers=None, api_key=None, provider=None, account=None, theme=None):
-    root = config_directory(project / ".arvex")
+    root = provider_root(project)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if theme is not None and theme not in ("light", "dark"):
         raise ArvexError("Choose light or dark for the workbench theme.")

@@ -57,7 +57,7 @@ export function ProjectChannels({ api, onChange }) {
       </div>)}
       {!catalog.loading && !catalog.error && !channels.length && <p className="field-note">No channels configured.</p>}
     </div>
-    {channels.some(({ id }) => id === "telegram") && <p className="field-note">Pair each Telegram agent with <code>arvex channel add telegram --agent NAME</code>.</p>}
+    {channels.some(({ id }) => id === "telegram") && <p className="field-note">Open an agent’s Telegram tab to pair its bot.</p>}
     {draft ? <form className="fields" onSubmit={(event) => { event.preventDefault(); mutate(draft.editing ? "PATCH" : "POST", draft); }}>
       <fieldset className="fields" disabled={busy}>
         {!draft.editing && <label>Channel type<select value={draft.id} onChange={(event) => {

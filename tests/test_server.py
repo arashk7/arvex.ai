@@ -169,6 +169,9 @@ class ServerTests(unittest.TestCase):
     def test_api_and_workbench_use_next_port_when_default_is_busy(self):
         for port, command in ((8000, ()), (9000, ("gui", "--no-browser"))):
             with self.subTest(port=port), socket.socket() as occupied:
+                # Match bind_listener so an old connection in TIME_WAIT does
+                # not masquerade as an active listener occupying this port.
+                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 try:
                     occupied.bind(("127.0.0.1", port))
                     occupied.listen()
@@ -252,11 +255,11 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(runtime.settings["instructions"], updated.instructions)
 
     def test_demo_flag_is_rejected(self):
-        for args in (("--demo",), ("gui", "--demo")):
+        for args in (("--demo",), ("gui", "--demo", "--server")):
             self.assertEqual(self.cli(*args, check=False).returncode, 2)
 
     def test_removed_command_names_are_rejected(self):
-        for command in ("create", "configure", "start", "stop", "gui-stop", "mcp"):
+        for command in ("configure", "start", "stop", "gui-stop", "mcp"):
             with self.subTest(command=command):
                 result = self.cli(command, check=False)
                 self.assertEqual(result.returncode, 2)

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "arvex"
 version = "0.6.0"
-description = "Local-first agent workbench with terminal chat, a web UI, and a project API"
+description = "CLI-first agent packages and plugins with a shared visual workbench"
 readme = "README.md"
 requires-python = ">=3.11"
 # Claude Console sign-in also requires Anthropic's standalone `ant` executable

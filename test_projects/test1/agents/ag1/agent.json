@@ -3,14 +3,128 @@
   "model_source": "shared",
   "active_channel": "terminal",
   "file_access": "write",
-  "approval_mode": "ask",
-  "internet_access": false,
+  "approval_mode": "always",
+  "internet_access": true,
   "planning_enabled": false,
   "subagents_enabled": true,
   "subagent_access": "read",
   "max_subagents": 3,
   "model_tier": "balanced",
   "skills": [
-    "project/test_skill.md"
+    "project/test_skill.md",
+    "skill.md"
+  ],
+  "agent_graph": {
+    "nodes": [
+      {
+        "kind": "chat",
+        "x": 42,
+        "y": 70
+      },
+      {
+        "kind": "telegram",
+        "x": 42,
+        "y": 163
+      },
+      {
+        "kind": "model",
+        "x": 285,
+        "y": 116
+      },
+      {
+        "kind": "reply",
+        "x": 530,
+        "y": 116
+      },
+      {
+        "kind": "memory",
+        "x": 42,
+        "y": 326
+      },
+      {
+        "kind": "skills",
+        "x": 222,
+        "y": 326
+      },
+      {
+        "kind": "filesystem",
+        "x": 402,
+        "y": 326
+      },
+      {
+        "kind": "terminal",
+        "x": 582,
+        "y": 326
+      },
+      {
+        "kind": "mcp",
+        "x": 762,
+        "y": 326
+      },
+      {
+        "kind": "planning",
+        "x": 132,
+        "y": 426
+      },
+      {
+        "kind": "delegation",
+        "x": 672,
+        "y": 426
+      }
+    ],
+    "edges": [
+      [
+        "chat",
+        "model"
+      ],
+      [
+        "telegram",
+        "model"
+      ],
+      [
+        "model",
+        "reply"
+      ],
+      [
+        "model",
+        "memory"
+      ],
+      [
+        "model",
+        "skills"
+      ],
+      [
+        "model",
+        "filesystem"
+      ],
+      [
+        "model",
+        "terminal"
+      ],
+      [
+        "model",
+        "mcp"
+      ],
+      [
+        "model",
+        "planning"
+      ],
+      [
+        "model",
+        "delegation"
+      ]
+    ]
+  },
+  "channels": {
+    "telegram": {
+      "bot_id": 8658963429,
+      "username": "arsa_jun_bot",
+      "user_id": 119449983,
+      "chat_id": 119449983
+    }
+  },
+  "terminal_access": true,
+  "disabled_channels": [
+    "telegram"
   ]
 }

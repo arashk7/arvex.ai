@@ -10,6 +10,7 @@ from mcp.client.stdio import StdioServerParameters
 from arvex_clt.tools.permissions import ApprovalRequest
 from arvex_clt.sandbox import ToolRouter
 
+from ..agent_graph import effective_approval_mode, requires_review, workflow_settings
 from ..settings import ArvexError, read_json
 from ..structured import parse_json, validate_json
 from .plugins import PluginServices, internet_access, permission_state
@@ -154,7 +155,7 @@ class ToolConnections:
 
     def call_mcp(self, target, content, *, internet_grant=False):
         client, tool = self._available(target)
-        data = read_json(self.agent.path / "agent.json")
+        data = workflow_settings(self.agent)
         policy = self.plugins.tools.sandbox_policy()
         if policy.enabled:
             ToolRouter().route("mcp", internet=ToolRouter.internet_service(client.config))
@@ -166,10 +167,10 @@ class ToolConnections:
             raise ArvexError("MCP arguments must be a JSON object.")
         validate_json(arguments, client.tools[tool].get("inputSchema"),
                       error="MCP arguments do not match the tool's input schema.")
-        mode = data.get("approval_mode", "ask")
+        mode = effective_approval_mode(data)
         # execution: server is the administrator's explicit grant to remote client
         # tokens for this internet service. It never grants a host/stdio route.
-        granted = internet_grant and ToolRouter.internet_service(client.config)
+        granted = internet_grant and ToolRouter.internet_service(client.config) and not requires_review(data)
         if not granted and (mode != "always" or self.plugins.tools.sandbox_policy().enabled):
             request = ApprovalRequest("mcp", self.agent.project, content,
                                       f"Call external MCP tool {target} with arguments {content}?")
@@ -178,7 +179,7 @@ class ToolConnections:
         self.check()
         current, current_tool = self._available(target)
         if (current is not client or current_tool != tool
-                or permission_state(read_json(self.agent.path / "agent.json")) != permission_state(data)
+                or permission_state(workflow_settings(self.agent)) != permission_state(data)
                 or self.plugins.tools.sandbox_policy() != policy):
             raise ArvexError("MCP permissions changed while the operation was pending.")
         return client.call(tool, arguments)

@@ -32,7 +32,8 @@ class PermissionManager:
         path = Path(relative)
         if (any(part in PRIVATE_PARTS or part.startswith(".env") or part in SECRET_NAMES for part in path.parts)
                 or path.suffix.lower() in (".pem", ".key", ".p12", ".pfx")
-                or any((self.project / path).is_relative_to(root) for root in self.private_roots)):
+                or any((self.project / path).is_relative_to(root) for root in self.private_roots)
+                or self.files._private(self.project / path)):
             return False
         if any(relative == item or relative.startswith(item + "/") for item in self.config.exclude):
             return False

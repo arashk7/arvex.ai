@@ -1,5 +1,16 @@
 # Versions
 
+## 0.11.0
+
+- Scaffold, install, inspect, and run portable agent and plugin packages from the CLI. Keep runtime data in the user registry across definition upgrades.
+- Run Python plugins through an isolated JSON worker. Configure the same versions and settings from the CLI or workbench.
+- Index packaged knowledge in SQLite, resume preflight approvals, stream run progress, and inspect usage and plugin traces.
+
+- Zoom into an agent’s workflow on the project canvas. Connect built-in and custom components to typed, single- or multiple-connection ports on the Agent node.
+- Configure model-call limits, instruction blocks, tool guardrails, human review, routing checks, and action traces from the workflow.
+- Show the Telegram tab when the project and agent enable the channel. Pair a private bot and use the agent’s configured tools with approval buttons in Telegram.
+- Save and run workflow routing checks. Inspect the workflow revision, trigger, model-call count, and action outcomes in Activity.
+
 ## 0.10.0
 
 - Validate structured responses against the requested schema across OpenAI, ChatGPT, Claude Console, and Claude account connections, including chat and memory recaps. [Validation details](docs/structured-output.md)
