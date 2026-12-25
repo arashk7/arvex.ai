@@ -1,5 +1,7 @@
 # Arvex and Codex benchmark
 
+[December 24 portable Agent Studio comparison](studio-comparison.md)
+
 Run both agents on fresh copies of three small Python tasks with the same model
 ID and wall-clock limit. An independent verifier checks the resulting files
 against inputs the agents never see.

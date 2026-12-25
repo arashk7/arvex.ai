@@ -96,11 +96,18 @@ def agent_token_usage(agent):
 
 def project_token_usage(project):
     from .agent import agent_names, load_agent
+    from .project_agents import instances
 
     agents = {}
     total = _empty_token_usage()
+    deployments = instances(project)
     for name in agent_names(project):
-        usage = agent_token_usage(load_agent(name, project))
+        try:
+            usage = agent_token_usage(load_agent(name, project))
+        except (ArvexError, OSError):
+            if name not in deployments:
+                raise
+            continue
         agents[name] = usage
         _add_token_usage(total, usage["total"])
     return {"total": total, "agents": agents}

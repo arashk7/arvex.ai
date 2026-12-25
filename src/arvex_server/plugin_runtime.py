@@ -98,9 +98,11 @@ def plugin_worker(directory, entry, dependencies, request):
 
 
 class PluginSet:
-    def __init__(self, data, *, project, confirm=None, trace=None, check=None):
+    def __init__(self, data, *, project, confirm=None, trace=None, check=None, definition=None, arguments=None):
         self.project, self.confirm, self.trace, self.check = project, confirm, trace, check
         self.enabled = {}
+        self.local = {}
+        self.arguments = arguments or {}
         self.registry = Registry()
         for name, binding in data.get("plugins", {}).items():
             directory = self.registry.locate("plugin", name, binding["version"])
@@ -109,6 +111,19 @@ class PluginSet:
                 raise ArvexError(f"Installed plugin {name} has an incompatible or changed manifest.")
             check_activation(manifest)
             self.enabled[name] = (directory, manifest, binding.get("settings", {}))
+        if definition is not None and data.get("studio_components"):
+            from .studio import SECTIONS, active_components
+
+            for item in active_components(definition, data):
+                key = "studio-" + item["id"].replace(".", "-")
+                stage = SECTIONS[item["section"]][1]
+                manifest = {"entry_points": {stage: "studio_component:run"}, "dependencies": []}
+                if stage == "tool":
+                    manifest["tools"] = {"run": {"description": item["name"], "inputSchema": {
+                        "type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"],
+                        "additionalProperties": False}}}
+                self.enabled[key] = (definition, manifest, item["settings"])
+                self.local[key] = item["id"]
 
     def hosts(self, stage):
         return [name for name, (_, manifest, _) in self.enabled.items() if stage in manifest["entry_points"]]
@@ -122,8 +137,14 @@ class PluginSet:
         started = time.monotonic()
         status = "failed"
         try:
-            result = plugin_worker(directory, manifest["entry_points"][stage], manifest["dependencies"],
-                                   {"api_version": API_VERSION, "stage": stage, "settings": settings, "payload": payload})
+            request = {"api_version": API_VERSION, "stage": stage, "settings": settings, "payload": payload,
+                       "arguments": self.arguments}
+            if name in self.local:
+                from .studio import invoke_component
+
+                result = invoke_component(directory, self.local[name], request, plugin_worker)
+            else:
+                result = plugin_worker(directory, manifest["entry_points"][stage], manifest["dependencies"], request)
             if self.check:
                 self.check()
             status = "completed"
@@ -134,7 +155,11 @@ class PluginSet:
 
     def notify(self, stage, payload):
         for name in self.hosts(stage):
-            self.invoke(name, stage, payload)
+            result = self.invoke(name, stage, payload)
+            if stage == "observe" and self.trace and name in self.local and isinstance(result, dict):
+                label = result.get("label")
+                if isinstance(label, str) and label.isprintable():
+                    self.trace.action("annotation:" + label[:120], "completed", 0)
 
     def guard(self, stage, payload):
         for name in self.hosts(stage):

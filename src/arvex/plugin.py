@@ -10,6 +10,7 @@ class Request(TypedDict):
     stage: str
     settings: dict[str, Any]
     payload: dict[str, Any]
+    arguments: dict[str, Any]
 
 
 class GuardDecision(TypedDict):

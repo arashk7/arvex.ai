@@ -63,7 +63,7 @@ The offline run returns `Coastal research findings` first. The same tool is avai
 arvex gui research_assistant --demo
 ```
 
-Open the agent node and send the same `/tool` message to replay the offline example. **Plugins** shows the installed catalog and writes version picks and settings to `agent.json`. **Instructions** writes `instructions.md`. **Workflow** zooms into the Agent node on the existing project canvas and edits `workflows/default.json`. **Activity** shows run traces, tool events, timing, and usage. Chat streams progress and displays the reviewed reply when the turn completes. The stop button requests cooperative cancellation.
+An agent directory opens directly into **Agent Studio**. Use **Test run** to send the same `/tool` message. Studio provides individual section editors, editable Python component templates, published arguments, workflow wiring, and run traces. In a project workbench, use **Agent library** to drag an installed agent or a definition from an added directory onto the canvas. Use **Properties** for instance arguments, an available model, and channels. Chat remains on the project canvas. [Studio guide](docs/agent-studio.md)
 
 Run `arvex gui research_assistant` for live model use or `arvex gui .` from a local agent directory. The GUI listens on loopback by default. [Workflow and Telegram guide](docs/agent-platform.md)
 

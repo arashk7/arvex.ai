@@ -124,7 +124,5 @@
     }
   },
   "terminal_access": true,
-  "disabled_channels": [
-    "telegram"
-  ]
+  "disabled_channels": []
 }

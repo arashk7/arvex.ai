@@ -71,8 +71,20 @@ def _bot_details(api, expected_id=None):
     return bot["id"], bot["username"]
 
 
+def _config_path(agent):
+    return agent.state_dir / "telegram-settings.json" if agent.instance else agent.path / "agent.json"
+
+
 def _config(agent):
-    data = read_json(agent.path / "agent.json")
+    path = _config_path(agent)
+    if path.is_symlink():
+        raise ArvexError("Telegram settings cannot be a symbolic link.")
+    try:
+        data = read_json(path)
+    except FileNotFoundError:
+        if not agent.instance:
+            raise
+        data = {}
     channels = data.setdefault("channels", {})
     if not isinstance(channels, dict):
         raise ArvexError("The agent's channels setting must be an object.")
@@ -150,7 +162,7 @@ def install(agent, token, bot_id=None, *, show=print, on_pairing=None, stop=None
                 if on_pairing is None:
                     data["active_channel"] = "telegram"
                 write_json(directory / f"{bot_id}.json", {"token": token})
-                write_json(agent.path / "agent.json", data)
+                write_json(_config_path(agent), data)
             worker._checkpoint(update_id)
             worker._send(chat_id, f"Paired with {agent.name}." if on_pairing else
                          f"Paired with {agent.name}. Run {_start_command(agent)} to begin chatting.")
@@ -178,7 +190,7 @@ def remove(agent):
                 del data["channels"]
             if active in (None, "telegram"):
                 data["active_channel"] = "terminal"
-            write_json(agent.path / "agent.json", data)
+            write_json(_config_path(agent), data)
             return True
     except Timeout:
         raise ArvexError("Stop the Telegram worker with Ctrl+C before removing this channel.") from None

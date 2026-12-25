@@ -30,16 +30,27 @@ def evaluation_agent(agent):
         yield load_package_agent(directory, data=data)
 
 
-def evaluate(agent, *, demo=False):
-    source = regular(agent.path / "evals" / "cases.json")
-    cases = read_json(source).get("cases")
-    if not isinstance(cases, list) or not 1 <= len(cases) <= 40:
-        raise ArvexError("evals/cases.json must contain between 1 and 40 cases.")
-    results = []
+def validate_cases(cases, *, allow_empty=False):
+    if not isinstance(cases, list) or not (0 if allow_empty else 1) <= len(cases) <= 40:
+        raise ArvexError("Run between 1 and 40 evaluation cases.")
     for case in cases:
         if (not isinstance(case, dict) or not all(isinstance(case.get(key), str) and case[key].strip()
-                for key in ("name", "message", "contains"))):
+                and len(case[key]) <= maximum for key, maximum in (("name", 160), ("message", 12000), ("contains", 2000)))):
             raise ArvexError("Each evaluation case needs name, message, and contains strings.")
+    return cases
+
+
+def cases_path(agent):
+    directory = agent.path / "evals"
+    path = directory / "cases.json"
+    if directory.is_symlink() or path.is_symlink():
+        raise ArvexError("Evaluation files cannot be symbolic links.")
+    return path
+
+
+def evaluate(agent, *, demo=False):
+    cases = validate_cases(read_json(regular(cases_path(agent))).get("cases"))
+    results = []
     for case in cases:
         start = time.monotonic()
         result = {"name": case["name"], "passed": False}
@@ -47,7 +58,7 @@ def evaluate(agent, *, demo=False):
             with evaluation_agent(agent) as fixture:
                 answer = fixture.chat(case["message"], demo=demo)
                 data = read_json(fixture.path / "agent.json")
-                extensions = PluginSet(data, project=fixture.path)
+                extensions = PluginSet(data, project=fixture.path, definition=fixture.path)
                 plugin_passes = all(extensions.invoke(name, "evaluate", {"case": case, "answer": answer}) is True
                                     for name in extensions.hosts("evaluate"))
             result.update(answer=answer, passed=case["contains"] in answer and plugin_passes)

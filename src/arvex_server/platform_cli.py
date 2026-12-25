@@ -24,6 +24,8 @@ def register(commands):
     source.add_argument("--instruction-file", type=Path)
     plugin = kinds.add_parser("plugin")
     plugin.add_argument("--name", required=True)
+    project = kinds.add_parser("project")
+    project.add_argument("--name", required=True)
     install = commands.add_parser("install", help="Install the package in the current directory")
     mode = install.add_mutually_exclusive_group()
     mode.add_argument("--upgrade", action="store_true")
@@ -83,6 +85,15 @@ def resolve_target(target=None):
     return load_package_agent(Registry().locate("agent", target))
 
 
+def workbench_target(target):
+    if "/" in target or target in (".", ".."):
+        directory = Path(target).expanduser().resolve()
+        if not directory.is_dir():
+            raise ArvexError(f"Workbench directory does not exist: {target}")
+        return directory
+    return resolve_target(target).path
+
+
 def run_command(args):
     from arvex_clt.tools.permissions import console_approval
     from .channels.catalog import require_channel
@@ -117,8 +128,17 @@ def run(args):
                 raise ArvexError("Specify --name to create an agent in a noninteractive terminal.")
             instructions = args.instruction_file.read_text(encoding="utf-8") if args.instruction_file else args.instruction
             print(scaffold_agent(Path.cwd(), name, STARTER if instructions is None else instructions))
-        else:
+        elif args.kind == "plugin":
             print(scaffold_plugin(Path.cwd(), args.name))
+        else:
+            from .registry import valid_name
+
+            destination = Path.cwd() / valid_name(args.name)
+            destination.mkdir(mode=0o700)
+            settings = destination / ".arvex"
+            settings.mkdir(mode=0o700)
+            write_json(settings / "project.json", {"name": args.name, "schema_version": 1})
+            print(destination)
     elif args.command == "install":
         kind, name, version = registry.install(Path.cwd(), upgrade=args.upgrade, replace=args.replace)
         print(f"Installed {kind} {name} {version}")

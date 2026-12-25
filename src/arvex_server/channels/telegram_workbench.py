@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from ..agent_graph import AgentGraph, workflow_settings
 from ..settings import ArvexError, read_json
-from .catalog import disabled_channels, project_channels, require_channel
+from .catalog import agent_disabled_channels, project_channels, require_channel
 from .telegram import TelegramError, TelegramWorker, _config, install, is_paired, listen, polling_connection, remove
 
 
@@ -131,17 +131,17 @@ class TelegramWorkbench:
 
     def status(self, agent):
         with self.lock:
-            data, channels = _config(agent)
+            _, channels = _config(agent)
             settings = channels.get("telegram")
             paired = is_paired(settings)
-            _, _, state = self.jobs.get(agent.identity, (None, None, {}))
+            _, _, state = self.jobs.get(agent.runtime_key, (None, None, {}))
             return {"paired": paired, "username": settings.get("username") if paired else None,
                     "enabled": ("telegram" in project_channels(agent.project)
-                                and "telegram" not in disabled_channels(data)), "status": "idle", **state}
+                                and "telegram" not in agent_disabled_channels(agent)), "status": "idle", **state}
 
     def start(self, agent, token=None):
         data = read_json(agent.path / "agent.json")
-        if "telegram" in disabled_channels(data):
+        if "telegram" in agent_disabled_channels(agent):
             raise ArvexError("Enable Telegram in the agent's Configuration first.")
         if token is None:
             require_channel(agent, "telegram")
@@ -150,7 +150,7 @@ class TelegramWorkbench:
         with self.lock:
             if self.closed:
                 raise ArvexError("The workbench is shutting down.")
-            job = self.jobs.get(agent.identity)
+            job = self.jobs.get(agent.runtime_key)
             if job and job[0].is_alive():
                 raise ArvexError("Stop the current Telegram worker before starting another.")
             stop = Event()
@@ -199,13 +199,13 @@ class TelegramWorkbench:
                             state["status"] = "idle"
 
             thread = Thread(target=work, daemon=True, name=f"telegram-{agent.name}")
-            self.jobs[agent.identity] = thread, stop, state
+            self.jobs[agent.runtime_key] = thread, stop, state
             thread.start()
         return self.status(agent)
 
     def stop(self, agent):
         with self.lock:
-            if job := self.jobs.get(agent.identity):
+            if job := self.jobs.get(agent.runtime_key):
                 thread, stop, state = job
                 if thread.is_alive():
                     stop.set()
@@ -216,10 +216,10 @@ class TelegramWorkbench:
 
     def disconnect(self, agent):
         with self.lock:
-            if job := self.jobs.get(agent.identity):
+            if job := self.jobs.get(agent.runtime_key):
                 if job[0].is_alive():
                     raise ArvexError("Stop Telegram before disconnecting the bot.")
-                del self.jobs[agent.identity]
+                del self.jobs[agent.runtime_key]
             remove(agent)
         return self.status(agent)
 

@@ -33,7 +33,7 @@ class PluginServices:
         self.agent, self.confirm = agent, confirm
         self.check = check
         self.tools = LocalTools(agent.project, protected_directory=agent.config_dir, confirm=confirm,
-                                scratch=agent.path / ".cache", sandbox_client=False,
+                                scratch=None if agent.instance else agent.path / ".cache", sandbox_client=False,
                                 sandbox_policy_directory=agent.sandbox_policy_directory)
 
     def execute(self, operation, path, content, *, scope=None, check=None):

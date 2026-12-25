@@ -41,9 +41,9 @@ from arvex_clt.tools.file_manager import FILE_TOOLS, LEGACY_FILE_OPERATIONS, WRI
 from arvex_clt.tools.permissions import validate_approval_mode
 from arvex_clt.tools.project_files import ProjectFiles
 
-from .agent import agent_names, agents_directory, create_agent, load_agent, project_directory, validate_name
+from .agent import agent_names, agents_directory, create_agent, is_agent_directory, load_agent, project_directory, validate_name
 from .attachments import ATTACHMENT_LIMIT, AttachmentInput, decode_attachments
-from .channels.catalog import CHANNELS, change_channel, channel_options, disabled_channels, project_channels, require_channel
+from .channels.catalog import CHANNELS, agent_disabled_channels, change_channel, channel_options, project_channels, require_channel
 from .configuration import configuration, update_configuration
 from .project_config import (available_models, project_configuration, provider_root, update_project_configuration,
                              sandbox_configuration, update_sandbox_configuration)
@@ -127,7 +127,9 @@ class AgentRuntime:
     def _initialize(self):
         self.agent.check_identity()
         agent = load_agent(self.agent.name, self.agent.project)
-        settings = {**workflow_settings(agent), "instructions": agent.instructions}
+        settings = {**workflow_settings(agent), "instructions": agent.instructions, "connection_path": str(agent.config_dir)}
+        if agent.instance:
+            settings["project_instance"] = {key: agent.instance.get(key) for key in ("model", "arguments", "disabled_channels")}
         settings.pop("graph_checks", None)
         if settings != self.settings:
             self.context.close()
@@ -267,11 +269,11 @@ class ProjectRuntime:
         with self.runtime_lock:
             if self.stopping:
                 raise ArvexError("The project API is shutting down.")
-            worker = self.runtimes.get(agent.identity)
+            worker = self.runtimes.get(agent.runtime_key)
             if worker is None or worker.agent.name != agent.name:
                 previous = worker
                 worker = AgentRuntime(agent, self.demo, interactive=self.interactive)
-                self.runtimes[agent.identity] = worker
+                self.runtimes[agent.runtime_key] = worker
         if previous is not None:
             previous.close()
         return worker
@@ -279,8 +281,12 @@ class ProjectRuntime:
     def initialize(self):
         # Discovery must work before credentials or external services are available.
         # Each agent opens its connections on its first local chat turn.
+        from .project_agents import instances
+
+        deployments = instances(self.project)
         for name in agent_names(self.project):
-            load_agent(name, self.project)
+            if name not in deployments:
+                load_agent(name, self.project)
 
     def cancel_client_turns(self):
         with self.runtime_lock:
@@ -547,6 +553,67 @@ class StoredDecision(BaseModel):
     approved: bool
 
 
+class StudioComponentUpdate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    name: str | None = Field(default=None, max_length=80)
+    settings: dict[str, Any] | None = None
+    active: bool | None = None
+    source: str | None = Field(default=None, max_length=48000)
+    revision: str | None = Field(default=None, max_length=64)
+
+
+class StudioArguments(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    arguments: dict[str, Any]
+
+
+class StudioRuntimeUpdate(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    layout: dict[str, Any] | None = None
+    limits: dict[str, int] | None = None
+    record_actions: bool | None = None
+
+
+class StudioLoopGraph(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    graph: dict[str, Any]
+    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class StudioKnowledgeDocument(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    name: str = Field(min_length=1, max_length=4096)
+    text: str = Field(max_length=12000)
+    revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+class StudioEvaluationCases(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    cases: list[dict[str, str]] = Field(max_length=40)
+
+
+class AgentFolder(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class ProjectPosition(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    x: float = Field(ge=-20000, le=20000)
+    y: float = Field(ge=-20000, le=20000)
+
+
+class ProjectPlacement(ProjectPosition):
+    source: str = Field(min_length=1, max_length=100)
+
+
+class ProjectProperties(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    model: str = Field(max_length=200)
+    arguments: dict[str, Any]
+    disabled_channels: list[str] | None = Field(default=None, max_length=4)
+
+
 def _telegram_client_token(admin_token):
     return hmac.digest(admin_token.encode(), b"arvex-telegram-client", "sha256").hex()
 
@@ -710,15 +777,155 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     def list_agents():
         return {"agents": agent_names(project)}
 
+    @app.get("/v1/workbench/mode")
+    def workbench_mode():
+        if is_agent_directory(project) and "schema_version" in read_json(project / "agent.json"):
+            manifest = read_json(project / "agent.json")
+            return {"mode": "studio", "agent": manifest.get("name", project.name)}
+        return {"mode": "project"}
+
+    @app.get("/v1/workbench/agent-library")
+    def agent_library():
+        from .project_agents import library
+
+        return library()
+
+    @app.post("/v1/workbench/agent-library/folders")
+    def add_agent_folder(body: AgentFolder):
+        from .project_agents import add_folder
+
+        return add_folder(body.path)
+
+    @app.post("/v1/workbench/placements", status_code=201)
+    def deploy_agent(body: ProjectPlacement):
+        from .project_agents import add_instance
+
+        if is_agent_directory(project):
+            raise ArvexError("Open a project directory to deploy agent instances.")
+        return add_instance(project, body.source, body.x, body.y)
+
+    @app.put("/v1/agents/{name}/placement")
+    def move_agent(body: ProjectPosition, agent=Depends(selected_agent)):
+        from .project_agents import move_instance
+
+        return move_instance(agent, **body.model_dump())
+
+    @app.get("/v1/agents/{name}/properties")
+    def project_properties(agent=Depends(selected_agent)):
+        from .project_agents import properties
+
+        return properties(agent)
+
+    @app.put("/v1/agents/{name}/properties")
+    def edit_project_properties(body: ProjectProperties, agent=Depends(selected_agent)):
+        from .project_agents import save_properties
+
+        return save_properties(agent, **body.model_dump())
+
+    @app.get("/v1/agents/{name}/studio")
+    def agent_studio(agent=Depends(selected_agent)):
+        from .studio import studio_state
+
+        return studio_state(agent)
+
+    @app.get("/v1/agents/{name}/studio/components/{identifier}")
+    def read_component(identifier: str, agent=Depends(selected_agent)):
+        from .studio import studio_source
+
+        return studio_source(agent, identifier)
+
+    @app.put("/v1/agents/{name}/studio/components/{identifier}")
+    def save_component(identifier: str, body: StudioComponentUpdate, agent=Depends(selected_agent)):
+        from .studio import update_component
+
+        return update_component(agent, identifier, **body.model_dump())
+
+    @app.put("/v1/agents/{name}/studio/arguments")
+    def publish_arguments(body: StudioArguments, agent=Depends(selected_agent)):
+        from .studio import studio_state, validate_arguments
+
+        if not agent.packaged:
+            raise ArvexError("Public arguments require a portable agent.")
+        with agent.definition_lock():
+            path = agent.path / "agent.json"
+            write_json(path, {**read_json(path), "arguments": validate_arguments(body.arguments)})
+        return studio_state(agent)
+
+    @app.put("/v1/agents/{name}/studio/runtime")
+    def update_studio_runtime(body: StudioRuntimeUpdate, agent=Depends(selected_agent)):
+        from .studio import save_studio_settings
+
+        return save_studio_settings(agent, **body.model_dump())
+
+    @app.put("/v1/agents/{name}/studio/loop")
+    def update_studio_loop(body: StudioLoopGraph, agent=Depends(selected_agent)):
+        from .studio import save_loop
+
+        return save_loop(agent, body.graph, body.revision)
+
+    @app.get("/v1/agents/{name}/studio/knowledge")
+    def read_studio_knowledge(document: str | None = None, agent=Depends(selected_agent)):
+        from .studio import studio_knowledge
+
+        return studio_knowledge(agent, document)
+
+    @app.put("/v1/agents/{name}/studio/knowledge")
+    def write_studio_knowledge(body: StudioKnowledgeDocument, agent=Depends(selected_agent)):
+        from .studio import save_knowledge
+
+        return save_knowledge(agent, body.name, body.text, body.revision)
+
+    @app.get("/v1/agents/{name}/studio/evaluations")
+    def get_studio_evaluations(agent=Depends(selected_agent)):
+        from .platform_eval import cases_path, validate_cases
+
+        try:
+            return {"cases": validate_cases(read_json(cases_path(agent)).get("cases"), allow_empty=True)}
+        except FileNotFoundError:
+            return {"cases": []}
+
+    @app.put("/v1/agents/{name}/studio/evaluations")
+    def set_studio_evaluations(body: StudioEvaluationCases, agent=Depends(selected_agent)):
+        from .platform_eval import cases_path, validate_cases
+
+        if not agent.packaged:
+            raise ArvexError("Use a portable agent to save evaluation cases.")
+        cases = validate_cases(body.cases, allow_empty=True)
+        with agent.definition_lock():
+            path = cases_path(agent)
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            write_json(path, {"cases": cases})
+        return {"cases": cases}
+
+    @app.post("/v1/agents/{name}/studio/evaluations/run")
+    def run_studio_evaluations(agent=Depends(selected_agent)):
+        from .platform_eval import evaluate
+
+        return evaluate(agent, demo=demo)
+
     @app.get("/v1/workbench")
     def workbench_state():
+        from .project_agents import instances
+
         states = []
         catalog = project_channels(project)
+        deployments = instances(project)
         for name in agent_names(project):
-            agent = load_agent(name, project)
+            try:
+                agent = load_agent(name, project)
+            except (ArvexError, OSError):
+                if name not in deployments:
+                    raise
+                states.append({"agent": name, "status": "disconnected", "packaged": True, "instance": True,
+                               "placement": {axis: deployments[name][axis] for axis in ("x", "y")},
+                               "subagents": [], "channels": [], "skills": []})
+                continue
             state = WorkflowStore(agent).snapshot()
             state["packaged"] = agent.packaged
-            disabled = disabled_channels(read_json(agent.path / "agent.json"))
+            if agent.instance:
+                state["placement"] = {axis: agent.instance[axis] for axis in ("x", "y")}
+                state["instance"] = True
+            disabled = agent_disabled_channels(agent)
             state["channels"] = [channel for channel in catalog if channel not in disabled]
             state["subagents"] = [{key: task[key] for key in ("id", "name", "status", "activity", "tier", "template", "review_status", "history_cleared")} for task in state["subagents"]]
             try:

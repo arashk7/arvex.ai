@@ -50,11 +50,12 @@ def docker_command():
 
 def run_arvex(case, workspace, config, model, image):
     # This entry point runs in a separate process so each agent has the same wall-time limit.
-    from arvex_server import create_agent
+    from arvex_server.agent import load_agent
     from arvex_server.configuration import update_configuration
     from arvex_server.execution import agent_token_usage
     from arvex_server.project_config import update_sandbox_configuration
-    from arvex_server.settings import ArvexError, shared_settings
+    from arvex_server.registry import scaffold_agent
+    from arvex_server.settings import ArvexError, read_json, shared_settings, write_json
     from arvex_server.workflow import WorkflowStore
 
     settings = shared_settings(config)
@@ -63,7 +64,14 @@ def run_arvex(case, workspace, config, model, image):
 
     update_sandbox_configuration(workspace, {"enabled": True, "image": image, "session_seconds": 300,
                                            "network": "none", "include": sorted(set(case.files) | set(case.outputs))})
-    agent = update_configuration(create_agent("leader", workspace, config_dir=config, model=model),
+    definition = workspace / "agents" / "leader"
+    definition.mkdir(parents=True)
+    scaffold_agent(definition, "leader", "Implement only the requested changes and verify the resulting files.")
+    manifest = definition / "agent.json"
+    write_json(manifest, {**read_json(manifest), "config_dir": str(config), "model": model,
+                         "file_access": "write", "subagents_enabled": True})
+    os.environ["ARVEX_REGISTRY"] = str(workspace.parent / "registry")
+    agent = update_configuration(load_agent("leader", workspace),
                                  max_subagents=5, subagent_access="write", approval_mode="always",
                                  tools=["filesystem", "terminal"])
 
@@ -151,8 +159,18 @@ def grade(case, workspace, folder, agent, docker, image):
     files = actual_files(case, workspace, agent)
     missing = sorted(set(case.outputs) - files.keys())
     changed = sorted(name for name, text in case.files.items() if name not in case.outputs and files.get(name) != text.encode())
-    if missing or changed:
-        return {"passed": False, "missing_outputs": missing, "changed_inputs": changed}
+    if agent == "arvex":
+        from arvex_clt.sandbox.review import read_bundle
+
+        edited = {change["path"] for bundle in (workspace / ".arvex-sandbox" / "changes").glob("*.json")
+                  for change in read_bundle(workspace, bundle.stem)["changes"]}
+    else:
+        edited = {path.relative_to(workspace).as_posix() for path in workspace.rglob("*")
+                  if (path.is_file() or path.is_symlink()) and "__pycache__" not in path.relative_to(workspace).parts}
+        edited -= set(case.files) - set(changed)
+    outside = sorted(edited - set(case.outputs))
+    if missing or changed or outside:
+        return {"passed": False, "missing_outputs": missing, "changed_inputs": changed, "out_of_scope": outside}
     folder.mkdir(mode=0o755)
     for name, contents in files.items():
         (folder / name).write_bytes(contents)
@@ -164,7 +182,8 @@ def grade(case, workspace, folder, agent, docker, image):
                                image, "timeout", "-k", "1", "25", "python3", "-B", "-c", case.verifier], timeout=30)
     if result.returncode == 125:
         raise RuntimeError("The verifier container could not start: " + result.stderr.strip())
-    return {"passed": result.returncode == 0, "verifier_exit_code": result.returncode, "verifier": (result.stdout + result.stderr)[-4000:]}
+    return {"passed": result.returncode == 0, "out_of_scope": outside, "verifier_exit_code": result.returncode,
+            "verifier": (result.stdout + result.stderr)[-4000:]}
 
 
 def trial_status(run, grade_result):

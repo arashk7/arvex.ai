@@ -1,11 +1,6 @@
 # Arvex agent workbench
 
-The project constellation shows agents, subagents, and remote clients. Open an
-agent’s actions menu or right-click its node and choose **Workflow**. The project
-canvas zooms into the node and shows its workflow. The **Open workflow** button
-in the agent panel opens the same view. Use the back arrow next to
-**Project** to return to the same canvas position. Reopen the workflow to
-continue editing your draft.
+The project constellation shows agent instances and their chat and public properties. Choose **Open Agent Studio** to edit the selected agent definition. A portable agent folder opens directly in Studio. [Agent Studio guide](agent-studio.md)
 
 ## Design a workflow
 

@@ -28,13 +28,13 @@ def project_channels(project):
         catalog = read_json(path)
     except FileNotFoundError:
         from ..agent import agent_names, load_agent
-        from .telegram import is_paired
+        from .telegram import _config, is_paired
 
         catalog = {key: title for key, title in CHANNELS.items() if key != "telegram"}
         for name in agent_names(project):
             try:
                 agent = load_agent(name, project)
-                settings = read_json(agent.path / "agent.json").get("channels")
+                _, settings = _config(agent)
             except (ArvexError, OSError):
                 continue
             if isinstance(settings, dict) and is_paired(settings.get("telegram")):
@@ -81,5 +81,14 @@ def disabled_channels(data):
 
 def require_channel(agent, key):
     catalog = project_channels(agent.project)
-    if key not in catalog or key in disabled_channels(read_json(agent.path / "agent.json")):
+    if key not in catalog or key in agent_disabled_channels(agent):
         raise ArvexError(f"{catalog.get(key, CHANNELS[key])} is disabled for {agent.name}.")
+
+
+def agent_disabled_channels(agent):
+    instance = agent.instance or {}
+    if instance:
+        from ..project_agents import instances
+
+        instance = instances(agent.project).get(agent.name, instance)
+    return set(disabled_channels(read_json(agent.path / "agent.json"))) | set(disabled_channels(instance))

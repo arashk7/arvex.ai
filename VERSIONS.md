@@ -1,5 +1,12 @@
 # Versions
 
+## 0.12.0
+
+- Open portable agents in the dedicated Agent Studio and author isolated Python components from per-section templates.
+- Organize context into resizable volumes and edit the Loop’s runtime connections, including human review and stop routes.
+- Use section editors for runtime limits, memory, knowledge, approval policy, tools, routing, traces, and evaluations. Studio follows the Arvex theme.
+- Deploy agents from the registry or directory library with independent model, channel, and public argument settings.
+
 ## 0.11.0
 
 - Scaffold, install, inspect, and run portable agent and plugin packages from the CLI. Keep runtime data in the user registry across definition upgrades.

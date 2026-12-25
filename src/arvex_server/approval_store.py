@@ -39,8 +39,15 @@ class ApprovalStore:
         settings = workflow_settings(self.agent)
         bindings = {name: Registry().locate("plugin", name, item["version"]).name
                     for name, item in settings.get("plugins", {}).items()} if resumable else {}
+        if resumable:
+            from .studio import active_components, component_path
+
+            for item in active_components(self.agent.path, settings):
+                bindings[item["id"]] = sha256(component_path(self.agent.path, item["id"]).read_bytes()).hexdigest()
+        deployment = self.agent.instance or {}
         signature = sha256(json.dumps([message_id, message, request.message, self.agent.instructions,
-                                       settings, bindings], sort_keys=True).encode()).hexdigest()
+                                       settings, bindings, deployment.get("model"), deployment.get("arguments")],
+                                      sort_keys=True).encode()).hexdigest()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM approvals WHERE expires <= ?", (time.time(),))

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "4feb55c791fc437db5be441fd5ad7f4b",
+  "name": "a3",
+  "version": "0.1.0",
+  "model": "gpt-4.1-mini",
+  "model_source": "agent",
+  "max_model_calls": 16,
+  "context_limit": 64000,
+  "timeout_seconds": 240,
+  "persistent_memory": true,
+  "file_access": "none",
+  "approval_mode": "ask",
+  "subagents_enabled": false,
+  "plugins": {}
+}

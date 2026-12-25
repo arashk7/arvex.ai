@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "id": "489da08803c84880a63b62b96791bb2f",
+  "name": "arara",
+  "version": "0.1.0",
+  "model": "gpt-4.1-mini",
+  "model_source": "agent",
+  "max_model_calls": 16,
+  "context_limit": 64000,
+  "timeout_seconds": 240,
+  "persistent_memory": true,
+  "file_access": "none",
+  "approval_mode": "always",
+  "subagents_enabled": true,
+  "plugins": {},
+  "arguments": {
+    "test1": {
+      "type": "choice",
+      "label": "test1",
+      "default": "a1",
+      "choices": [
+        "a1",
+        "a2",
+        "a3"
+      ]
+    }
+  },
+  "studio_components": {
+    "routing.test_core1": {
+      "name": "test core1",
+      "settings": {
+        "keyword": "audit",
+        "tier": "advanced"
+      },
+      "active": true
+    },
+    "memory.testmem1": {
+      "name": "testmem1",
+      "settings": {
+        "keep": 4
+      },
+      "active": false
+    },
+    "loop.testloop1": {
+      "name": "testloop1",
+      "settings": {
+        "stop_after": 8
+      },
+      "active": true
+    },
+    "context.testcontext1": {
+      "name": "testcontext1",
+      "settings": {
+        "text": "Use the terminology from the supplied materials."
+      },
+      "active": false
+    },
+    "context.testcontext2": {
+      "name": "testcontext2",
+      "settings": {
+        "text": "Use the terminology from the supplied materials."
+      },
+      "active": false
+    },
+    "policy.testtguardrail1": {
+      "name": "testtguardrail1",
+      "settings": {
+        "review_phrase": "needs review"
+      },
+      "active": true
+    },
+    "policy.testguardrail2": {
+      "name": "testguardrail2",
+      "settings": {
+        "review_phrase": "needs review"
+      },
+      "active": false
+    },
+    "loop.testlloop2": {
+      "name": "testlloop2",
+      "settings": {
+        "stop_after": 8
+      },
+      "active": false
+    }
+  },
+  "internet_access": true,
+  "terminal_access": true
+}

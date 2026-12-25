@@ -123,7 +123,7 @@ def main(argv=None):
     history.add_argument("name", nargs="?")
     history.add_argument("--clear", action="store_true", help="Clear chat history while keeping saved memory")
     gui = commands.add_parser("gui", help="Open the project workbench in a browser")
-    gui.add_argument("target", nargs="?", help="Installed agent name or local agent directory")
+    gui.add_argument("target", nargs="?", help="Installed agent name or path to a project or agent directory")
     gui.add_argument("--demo", action="store_true", help="Use the offline demo model in the local workbench")
     add_service_options(gui, 9000, inherit=True)
     gui.add_argument("--no-browser", action="store_true", help="Print the address without opening the browser")
@@ -205,7 +205,7 @@ def main(argv=None):
 
             serve_gui(host=args.host, port=args.port, demo=args.demo,
                       open_browser=not args.no_browser, network=args.serve_api,
-                      **({"project": platform_cli.resolve_target(args.target).project} if args.target else {}))
+                      **({"project": platform_cli.workbench_target(args.target)} if args.target else {}))
     except (ArvexError, OSError, sqlite3.Error, UnicodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

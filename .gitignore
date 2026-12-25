@@ -24,6 +24,7 @@ tests/*
 !tests/test_chat_images.py
 !tests/test_agent_platform.py
 !tests/test_packages.py
+!tests/test_studio.py
 !tests/cli_fixture.py
 /agents/
 .arvex/

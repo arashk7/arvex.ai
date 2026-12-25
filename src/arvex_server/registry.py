@@ -27,7 +27,7 @@ ENTRY = re.compile(r"([A-Za-z][A-Za-z0-9_.]*):([A-Za-z][A-Za-z0-9_]*)")
 PERMISSIONS = ("filesystem", "network", "subprocess", "external_actions")
 CAPABILITIES = ("before_run", "input", "harness", "context", "retrieve", "rerank", "route", "tool_action", "tool",
                 "output", "after_run", "observe", "evaluate")
-RESOURCES = ("knowledge", "workflows", "evals", "skills")
+RESOURCES = ("knowledge", "workflows", "evals", "skills", "components")
 MAX_FILE = 16 * 1024 * 1024
 STARTER = "# Instructions\n\n## Goal\n\nDescribe what this agent should accomplish.\n\n## Constraints\n\nState the boundaries it must follow.\n\n## Completion criteria\n\nDescribe how to verify the result.\n"
 
@@ -205,7 +205,17 @@ def package(directory, expected=None):
     valid_name(data.get("name"))
     version_tuple(data.get("version"))
     if kind == "agent":
+        from .studio import component_entries, component_path, validate_arguments, validate_source
+        from .context_layout import validate_layout
+        from .loop_plan import read_graph as read_loop
+
         validate_agent(data)
+        validate_arguments(data.get("arguments", {}))
+        if "context_layout" in data:
+            validate_layout(data["context_layout"])
+        read_loop(directory)
+        for component in component_entries(directory, data):
+            validate_source(regular(component_path(directory, component["id"])).read_text(encoding="utf-8"))
         instructions = regular(directory / "instructions.md")
         if not instructions.read_text(encoding="utf-8").strip():
             raise ArvexError("instructions.md must contain instructions.")
