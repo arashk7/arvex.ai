@@ -4,18 +4,31 @@ import { WorkPanel, Status, SubagentDetails, TokenCount, deleteSubagent, useLive
 import { Constellation, WorkspaceWindow } from "./constellation";
 import { DirectoryEntries, FilePreview } from "./project-files";
 import { ProjectChannels, ProjectSkills, useData } from "./project-settings";
-import { AgentGraph, TelegramSettings } from "./agent-graph";
+import { TelegramSettings } from "./agent-graph";
 import { AgentPlugins, StoredApprovals } from "./agent-packages";
-import { AgentStudio } from "./agent-studio";
+import { AgentStudio, StudioLayout } from "./agent-studio";
 import { InstanceProperties, ProjectAgentLibrary } from "./project-agents";
+import { WorkbenchTerminal } from "./workbench-terminal";
+import { ProjectEditor } from "./project-editor";
+import { WorkflowEditor } from "./workflow-editor";
+import { LoopEditor } from "./studio-loop";
+import { AgentProfiler, ProfilePins } from "./agent-profiler";
 import { ChatAttachment, ChatContent, readAttachments } from "./chat-content";
+import { watchWorkbenchTheme } from "../src/arvex/ui/workbench-theme.js";
 import {
-  ArrowDown, ArrowRight, ArrowUp, Check, ChevronRight, CircleDot, Code2,
-  Command, FileText, FolderOpen, Laptop, LockKeyhole, MessageSquare, Plus,
-  Package, Paperclip, Radio, RotateCw, Search, Settings2, Square, Table2, Trash2, X, GitBranch, ListChecks, Sparkles, ShieldCheck, Zap,
+  ArrowDown, ArrowRight, ArrowUp, Check, ChevronRight, CircleDot,
+  Activity, Command, FileText, FolderOpen, Laptop, LockKeyhole, MessageSquare, Plus,
+  Package, Paperclip, Radio, RotateCw, Search, Settings2, Square, Trash2, X, GitBranch, ListChecks, Sparkles, ShieldCheck, Zap,
 } from "lucide-react";
 
-const SESSION_TOKEN = "arvex-workbench-token";
+const compactLoop = location.pathname === "/loop-editor";
+const compactWorkflow = location.pathname === "/workflow-editor";
+const compactProfile = location.pathname === "/agent-profiler";
+const portableChat = location.pathname === "/agent-chat";
+const compactEditor = compactLoop || compactWorkflow || compactProfile || portableChat;
+const embeddedThemeOrigin = compactEditor && window.parent !== window
+  ? new URLSearchParams(location.search).get("workbench_origin") : null;
+const SESSION_TOKEN = compactEditor ? "arvex-agent-token" : "arvex-workbench-token";
 const THEME_KEY = "arvex-workbench-theme";
 const ThemeContext = React.createContext(null);
 const rootPath = "/v1/agents";
@@ -29,10 +42,13 @@ function cachedTheme() {
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "dark" ? "#111521" : "#f7f7fb");
-  try { localStorage.setItem(THEME_KEY, theme); } catch { /* The theme still works when storage is disabled. */ }
+  if (!embeddedThemeOrigin) {
+    try { localStorage.setItem(THEME_KEY, theme); } catch { /* The theme still works when storage is disabled. */ }
+  }
 }
 
-const INITIAL_THEME = cachedTheme();
+const INITIAL_THEME = embeddedThemeOrigin ? (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : cachedTheme();
+if (compactProfile && embeddedThemeOrigin) document.documentElement.dataset.embeddedProfiler = "";
 applyTheme(INITIAL_THEME);
 
 function initialToken() {
@@ -91,7 +107,8 @@ function Login({ onConnect, error }) {
   </main>;
 }
 
-function NewAgent({ api, onClose, onCreated }) {
+function NewNode({ api, kind, onClose, onCreated }) {
+  const title = kind === "project" ? "Project" : "Agent";
   const dialog = useRef(null);
   const [name, setName] = useState("");
   const [error, setError] = useState("");
@@ -103,8 +120,8 @@ function NewAgent({ api, onClose, onCreated }) {
     setBusy(true);
     setError("");
     try {
-      const agent = await api(rootPath, { method: "POST", data: { name } });
-      onCreated(agent.name);
+      const result = await api(kind === "project" ? "/v1/workbench/project" : rootPath, { method: "POST", data: { name } });
+      onCreated(kind === "project" ? result.project.name : result.name);
     } catch (failure) {
       setError(failure.message);
       setBusy(false);
@@ -114,18 +131,19 @@ function NewAgent({ api, onClose, onCreated }) {
   return <dialog ref={dialog} onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }} aria-labelledby="create-title">
     <form onSubmit={create} className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-4">
-        <h2 id="create-title">New agent</h2>
+        <h2 id="create-title">New {kind}</h2>
         <button type="button" className="icon-button" disabled={busy} onClick={onClose} aria-label="Close dialog"><X size={18} /></button>
       </div>
-      <label>Agent name<input autoFocus required pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,47}" maxLength={48}
+      <label>{title} name<input autoFocus required pattern={kind === "agent" ? "[A-Za-z0-9][A-Za-z0-9_\\-]{0,47}" : undefined}
+                             maxLength={kind === "agent" ? 48 : 80}
                              placeholder="e.g. research" value={name} onChange={(event) => setName(event.target.value)} /></label>
       {error && <p className="error" role="alert">{error}</p>}
-      <button className="primary self-end" type="submit" disabled={busy}>{busy ? "Creating…" : "Create agent"} <ArrowRight size={16} /></button>
+      <button className="primary self-end" type="submit" disabled={busy}>{busy ? "Creating…" : "Create " + kind} <ArrowRight size={16} /></button>
     </form>
   </dialog>;
 }
 
-function Chat({ name, api, compact = false, onBusyChange, packaged }) {
+function Chat({ name, api, compact = false, onBusyChange, packaged, textOnly = false, runControls, localHistory = false }) {
   const path = agentPath(name);
   const stored = useData(api, path + "/history");
   const [historyOverride, setHistoryOverride] = useState(null);
@@ -156,7 +174,9 @@ function Chat({ name, api, compact = false, onBusyChange, packaged }) {
   useEffect(() => { end.current?.scrollIntoView({ block: "nearest" }); }, [count, pending]);
 
   async function clearHistory() {
-    if (pending || clearing || !window.confirm(`Clear all chat history for ${name}? This affects every interface using this agent. Saved memory and recalled excerpts will remain.`)) return;
+    const warning = localHistory ? `Clear this conversation with ${name}? Saved memory will remain.`
+      : `Clear all chat history for ${name}? This affects every interface using this agent. Saved memory and recalled excerpts will remain.`;
+    if (pending || clearing || !window.confirm(warning)) return;
     setClearing(true);
     setError("");
     setNotice("");
@@ -197,7 +217,10 @@ function Chat({ name, api, compact = false, onBusyChange, packaged }) {
     try {
       const { attachments: files, ...request } = sent;
       if (files.length) request.attachments = files.map(({ name, media_type, data }) => ({ name, media_type, data }));
-      const response = await api(path + "/chat/stream", { method: "POST", data: request, onEvent: setProgress });
+      const response = await api(path + "/chat/stream", { method: "POST", data: request, onEvent: event => {
+        if (event?.stage === "context_compacted") setNotice("Context compacted. The run is continuing.");
+        else setProgress(event);
+      } });
       retry.current = null;
       setAdded((current) => [...current, { role: "user", content: sent.message, attachments: files },
         { role: "assistant", content: response.answer, attachments: response.attachments || [] }]);
@@ -227,24 +250,9 @@ function Chat({ name, api, compact = false, onBusyChange, packaged }) {
     if (!files.length) return;
     setReadingFiles(true);
     setError("");
-    try { setAttachments([...attachments, ...await readAttachments(files, attachments)]); }
+    try { setAttachments([...attachments, ...await readAttachments(files, attachments, { textOnly })]); }
     catch (failure) { setError(failure.message); }
     finally { setReadingFiles(false); }
-  }
-
-  function insertBlock(template, placeholder) {
-    const field = input.current;
-    const start = field.selectionStart;
-    const end = field.selectionEnd;
-    const before = draft.slice(0, start);
-    const after = draft.slice(end);
-    const prefix = before && !before.endsWith("\n") ? "\n" : "";
-    const suffix = after && !after.startsWith("\n") ? "\n" : "";
-    const next = before + prefix + template + suffix + after;
-    if (next.length > 12000) return;
-    const index = start + prefix.length + template.indexOf(placeholder);
-    setDraft(next);
-    requestAnimationFrame(() => { field.focus(); field.setSelectionRange(index, index + placeholder.length); });
   }
 
   async function answerApproval(approved) {
@@ -316,9 +324,10 @@ function Chat({ name, api, compact = false, onBusyChange, packaged }) {
       <div className="composer-tools">
         <input ref={picker} type="file" multiple hidden onChange={attach} />
         <button type="button" className="quiet-button" onClick={() => picker.current.click()} disabled={Boolean(pending) || clearing || readingFiles || attachments.length >= 3}><Paperclip size={15} /> {readingFiles ? "Reading…" : "Attach files"}</button>
-        <button type="button" className="quiet-button" onClick={() => insertBlock("| Heading | Heading |\n| --- | --- |\n| Value | Value |", "Heading")}><Table2 size={15} /> Table</button>
-        <button type="button" className="quiet-button" onClick={() => insertBlock("```\ncode\n```", "code")}><Code2 size={15} /> Code block</button>
+        {draft.startsWith("/") && draft !== "/compact" && "/compact".startsWith(draft) &&
+          <button type="button" className="quiet-button" onClick={() => { setDraft("/compact"); input.current?.focus(); }}>/compact</button>}
       </div>
+      {runControls}
       <small><span>Enter to send</span><span>Shift + Enter for a new line</span></small>
     </form>
   </div>{!compact && <WorkPanel name={name} api={api} />}</div>;
@@ -332,6 +341,98 @@ function Message({ name, role, content, attachments = [], api, path }) {
         <ChatAttachment key={item.id || index} item={item} api={api} path={path} />)}</div>}
     </div>
   </article>;
+}
+
+function PortableChat({ name, api }) {
+  const settings = useData(api, "/api/settings");
+  const workspace = useRef("");
+  const run = useRef(null);
+  const stopPending = useRef(false);
+  const [activity, setActivity] = useState(null);
+  const [stepError, setStepError] = useState("");
+  const reportBusy = React.useCallback((busy, needsApproval) => {
+    if (embeddedThemeOrigin) window.parent.postMessage({ type: "arvex-agent-chat-state", busy, needsApproval }, embeddedThemeOrigin);
+  }, []);
+  const chatApi = React.useCallback(async (path, options = {}) => {
+    const request = new URL(path, location.origin);
+    if (request.pathname.endsWith("/history")) return api("/api/chat/history", options);
+    if (request.pathname.endsWith("/chat/stream")) {
+      stopPending.current = false;
+      let reportedCompactions = 0;
+      try {
+        const { run: id } = await api("/api/chat", { method: "POST",
+          data: { ...options.data, workspace: workspace.current } });
+        run.current = id;
+        if (stopPending.current) await api("/api/run/cancel", { method: "POST", data: { run: id } });
+        for (;;) {
+          const current = await api("/api/run");
+          if (current.run !== id) throw new Error("This run has already changed.");
+          const compactions = current.events.filter(event => event.type === "context_compacted" && !event.archived_turns).length;
+          if (compactions > reportedCompactions) options.onEvent?.({ stage: "context_compacted" });
+          reportedCompactions = compactions;
+          if (!current.running) {
+            if (current.result?.status !== "completed") throw new Error(current.result?.reason || "The run stopped.");
+            return { answer: current.result.answer || current.result.reason };
+          }
+          setActivity(current);
+          const latest = current.events.at(-1);
+          if (latest?.type === "tool_call" || latest?.type === "tool_output") {
+            options.onEvent?.({ stage: "tool", operation: latest.tool });
+          } else {
+            options.onEvent?.(null);
+          }
+          await new Promise(resolve => setTimeout(resolve, 350));
+        }
+      } finally {
+        run.current = null;
+        setActivity(null);
+      }
+    }
+    if (request.pathname.endsWith("/approvals")) {
+      if (!run.current) return { approvals: [] };
+      const current = await api("/api/run", options);
+      return { approvals: current.run === run.current && current.approval ? [{
+        id: current.approval.id, message_id: request.searchParams.get("message_id"),
+        message: `${current.approval.tool}\n${current.approval.workspace}\n${JSON.stringify(current.approval.arguments, null, 2)}`,
+      }] : [] };
+    }
+    if (request.pathname.includes("/approvals/")) {
+      return api("/api/run/approval", { method: "POST",
+        data: { run: run.current, approval: request.pathname.split("/").at(-1), allow: options.data.approved } });
+    }
+    if (request.pathname.endsWith("/cancel")) {
+      if (run.current) return api("/api/run/cancel", { method: "POST", data: { run: run.current } });
+      stopPending.current = true;
+      return;
+    }
+    throw new Error("This chat action is unavailable.");
+  }, [api]);
+
+  async function changeSteps(event) {
+    const section = event.currentTarget.closest("details");
+    const limit = section.querySelector("[name=limit]").valueAsNumber;
+    const save = section.querySelector("[name=save]").checked;
+    setStepError("");
+    try { await api("/api/run/steps", { method: "POST", data: { run: run.current, limit, save } }); }
+    catch (error) { setStepError(error.message); }
+  }
+  if (settings.error) return <p className="editor-pane error" role="alert">{settings.error}</p>;
+  if (!settings.data) return <p className="editor-pane status" role="status">Loading conversation…</p>;
+  const controls = <details className="chat-run-options">
+    <summary>Run settings{activity ? ` · Step ${activity.step} / ${activity.limit}` : ""}</summary>
+    <label>Working folder<input defaultValue={settings.data.workspace} readOnly={settings.data.workspace_fixed}
+      disabled={Boolean(activity)} onInput={event => { workspace.current = event.currentTarget.value; }}
+      ref={element => { if (element && !workspace.current) workspace.current = element.value; }} /></label>
+    {activity && <div className="fields">
+      <label>Step limit<input name="limit" type="number" min="1" max="32" defaultValue={activity.next_limit || activity.limit} /></label>
+      <label className="check-label"><input name="save" type="checkbox" />Save for future runs</label>
+      <button type="button" className="quiet-button" onClick={changeSteps}>Apply step limit</button>
+    </div>}
+    {stepError && <p className="error" role="alert">{stepError}</p>}
+  </details>;
+  return <div className="constellation-window-content embedded-agent-chat">
+    <Chat name={name} api={chatApi} compact textOnly localHistory runControls={controls} onBusyChange={reportBusy} />
+  </div>;
 }
 
 const modelTiers = [
@@ -562,7 +663,7 @@ function MCPSettings({ servers, onChange }) {
   </div>;
 }
 
-function SkillsEditor({ name, api, revision, onSaved, onManage }) {
+function SkillsEditor({ name, api, revision, onSaved }) {
   const [localRevision, setLocalRevision] = useState(0);
   const path = agentPath(name) + "/config";
   const config = useData(api, path, `${revision}:${localRevision}`);
@@ -588,7 +689,6 @@ function SkillsEditor({ name, api, revision, onSaved, onManage }) {
   }
   return <div className="editor-pane"><form onSubmit={save} className="editor-form fields">
     <div className="editor-title"><h2>Skills</h2><p>Choose the Markdown skills this agent can use.</p></div>
-    <div><button type="button" className="quiet-button" onClick={onManage}>Manage project skills</button></div>
     {config.loading && <p role="status">Loading skills…</p>}
     {config.error && <p className="error" role="alert">{config.error}</p>}
     <fieldset disabled={busy || config.loading} className="skill-list">
@@ -606,15 +706,15 @@ function SkillsEditor({ name, api, revision, onSaved, onManage }) {
   </form></div>;
 }
 
-function Editor({ name, api, tab, channels, onSaved, onManageChannels }) {
+function Editor({ name, api, tab, onSaved }) {
   const path = agentPath(name) + "/config";
   const config = useData(api, path);
   if (config.loading) return <p className="editor-pane status" role="status">Loading agent settings…</p>;
   if (config.error) return <p className="editor-pane error" role="alert">{config.error}</p>;
-  return <EditorForm path={path} config={config.data} api={api} tab={tab} channels={channels} onSaved={onSaved} onManageChannels={onManageChannels} />;
+  return <EditorForm path={path} config={config.data} api={api} tab={tab} onSaved={onSaved} />;
 }
 
-function EditorForm({ path, config, api, tab, channels, onSaved, onManageChannels }) {
+function EditorForm({ path, config, api, tab, onSaved }) {
   const [saved, setSaved] = useState(config);
   const [fields, setFields] = useState(config);
   const [busy, setBusy] = useState(false);
@@ -625,7 +725,7 @@ function EditorForm({ path, config, api, tab, channels, onSaved, onManageChannel
     setNotice("");
     setFields((current) => ({ ...current, [key]: value }));
   };
-  const keys = instructions ? ["instructions"] : ["name", "model_tier", "file_access", "approval_mode", "internet_access", "disabled_channels", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"];
+  const keys = instructions ? ["instructions"] : ["name", "model_tier", "file_access", "approval_mode", "internet_access", "disabled_channels", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls", "public_properties"];
   const changes = Object.fromEntries(keys.filter((key) => JSON.stringify(fields[key]) !== JSON.stringify(saved[key]))
     .map((key) => [key, fields[key]]));
 
@@ -671,8 +771,9 @@ function EditorForm({ path, config, api, tab, channels, onSaved, onManageChannel
               onChange={(event) => change("name", event.target.value)} /></label>
             <div><label>Model tier<select aria-label="Model tier" value={fields.model_tier || ""} onChange={(event) => change("model_tier", event.target.value)}>
               {!fields.model_tier && <option value="" disabled>Current custom model · {saved.effective_model}</option>}
-              {modelTiers.map(([tier, label]) => <option key={tier} value={tier}>{label.replace(" model", "")} · {fields.model_tiers[tier] || "Not configured"}{tier === "balanced" ? " (default)" : ""}</option>)}
-            </select></label><p className="field-note">Active: {saved.provider} / {saved.effective_model || "Account default"}. Change model assignments in General settings.</p></div>
+              {modelTiers.filter(([tier]) => fields.model_tiers[tier] || fields.model_tier === tier).map(([tier, label]) =>
+                <option key={tier} value={tier}>{label.replace(" model", "")} · {fields.model_tiers[tier] || "Account default"}</option>)}
+            </select></label><p className="field-note">Active model {saved.effective_model || "Account default"}. Change model assignments in Connections.</p></div>
             <label>Filesystem access<select value={fields.file_access} onChange={(event) => fileAccess(event.target.value)}>
               <option value="none">Disabled</option><option value="read">Read only</option><option value="write">Read, create, edit, and delete files</option>
             </select></label>
@@ -681,29 +782,35 @@ function EditorForm({ path, config, api, tab, channels, onSaved, onManageChannel
               <option value="always">Always allow; hazardous commands still ask</option>
             </select><span className="field-note">Host and external tools use this approval setting. Sandbox commands and file changes run without prompts.</span></label>
           </div>
-          <div className="automation-settings">
-            <div className="panel-section-title"><h3><Radio size={17} /> Channels</h3><button type="button" className="quiet-button" onClick={onManageChannels}>Manage channels</button></div>
-            {(channels ?? fields.available_channels ?? []).map(({ id, name }) => {
+          <fieldset className="fields">
+            <legend>Editable in Properties</legend>
+            {[["model", "Model selection"], ["arguments", "Public arguments"], ["channels", "Channels"]].map(([key, label]) => {
+              const exposed = fields.public_properties ?? ["model", "arguments", "channels"];
+              return <label key={key} className="check-label"><input type="checkbox" checked={exposed.includes(key)}
+                onChange={event => change("public_properties", event.target.checked ? [...exposed, key] : exposed.filter(field => field !== key))} />{label}</label>;
+            })}
+          </fieldset>
+          {!!fields.available_channels?.length && <div className="automation-settings">
+            <div className="panel-section-title"><h3><Radio size={17} /> Channels</h3></div>
+            {fields.available_channels.map(({ id, name }) => {
               const disabled = fields.disabled_channels ?? [];
               return <label className="check-label" key={id}><input type="checkbox" checked={!disabled.includes(id)}
                 onChange={(event) => change("disabled_channels", event.target.checked ? disabled.filter((key) => key !== id) : [...disabled, id])} /><span>{name}</span></label>;
             })}
-            {!(channels ?? fields.available_channels ?? []).length && <p className="field-note">No project channels available.</p>}
-          </div>
+          </div>}
           <div className="automation-settings"><div className="panel-section-title"><h3><ListChecks size={17} /> How this agent works</h3></div>
             <label className="check-label"><input type="checkbox" aria-label="Enable planning" checked={fields.planning_enabled} onChange={(event) => change("planning_enabled", event.target.checked)} /><span>Plan complex tasks first<span className="field-note">Create steps, ask for missing details when needed, then work through the plan.</span></span></label>
             <label className="check-label"><input type="checkbox" aria-label="Enable subagents" checked={fields.subagents_enabled} onChange={(event) => change("subagents_enabled", event.target.checked)} /><span>Parallel subagents<span className="field-note">Delegate focused tasks with explicit file grants and a fast, balanced, or advanced model.</span></span></label>
-            <div className="form-grid"><label>Subagent file limit<select value={fields.subagent_access} onChange={(event) => change("subagent_access", event.target.value)}><option value="none">No files</option><option value="read">Read only (default)</option><option value="write">Allow scoped writes</option></select></label>
+            {fields.subagents_enabled && <><div className="form-grid"><label>Subagent file limit<select value={fields.subagent_access} onChange={(event) => change("subagent_access", event.target.value)}><option value="none">No files</option><option value="read">Read only</option><option value="write">Allow scoped writes</option></select></label>
             <label>Parallel worker limit<select value={fields.max_subagents} onChange={(event) => change("max_subagents", Number(event.target.value))}>{Array.from({ length: 8 }, (_, index) => index + 1).map((count) => <option key={count} value={count}>{count} workers</option>)}</select></label></div>
-            <p className="scope-note"><ShieldCheck size={15} /> Subagents cannot use shell or MCP, access private state, or create more subagents.</p>
-            <div className="form-grid"><label>Context character limit<input type="number" min="16000" max="256000" required value={fields.context_limit ?? 64000} onChange={(event) => change("context_limit", Number(event.target.value))} /><span className="field-note">Includes instructions and selected evidence. Token counts depend on the model.</span></label>
-            <label>Maximum model calls per turn<input type="number" min="1" max="32" required value={fields.max_model_calls ?? 32} onChange={(event) => change("max_model_calls", Number(event.target.value))} /><span className="field-note">Each worker also has its own smaller limit. This does not set a billing limit.</span></label></div>
+            <p className="scope-note"><ShieldCheck size={15} /> Subagents use their granted workspace files.</p></>}
+            {!config.schema_version && <div className="form-grid"><label>Context character limit<input type="number" min="16000" max="256000" required value={fields.context_limit ?? 64000} onChange={(event) => change("context_limit", Number(event.target.value))} /></label>
+            <label>Maximum model calls per turn<input type="number" min="1" max="32" required value={fields.max_model_calls ?? 32} onChange={(event) => change("max_model_calls", Number(event.target.value))} /></label></div>}
           </div>
           <label className="check-label"><input type="checkbox" aria-label="Internet access" checked={fields.internet_access ?? false} onChange={(event) => change("internet_access", event.target.checked)} />
             <span>Internet access<span className="field-note">Allow web tools and sandbox networking when local policy permits. Model and client connections stay available.</span></span></label>
           <label className="check-label"><input type="checkbox" checked={fields.tools.includes("terminal")} onChange={(event) => terminal(event.target.checked)} />
             <span>Terminal tool<span className="field-note">Runs shell commands under the executing machine’s permissions and sandbox policy.</span></span></label>
-          <label>Shared settings directory<input required value={fields.config_dir} onChange={(event) => change("config_dir", event.target.value)} /></label>
           <MCPSettings servers={fields.mcp_servers || {}} onChange={(servers) => change("mcp_servers", servers)} />
         </div>}
     </fieldset>
@@ -718,6 +825,7 @@ function EditorForm({ path, config, api, tab, channels, onSaved, onManageChannel
 const tabs = [
   ["chat", "Chat", MessageSquare],
   ["properties", "Properties", Settings2],
+  ["profiler", "Profiler", Activity],
 ];
 const projectTabs = [
   ["channels", "Channels", Radio],
@@ -725,29 +833,48 @@ const projectTabs = [
   ["general", "General", Settings2],
 ];
 
-function Workbench({ api, onDisconnect }) {
+function Workbench({ api, onDisconnect, portableAgent }) {
   const [revision, setRevision] = useState(0);
   const [workRevision, setWorkRevision] = useState(0);
   const [workError, setWorkError] = useState("");
   const [windows, setWindows] = useState([]);
+  const [selectedAgent, setSelectedAgent] = useState(null);
   const [workflowAgent, setWorkflowAgent] = useState("");
   const [visitedWorkflows, setVisitedWorkflows] = useState([]);
+  const [projectStudio, setProjectStudio] = useState(null);
+  const [linkedStudio, setLinkedStudio] = useState(portableAgent?.id || "");
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [treeOpen, setTreeOpen] = useState(false);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState("");
+  const [createIn, setCreateIn] = useState("");
   const [placementRequest, setPlacementRequest] = useState(null);
   const creationPoint = useRef(null);
+  const projectSaves = useRef(new Map());
   const nextWindow = useRef(0);
   const health = useData(api, "/health");
   const listing = useLiveData(api, rootPath, 3000, revision);
+  const canvasProject = useLiveData(api, "/v1/workbench/project", 3000, revision);
+  const nativeLinks = useLiveData(api, "/v1/workbench/linked-native", 5000, revision);
+  const projects = canvasProject.data?.projects || [];
+  const linkedAgents = canvasProject.data?.linked_agents || [];
   const liveWork = useLiveData(api, "/v1/workbench", 1500, workRevision);
   const usage = useLiveData(api, "/v1/workbench/usage", 5000, `${revision}:${workRevision}`);
   const states = liveWork.data?.agents || [];
   const clients = liveWork.data?.clients || [];
   const agents = listing.data?.agents || [];
   const project = health.data?.project || "";
-  const projectName = project.split(/[\\/]/).filter(Boolean).at(-1) || "Project";
+  const projectName = canvasProject.data?.project?.name || project.split(/[\\/]/).filter(Boolean).at(-1) || "Workspace";
+  const studioOpen = Boolean(workflowAgent || projectStudio || linkedStudio);
+  const apiFor = React.useMemo(() => {
+    const scopes = new Map();
+    return (id) => {
+      if (!id) return api;
+      if (!scopes.has(id)) scopes.set(id, (path, options) => api(`/_projects/${encodeURIComponent(id)}${path}`, options));
+      return scopes.get(id);
+    };
+  }, [api]);
   const focused = windows.filter((item) => !item.minimised).at(-1);
+  const profileKey = (name, projectId = "") => JSON.stringify([project, projectId, name]);
   const refresh = () => setRevision((value) => value + 1);
   const refreshWork = () => setWorkRevision((value) => value + 1);
   function projectChanged() {
@@ -763,8 +890,13 @@ function Workbench({ api, onDisconnect }) {
     }
     catch (failure) { setWorkError(failure.message); }
   }
-  function open(agent = "", tab = "general") {
+  function open(agent = "", tab = "general", projectId = "") {
+    if (agent) setSelectedAgent({ name: agent, projectId });
     if (tab === "studio") {
+      if (projectId) {
+        setProjectStudio({ projectId, agent });
+        return;
+      }
       setVisitedWorkflows((current) => current.includes(agent) ? current : [...current, agent]);
       setWorkflowAgent(agent);
       setWindows((current) => current.map((item) => ({ ...item, minimised: true })));
@@ -772,44 +904,111 @@ function Workbench({ api, onDisconnect }) {
     }
     setWorkflowAgent("");
     setWindows((current) => {
-      const existing = current.find((item) => item.agent === agent);
+      const existing = current.find((item) => item.agent === agent && item.projectId === projectId);
       if (existing) return [...current.filter((item) => item.id !== existing.id), {
         ...existing, tab, minimised: false,
         openedTabs: existing.openedTabs.includes(tab) ? existing.openedTabs : [...existing.openedTabs, tab],
       }];
-      return [...current, { id: ++nextWindow.current, agent, tab, openedTabs: [tab], minimised: false, busy: false }];
+      return [...current, { id: ++nextWindow.current, agent, projectId, tab, openedTabs: [tab], minimised: false, busy: false }];
     });
   }
-  async function deploy(source, point = { x: 255, y: 120 + agents.length * 52 }) {
+  async function deploy(source, point = { x: 255, y: 120 + agents.length * 52 }, projectId = "") {
     setWorkError("");
     try {
-      const result = await api("/v1/workbench/placements", { method: "POST", data: { source, ...point } });
-      setPlacementRequest({ name: result.name, point: result.position });
+      if (source.startsWith("local:") || source.startsWith("installed:")) {
+        const { node } = await api("/v1/workbench/linked-placements", { method: "POST",
+          data: { source, position: point, project: projectId || null } });
+        refresh();
+        openLinkedAgent(node.id);
+        return;
+      }
+      const result = await apiFor(projectId)("/v1/workbench/placements", { method: "POST", data: { source, ...point } });
+      if (projectId) {
+        openProjectEditor(projects.find(entry => entry.id === projectId), "agents");
+      } else {
+        setPlacementRequest({ name: result.name, point: result.position });
+        open(result.name, "properties");
+      }
       refresh(); refreshWork();
-      open(result.name, "properties");
     } catch (failure) { setWorkError(failure.message); }
   }
-  async function savePlacement(name, point) {
-    try { await api(agentPath(name) + "/placement", { method: "PUT", data: point }); }
+  async function savePlacement(name, point, projectId = "") {
+    try { await apiFor(projectId)(agentPath(name) + "/placement", { method: "PUT", data: point }); }
     catch (failure) { setWorkError(failure.message); }
+  }
+  async function saveProjectPlacement(id, point) {
+    setWorkError("");
+    const path = "/v1/workbench/project" + (id ? "/" + encodeURIComponent(id) : "") + "/placement";
+    const previous = projectSaves.current.get(id) || Promise.resolve();
+    const request = previous.catch(() => {}).then(() => api(path, { method: "PUT", data: point }));
+    projectSaves.current.set(id, request);
+    try {
+      await request;
+      refresh();
+    } catch (failure) {
+      setWorkError(failure.message);
+      throw failure;
+    } finally {
+      if (projectSaves.current.get(id) === request) projectSaves.current.delete(id);
+    }
   }
   function openPanel(panel, matches) {
     setWindows((current) => {
       const existing = current.find(matches);
-      if (existing) return [...current.filter((item) => item.id !== existing.id), { ...existing, minimised: false }];
+      if (existing) return [...current.filter((item) => item.id !== existing.id), { ...existing, ...panel, minimised: false }];
       return [...current, { id: ++nextWindow.current, ...panel, minimised: false }];
     });
   }
-  const openFile = (file) => openPanel({ file }, (item) => item.file === file);
+  const openFile = (file, projectId = "") => openPanel({ file, projectId }, (item) => item.file === file && item.projectId === projectId);
+  function openLinkedAgent(linkedAgent, tab = "properties") {
+    if (tab === "studio") {
+      setLinkedStudio(linkedAgent);
+      return;
+    }
+    setWindows(current => {
+      const existing = current.find(item => item.linkedAgent === linkedAgent);
+      const openedTabs = [...new Set([...(existing?.openedTabs || []), tab])];
+      const item = { id: existing?.id ?? ++nextWindow.current, linkedAgent, tab, openedTabs, minimised: false };
+      return [...current.filter(entry => entry !== existing), item];
+    });
+  }
+  async function updateLinkedAgent(id, action, data) {
+    setWorkError("");
+    const key = "linked:" + id;
+    const previous = projectSaves.current.get(key) || Promise.resolve();
+    const request = previous.catch(() => {}).then(() => api("/v1/workbench/linked-agents/" + id + action, { method: "PUT", data }));
+    projectSaves.current.set(key, request);
+    try {
+      await request;
+      refresh();
+    } catch (failure) {
+      setWorkError(failure.message);
+      throw failure;
+    } finally {
+      if (projectSaves.current.get(key) === request) projectSaves.current.delete(key);
+    }
+  }
+  const moveLinkedAgent = (id, point) => updateLinkedAgent(id, "/placement", point);
+  async function connectLinkedAgent(id, project, position) {
+    if (id === "direct") {
+      const definition = await api("/v1/workbench/linked-agents/direct");
+      await deploy(definition.source, position, project);
+    } else await updateLinkedAgent(id, "", { project, position });
+  }
+  function openProjectEditor(entry, section = "details") {
+    const projectEditor = entry?.id || "";
+    setWorkflowAgent("");
+    openPanel({ projectEditor, projectSection: section }, (item) => item.projectEditor === projectEditor);
+  }
   const openWorker = (parent, child) => openPanel({ worker: { parent, id: child.id, name: child.name } }, (item) => item.worker?.id === child.id);
   const openClient = ({ id, name, directory }) => openPanel({ client: { id, name, directory } }, (item) => item.client?.id === id);
-  function navigateTabs(event, agent, index, availableTabs) {
+  function navigateTabs(event, index, availableTabs, selectTab) {
     const count = availableTabs.length;
     const next = { ArrowRight: (index + 1) % count, ArrowLeft: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
     if (next === undefined) return;
     event.preventDefault();
     event.currentTarget.parentElement.querySelectorAll('[role="tab"]')[next].focus();
-    open(agent, availableTabs[next][0]);
+    selectTab(availableTabs[next][0]);
   }
   function minimise(id) { setWindows((current) => current.map((item) => item.id === id ? { ...item, minimised: true } : item)); }
   function close(id) {
@@ -820,27 +1019,66 @@ function Workbench({ api, onDisconnect }) {
     if (!item || item.busy === busy && Boolean(item.needsApproval) === needsApproval) return current;
     return current.map((entry) => entry.id === id ? { ...entry, busy, needsApproval } : entry);
   }), []);
-  function create(point) { creationPoint.current = point || null; setCreating(true); }
+  function create(point, projectId = "") { creationPoint.current = point || null; setCreateIn(projectId); setCreating("agent"); }
+  function createProject() { setCreating("project"); }
+  async function deleteNode(name, entry) {
+    const message = name ? `Delete agent ${name} from the canvas? Project-owned definitions are archived.`
+      : `Delete ${entry?.name || "the project node"} from the canvas? Its folder, agents, and files will be kept.`;
+    if (!window.confirm(message)) return;
+    setWorkError("");
+    try {
+      const projectId = entry?.id;
+      const path = name ? `/v1/workbench/agents/${encodeURIComponent(name)}`
+        : "/v1/workbench/project" + (projectId ? "/" + encodeURIComponent(projectId) : "");
+      await api(path, { method: "DELETE" });
+      if (!name) setWindows(current => current.filter(item => item.projectEditor !== (projectId || "") && (!projectId || item.projectId !== projectId)));
+      if (name) {
+        setSelectedAgent(current => current?.name === name && !current.projectId ? null : current);
+        setWindows((current) => current.filter((item) => item.projectId || item.agent !== name && item.worker?.parent !== name));
+        setVisitedWorkflows((current) => current.filter((item) => item !== name));
+      }
+      refresh();
+      refreshWork();
+    } catch (failure) { setWorkError(failure.message); }
+  }
   function saved(oldName, agent) {
     refreshWork();
     if (agent.name === oldName) return;
+    setSelectedAgent(current => current?.name === oldName && !current.projectId ? { ...current, name: agent.name } : current);
     setVisitedWorkflows((current) => current.filter((name) => name !== oldName));
     setWindows((current) => current.map((item) => {
+      if (item.projectId) return item;
       if (item.agent === oldName) return { ...item, agent: agent.name };
       if (item.worker?.parent === oldName) return { ...item, worker: { ...item.worker, parent: agent.name } };
       return item;
     }));
     refresh();
   }
-  return <main className={`constellation-workspace ${workflowAgent ? "workflow-open" : ""}`}>
-    <Constellation treeOpen={treeOpen} onToggleTree={() => setTreeOpen((value) => !value)} clients={clients} agents={agents} states={states.map((state) => ({ ...state, skills: [], subagents: [] }))} usage={usage.data?.agents} project={project} selectedAgent={focused?.agent} placementRequest={placementRequest}
-      onSelect={open} onSelectChild={openWorker} onSelectClient={openClient} onDeleteChild={removeChild} onCreate={create} onSettings={() => open("", "channels")} workflowAgent={workflowAgent} onDropAgent={deploy} onMoveAgent={savePlacement}>
+  return <main className={`constellation-workspace ${studioOpen ? "workflow-open" : ""}${(focused?.agent || focused?.linkedAgent) && !studioOpen ? " with-agent-sidebar" : ""}`}>
+    <Constellation treeOpen={treeOpen} onToggleTree={() => setTreeOpen((value) => !value)} clients={clients} agents={agents} states={states.map((state) => ({ ...state, skills: [], subagents: [] }))} usage={usage.data?.agents} project={project} projectName={projectName} hasProject={Boolean(canvasProject.data?.project)} projects={projects} hubPosition={canvasProject.data?.project?.position} canCreateProject onEditProject={openProjectEditor} ready={Boolean(listing.data && canvasProject.data)} selectedAgent={!selectedAgent?.projectId ? selectedAgent?.name : null} placementRequest={placementRequest}
+      linkedAgents={linkedAgents} selectedLinkedAgent={focused?.linkedAgent} onSelectLinkedAgent={openLinkedAgent}
+      nativeLinks={nativeLinks.data || {}} onConnectNative={async (name, project) => {
+        try {
+          await api("/v1/workbench/linked-native", { method: "POST", data: { name, project } });
+          refresh();
+        } catch (error) { setWorkError(error.message); }
+      }}
+      onMoveLinkedAgent={moveLinkedAgent} onConnectLinkedAgent={connectLinkedAgent}
+      renderProfile={name => <ProfilePins name={name} api={api} profileKey={profileKey(name)} />}
+      onSelect={open} onSelectChild={openWorker} onSelectClient={openClient} onDeleteChild={removeChild} onCreate={create} onCreateProject={createProject} onDeleteNode={deleteNode} onSettings={() => open("", "channels")} workflowAgent={workflowAgent} studioOpen={studioOpen} onDropAgent={deploy} onMoveAgent={savePlacement} onMoveProject={saveProjectPlacement}>
       {visitedWorkflows.map((name) => <div key={name} className="workflow-layer" hidden={workflowAgent !== name}>
         <StudioHost name={name} api={api} onBack={() => setWorkflowAgent("")} onSaved={(agent) => saved(name, agent)} />
       </div>)}
+      {projectStudio && <div className="workflow-layer"><StudioHost name={projectStudio.agent}
+        api={apiFor(projectStudio.projectId)} onBack={() => { setProjectStudio(null); refresh(); }}
+        onSaved={refresh} /></div>}
+      {linkedStudio && <div className="workflow-layer">
+        <LinkedStudio key={linkedStudio} id={linkedStudio} agent={linkedAgents.find(agent => agent.id === linkedStudio) || portableAgent}
+          api={api} onBack={() => { setLinkedStudio(""); refresh(); }} />
+      </div>}
     </Constellation>
-    {libraryOpen && !workflowAgent && <ProjectAgentLibrary api={api} onPlace={deploy} onClose={() => setLibraryOpen(false)} />}
-    <aside id="project-files-tree" className="project-files-tree" aria-label="Project files" hidden={!treeOpen || Boolean(workflowAgent)}>
+    {libraryOpen && !studioOpen && <ProjectAgentLibrary api={api} onPlace={deploy} onClose={() => setLibraryOpen(false)} />}
+    <aside id="project-files-tree" className="project-files-tree" aria-label="Project files" hidden={!treeOpen || studioOpen}>
       <header><FolderOpen size={16} /><h2>Project files</h2><button className="icon-button" aria-label="Collapse project files" onClick={() => setTreeOpen(false)}><X size={16} /></button></header>
       {treeOpen && <div className="project-tree-scroll"><DirectoryEntries api={api} onOpen={openFile} /></div>}
     </aside>
@@ -851,29 +1089,49 @@ function Workbench({ api, onDisconnect }) {
         </div>
       </div>
     </div>
-      <nav aria-label="Project controls"><button className="hud-icon" aria-label="Show constellation" title="Show constellation" onClick={() => setWindows((current) => current.map((item) => ({ ...item, minimised: true })))}><Command size={17} /></button><button className="hud-icon" aria-label="Refresh project" title="Refresh project" onClick={refresh}><RotateCw size={17} /></button><button className="hud-icon" aria-label="General settings" title="General settings" onClick={() => open()}><Settings2 size={18} /></button><button className="hud-icon" aria-label="Agent library" title="Agent library" aria-expanded={libraryOpen} onClick={() => setLibraryOpen(!libraryOpen)}><Package size={18} /></button><button className="primary" onClick={() => create()}><Plus size={16} /><span>New agent</span></button><button className="hud-icon disconnect" aria-label="Disconnect" title="Disconnect" onClick={onDisconnect}><LockKeyhole size={16} /></button></nav>
+      <nav aria-label="Workspace controls"><button className="hud-icon" aria-label="Show constellation" title="Show constellation" onClick={() => setWindows((current) => current.map((item) => ({ ...item, minimised: true })))}><Command size={17} /></button><button className="hud-icon" aria-label="Refresh project" title="Refresh project" onClick={refresh}><RotateCw size={17} /></button><button className="hud-icon" aria-label="General settings" title="General settings" onClick={() => open()}><Settings2 size={18} /></button><button className="hud-icon" aria-label="Agent library" title="Agent library" aria-expanded={libraryOpen} onClick={() => setLibraryOpen(!libraryOpen)}><Package size={18} /></button><button className="quiet-button" onClick={createProject}><Plus size={16} /><span>New project</span></button><button className="primary" onClick={() => create()}><Plus size={16} /><span>New agent</span></button><button className="hud-icon disconnect" aria-label="Disconnect" title="Disconnect" onClick={onDisconnect}><LockKeyhole size={16} /></button></nav>
     </header>
     {listing.loading && <p className="canvas-notice" role="status">Connecting your constellation…</p>}
-    {(listing.error || health.error || liveWork.error || workError) && <p className="canvas-notice error" role="alert">{listing.error || health.error || liveWork.error || workError}</p>}
-    <div className="workspace-windows" hidden={Boolean(workflowAgent)}>{windows.map((item, index) => {
-      const availableTabs = item.agent ? tabs : item.openedTabs ? projectTabs : [];
+    {(listing.error || health.error || liveWork.error || canvasProject.error || workError) && <p className="canvas-notice error" role="alert">{listing.error || health.error || liveWork.error || canvasProject.error || workError}</p>}
+    <div className="workspace-windows" hidden={studioOpen}>{windows.map((item, index) => {
+      const availableTabs = item.agent || item.linkedAgent ? tabs : item.openedTabs ? projectTabs : [];
       const selectedTab = item.tab;
       const [, , Icon = item.client ? Laptop : item.worker ? GitBranch : item.file ? FileText : Settings2] = availableTabs.find(([key]) => key === selectedTab) || [];
-      const state = states.find((entry) => entry.agent === item.agent);
+      const state = !item.projectId && states.find((entry) => entry.agent === item.agent);
       const client = item.client && clients.find((entry) => entry.id === item.client.id);
       const clientDirectory = client?.directory || item.client?.directory;
-      const title = item.agent || item.client?.name || item.worker?.name || item.file?.split("/").at(-1) || "Project settings";
-      return <div key={item.id} className="workspace-window-layer" style={{ zIndex: 30 + index }}><WorkspaceWindow window={item} active={!workflowAgent && focused?.id === item.id} title={title} icon={Icon} status={item.client ? client?.status || "disconnected" : state?.status} activity={state?.activity}
-        onClose={() => close(item.id)} onMinimise={() => minimise(item.id)} onWorkflow={item.agent ? () => open(item.agent, "studio") : undefined}
-        actions={availableTabs.length ? availableTabs.map(([value, name, ActionIcon], tabIndex) => <button key={value} role="tab" id={`window-${item.id}-tab-${value}`} aria-controls={`window-${item.id}-panel-${value}`} aria-selected={selectedTab === value} tabIndex={selectedTab === value ? 0 : -1} onKeyDown={(event) => navigateTabs(event, item.agent, tabIndex, availableTabs)} onClick={() => open(item.agent, value)}><ActionIcon size={14} />{name}{value === "chat" && item.needsApproval && " · Approval"}{value === "activity" && !!state?.subagents?.length && ` (${state.subagents.length})`}</button>) : null}>
-        {item.agent ? availableTabs.map(([value]) => <div key={value} role="tabpanel" id={`window-${item.id}-panel-${value}`} aria-labelledby={`window-${item.id}-tab-${value}`} hidden={selectedTab !== value} tabIndex={0} className="window-tab-panel">
+      const editProject = item.projectEditor !== undefined;
+      const editedEntry = editProject && projects.find(entry => entry.id === item.projectEditor);
+      const linkedAgent = linkedAgents.find(entry => entry.id === item.linkedAgent);
+      const scopedApi = apiFor(item.projectId);
+      const selectTab = (tab) => item.linkedAgent ? openLinkedAgent(item.linkedAgent, tab) : open(item.agent, tab, item.projectId);
+      const title = editProject ? `Project Editor · ${editedEntry?.name || projectName}` : linkedAgent?.name || item.agent || item.client?.name || item.worker?.name || item.file?.split("/").at(-1) || "Project settings";
+      return <div key={item.id} className="workspace-window-layer" style={{ zIndex: 30 + index }}><WorkspaceWindow window={item} active={!studioOpen && focused?.id === item.id} title={title} icon={Icon} status={item.client ? client?.status || "disconnected" : state?.status} activity={state?.activity}
+        side={Boolean(item.agent || item.linkedAgent)} onClose={() => close(item.id)} onMinimise={() => minimise(item.id)} onWorkflow={item.agent || item.linkedAgent ? () => selectTab("studio") : undefined}
+        actions={availableTabs.length ? availableTabs.map(([value, name, ActionIcon], tabIndex) => <button key={value} role="tab" id={`window-${item.id}-tab-${value}`} aria-controls={`window-${item.id}-panel-${value}`} aria-selected={selectedTab === value} tabIndex={selectedTab === value ? 0 : -1} onKeyDown={(event) => navigateTabs(event, tabIndex, availableTabs, selectTab)} onClick={() => selectTab(value)}><ActionIcon size={14} />{name}{value === "chat" && item.needsApproval && " · Approval"}{value === "activity" && !!state?.subagents?.length && ` (${state.subagents.length})`}</button>) : null}>
+        {linkedAgent ? availableTabs.map(([value]) => <div key={value} role="tabpanel" id={`window-${item.id}-panel-${value}`} aria-labelledby={`window-${item.id}-tab-${value}`} className="window-tab-panel" hidden={selectedTab !== value}>
+          {item.openedTabs.includes(value) && (value === "properties"
+            ? <LinkedAgentProperties agent={linkedAgent} projects={projects.filter(entry => entry.canvas)} api={api}
+              onChangeProject={(action, project) => updateLinkedAgent(linkedAgent.id, "", { action, project })} />
+            : <LinkedAgentFrame id={linkedAgent.id} project={linkedAgent.project} panel={value} api={api}
+              onBusyChange={value === "chat" ? (busy, approval) => busyChanged(item.id, busy, approval) : undefined} />)}
+        </div>)
+          : editProject ? <ProjectEditor api={apiFor(item.projectEditor)} directory={editedEntry?.directory || project}
+          initialSection={item.projectSection} revision={revision} onSaved={refresh} onCreateAgent={() => create(null, item.projectEditor)}
+          onEditAgent={(name) => open(name, "studio", item.projectEditor)}
+          onAgentAction={(name, tab) => open(name, tab, item.projectEditor)}
+          linkedAgents={linkedAgents.filter(agent => agent.projects.includes(item.projectEditor))} onLinkedAgent={openLinkedAgent}
+          onOpenFile={(path) => openFile(path, item.projectEditor)} />
+          : item.agent ? availableTabs.map(([value]) => <div key={value} role="tabpanel" id={`window-${item.id}-panel-${value}`} aria-labelledby={`window-${item.id}-tab-${value}`} hidden={selectedTab !== value} tabIndex={0} className="window-tab-panel">
           {/* Keep visited tabs mounted so drafts and active chats survive navigation. */}
           {item.openedTabs.includes(value) && (
-            value === "chat" ? <Chat key={item.agent} name={item.agent} api={api} compact packaged={state?.packaged} onBusyChange={(busy, needsApproval) => busyChanged(item.id, busy, needsApproval)} />
-            : <InstanceProperties name={item.agent} api={api} />
+            value === "chat" ? <Chat key={item.agent} name={item.agent} api={scopedApi} compact packaged={Boolean(item.projectId || state?.packaged)} onBusyChange={(busy, needsApproval) => busyChanged(item.id, busy, needsApproval)} />
+            : value === "profiler" ? <AgentProfiler name={item.agent} api={scopedApi} profileKey={profileKey(item.agent, item.projectId)}
+              active={!studioOpen && focused?.id === item.id && selectedTab === value} />
+              : <InstanceProperties name={item.agent} api={scopedApi} revision={workRevision} />
           )}
         </div>) : item.worker ? <div className="editor-pane"><SubagentDetails key={item.worker.parent} name={item.worker.parent} id={item.worker.id} api={api} usage={workerUsage(usage.data?.agents?.[item.worker.parent], item.worker.id)} onDeleted={() => { close(item.id); refreshWork(); }} standalone /></div>
-          : item.file ? <FilePreview api={api} path={item.file} />
+          : item.file ? <FilePreview api={scopedApi} path={item.file} />
           : item.client ? <div className="editor-pane client-details"><dl>
             <dt>Client project directory</dt><dd>{clientDirectory ? <code>{clientDirectory}</code> : "Directory unavailable"}</dd>
             {client && <><dt>Reported token usage</dt><dd><TokenCount usage={client.usage} label={client.name} /></dd></>}
@@ -892,32 +1150,126 @@ function Workbench({ api, onDisconnect }) {
     })}</div>
     {!!windows.length && <nav className="constellation-dock" aria-label="Open windows">{windows.map((item) => {
       const selectedTab = item.tab;
-      const [, label = item.client ? "Remote client" : item.worker ? "Subagent" : item.file ? "File preview" : "Project settings", Icon = item.client ? Laptop : item.worker ? GitBranch : item.file ? FileText : Settings2] = (item.agent ? tabs : []).find(([key]) => key === selectedTab) || [];
+      const [, label = item.projectEditor !== undefined ? "Project Editor" : item.client ? "Remote client" : item.worker ? "Subagent" : item.file ? "File preview" : "Project settings", Icon = item.client ? Laptop : item.worker ? GitBranch : item.file ? FileText : Settings2] = (item.agent || item.linkedAgent ? tabs : []).find(([key]) => key === selectedTab) || [];
       const dockLabel = item.needsApproval ? "Approval required" : label;
-      return <button key={item.id} aria-label={`Restore ${item.client?.name || item.worker?.name || item.file || (item.agent ? item.agent + " " : "") + dockLabel}`} aria-pressed={!item.minimised && focused?.id === item.id} onClick={() => item.client ? openClient(item.client) : item.worker ? openWorker(item.worker.parent, item.worker) : item.file ? openFile(item.file) : open(item.agent, item.needsApproval ? "chat" : selectedTab)}>
-        <Icon size={15} /><span>{item.agent || item.client?.name || item.worker?.name || item.file?.split("/").at(-1) || "Project"}<small>{dockLabel}</small></span>{item.busy && <span className="live-dot" />}
+      const editedEntry = projects.find(entry => entry.id === item.projectEditor);
+      const agentName = item.agent || linkedAgents.find(entry => entry.id === item.linkedAgent)?.name;
+      return <button key={item.id} aria-label={`Restore ${item.client?.name || item.worker?.name || item.file || (agentName ? agentName + " " : "") + dockLabel}`} aria-pressed={!item.minimised && focused?.id === item.id} onClick={() => item.linkedAgent ? openLinkedAgent(item.linkedAgent, selectedTab) : item.projectEditor !== undefined ? openProjectEditor(editedEntry, item.projectSection) : item.client ? openClient(item.client) : item.worker ? openWorker(item.worker.parent, item.worker) : item.file ? openFile(item.file, item.projectId) : open(item.agent, item.needsApproval ? "chat" : selectedTab, item.projectId)}>
+        <Icon size={15} /><span>{editedEntry?.name || agentName || item.client?.name || item.worker?.name || item.file?.split("/").at(-1) || "Project"}<small>{dockLabel}</small></span>{item.busy && <span className="live-dot" />}
       </button>;
     })}</nav>}
-    {creating && <NewAgent api={api} onClose={() => setCreating(false)} onCreated={(name) => { setCreating(false); if (creationPoint.current) setPlacementRequest({ name, point: creationPoint.current }); refresh(); open(name, "studio"); }} />}
+    {creating && <NewNode api={creating === "agent" ? apiFor(createIn) : api} kind={creating} onClose={() => setCreating("")} onCreated={(name) => {
+      setCreating("");
+      refresh();
+      if (creating === "agent") {
+        if (creationPoint.current && !createIn) {
+          setPlacementRequest({ name, point: creationPoint.current });
+          savePlacement(name, creationPoint.current);
+        }
+        open(name, "studio", createIn);
+      }
+    }} />}
   </main>;
+}
+
+function LinkedAgentProperties({ agent, projects, api, onChangeProject }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const definition = useData(api, "/v1/workbench/linked-agents/" + agent.id, agent.project);
+
+  const connected = projects.filter(project => agent.projects.includes(project.id));
+  const available = projects.filter(project => !agent.projects.includes(project.id));
+
+  async function changeProject(action, project) {
+    if (!project) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onChangeProject(action, project);
+    } catch (failure) { setError(failure.message); }
+    finally { setBusy(false); }
+  }
+
+  return <section className="editor-pane linked-agent-properties"><div className="editor-form fields">
+    <header className="editor-title"><h2>Agent properties</h2></header>
+    {definition.loading && <p className="field-note" role="status">Loading properties…</p>}
+    {definition.data && <dl className="linked-agent-details">
+      <dt>Category</dt><dd>{definition.data.category}</dd>
+      <dt>Version</dt><dd>{definition.data.version}</dd>
+      <dt>Working folder</dt><dd><code>{definition.data.workspace}</code></dd>
+    </dl>}
+    {!agent.preview && <fieldset className="fields linked-agent-projects" disabled={busy}>
+      <legend>Connected projects</legend>
+      {connected.length ? <ul className="linked-project-list">{connected.map(entry =>
+        <li key={entry.id}><span>{entry.name}</span>
+          <button type="button" className="icon-button" aria-label={`Disconnect ${entry.name}`}
+            onClick={() => changeProject("disconnect", entry.id)}><X size={15} /></button></li>
+      )}</ul> : <p className="field-note">No connected projects.</p>}
+      {available.length > 0 && <label>Add project<select value="" onChange={event => changeProject("connect", event.target.value)}>
+        <option value="" disabled>Choose a project</option>
+        {available.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+      </select></label>}
+      {connected.length > 0 && <label>Working project<select value={agent.project} onChange={event => changeProject("use-project", event.target.value)}>
+        {connected.map(entry => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+      </select></label>}
+    </fieldset>}
+    {(error || definition.error) && <p className="error" role="alert">{error || definition.error}</p>}
+  </div></section>;
+}
+
+const linkedStudioPages = ["instructions", "configuration", "tools", "workflow", "harness", "context", "loop", "knowledge", "evaluation", "test"];
+
+function LinkedStudio({ id, agent, api, onBack }) {
+  const [page, setPage] = useState("instructions");
+  return <StudioLayout name={agent?.name || "Agent"} page={page} visible={linkedStudioPages} navigate={setPage}
+    onBack={onBack} definition="Portable agent">
+    <div className="astudio-linked-content">
+      <LinkedAgentFrame key={page} id={id} project={agent?.project} panel="studio" section={page} api={api} />
+    </div>
+  </StudioLayout>;
+}
+
+function LinkedAgentFrame({ id, project, panel, section, api, onBusyChange }) {
+  const query = new URLSearchParams({ panel, ...(section && { section }) });
+  const view = useData(api, `/v1/workbench/linked-editor/${id}?${query}`, project);
+  const { theme } = React.useContext(ThemeContext);
+  const frame = useRef(null);
+  const url = view.data?.url;
+  const syncTheme = React.useCallback(() => {
+    if (url) frame.current?.contentWindow?.postMessage({ type: "arvex-workbench-theme", theme }, new URL(url).origin);
+  }, [theme, url]);
+  useEffect(syncTheme, [syncTheme]);
+  useEffect(() => {
+    if (!url || !onBusyChange) return;
+    const origin = new URL(url).origin;
+    function receive(event) {
+      if (event.source === frame.current?.contentWindow && event.origin === origin && event.data?.type === "arvex-agent-chat-state") {
+        onBusyChange(event.data.busy === true, event.data.needsApproval === true);
+      }
+    }
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
+  }, [url, onBusyChange]);
+  const title = { chat: "Agent Chat", profiler: "Agent Profiler", studio: "Agent Studio" }[panel];
+  if (view.error) return <p className="error editor-form" role="alert">{view.error}</p>;
+  if (view.loading) return <p className="editor-form" role="status">Loading {title}…</p>;
+  return <iframe ref={frame} onLoad={syncTheme} className="linked-agent-frame" title={title} src={url} referrerPolicy="no-referrer" />;
 }
 
 function StudioHost({ name, api, onBack, onDisconnect, initialPage, onSaved }) {
   const [revision, setRevision] = useState(0);
   const config = useData(api, agentPath(name) + "/config", revision);
   const refresh = () => setRevision((value) => value + 1);
-  function render(page, navigate, refreshStudio) {
-    if (page === "wiring") return <AgentGraph name={name} api={api} configRevision={revision} visible onBack={() => navigate("overview")}
-      onConfiguration={() => navigate("configuration")} onTelegram={() => navigate("telegram")} />;
+  function render(page, refreshStudio) {
+    if (page === "workflow") return <WorkflowEditor name={name} api={api} />;
     if (page === "test") return <Chat name={name} api={api} compact packaged={Boolean(config.data?.schema_version)} />;
     if (page === "plugins") return <AgentPlugins name={name} api={api} onChange={refresh} />;
     if (page === "activity") return <div className="editor-pane"><WorkPanel name={name} api={api} expanded /></div>;
-    if (page === "skills") return <SkillsEditor name={name} api={api} revision={revision} onSaved={refresh} onManage={() => navigate("configuration")} />;
+    if (page === "skills") return <SkillsEditor name={name} api={api} revision={revision} onSaved={refresh} />;
     if (page === "telegram") return <TelegramSettings name={name} api={api} onChange={refresh} />;
     if (page === "connections") return <GeneralSettings api={api} />;
-    if (page === "channels") return <ProjectChannels api={api} onChange={() => { refresh(); refreshStudio(); }} />;
     return <Editor name={name} api={api} tab={page === "instructions" ? "instructions" : "settings"}
-      onSaved={(agent) => { refresh(); refreshStudio(); onSaved?.(agent); }} onManageChannels={() => navigate("channels")} />;
+      onSaved={(agent) => { refresh(); refreshStudio(); onSaved?.(agent); }} />;
   }
   return <AgentStudio name={name} api={api} onBack={onBack} onDisconnect={onDisconnect} initialPage={initialPage} renderPage={render} />;
 }
@@ -932,12 +1284,13 @@ function WorkbenchEntry({ api, onDisconnect }) {
   if (mode.error) return <p className="error" role="alert">{mode.error}</p>;
   if (!mode.data) return <p className="canvas-notice" role="status">Opening Arvex…</p>;
   if (selected || mode.data.mode === "studio") return <StudioHost name={selected || mode.data.agent} api={api} initialPage={search.get("section")} onDisconnect={onDisconnect} />;
-  return <Workbench api={api} onDisconnect={onDisconnect} />;
+  return <Workbench api={api} onDisconnect={onDisconnect} portableAgent={mode.data.portable_agent} />;
 }
 
 function App() {
   const [theme, setTheme] = useState(INITIAL_THEME);
   useEffect(() => { applyTheme(theme); }, [theme]);
+  useEffect(() => watchWorkbenchTheme(embeddedThemeOrigin, setTheme), []);
   const [token, setToken] = useState(initialToken);
   const [error, setError] = useState("");
   function connect(value) {
@@ -947,6 +1300,15 @@ function App() {
     else sessionStorage.removeItem(SESSION_TOKEN);
   }
   const api = React.useCallback(async (path, { data, signal, method = "GET", onEvent } = {}) => {
+    if (compactEditor) {
+      if (path.startsWith("/v1/workbench/terminal")) path = path.replace("/v1/workbench/terminal", "/api/terminal");
+      else {
+        const request = new URL(path, location.origin);
+        const target = new URLSearchParams(location.search);
+        for (const key of ["source", "agent", "project"]) if (target.has(key)) request.searchParams.set(key, target.get(key));
+        path = request.pathname + request.search;
+      }
+    }
     const response = await fetch(path, {
       method, signal,
       headers: { Authorization: "Bearer " + token, ...(data ? { "Content-Type": "application/json" } : {}) },
@@ -982,8 +1344,18 @@ function App() {
     if (!response.ok) throw new Error(result.error || "The request failed.");
     return result;
   }, [token]);
+  const target = new URLSearchParams(location.search);
+  if (compactProfile && token) return <AgentProfiler name={target.get("workflow_agent") || ""} api={api} profileKey={target.get("profile_key") || ""} />;
+  if (portableChat && token) return <PortableChat name={target.get("workflow_agent") || ""} api={api} />;
   return <ThemeContext.Provider value={{ theme, setTheme }}>
-    {token ? <WorkbenchEntry api={api} onDisconnect={() => connect("")} /> : <Login onConnect={connect} error={error} />}
+    {token ? <div className="workbench-shell">
+      <div className="workbench-screen">{compactEditor ? <main className="astudio-main astudio-main--workflow">
+        {!target.has("section") && <header className="astudio-heading"><h1>{compactLoop ? "Agent loop" : "Workflow"}</h1><a className="astudio-quiet" href={"/editor" + location.search}>Agent settings</a></header>}
+        {compactLoop ? <LoopEditor name={new URLSearchParams(location.search).get("workflow_agent") || ""} api={api} />
+          : <WorkflowEditor name={new URLSearchParams(location.search).get("workflow_agent") || ""} api={api} />}
+      </main> : <WorkbenchEntry api={api} onDisconnect={() => connect("")} />}</div>
+      <WorkbenchTerminal api={api} />
+    </div> : <Login onConnect={connect} error={error} />}
   </ThemeContext.Provider>;
 }
 

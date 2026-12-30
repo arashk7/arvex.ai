@@ -1,0 +1,16 @@
+"""A data-only agent loop node that passes through its incoming value."""
+
+NODE = {
+    "api_version": 1,
+    "name": __NAME__,
+    "version": "0.1.0",
+    "label": __LABEL__,
+    "inputs": {"value": "any"},
+    "outputs": {"value": "any"},
+    "settings": {"type": "object", "properties": {}, "additionalProperties": False},
+}
+
+
+def run(request):
+    """Return the value to pass to the next Loop node."""
+    return {"value": request["payload"]["inputs"]["value"]}

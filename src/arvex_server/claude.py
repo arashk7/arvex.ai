@@ -233,6 +233,7 @@ class ClaudeProvider:
         self.model = model
         self.provider = "claude"
         self._profile = profile
+        self.request_timeout = 45
 
     def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         self.last_usage = {}
@@ -258,7 +259,7 @@ class ClaudeProvider:
             request = Request("https://api.anthropic.com/v1/messages", data=json.dumps(payload).encode(),
                               headers={"Content-Type": "application/json", "anthropic-version": "2026-10-21",
                                        "Authorization": "Bearer " + token}, method="POST")
-            with build_opener(NoRedirect).open(request, timeout=45) as response:
+            with build_opener(NoRedirect).open(request, timeout=self.request_timeout) as response:
                 data = _json_response(response)
         except HTTPError as error:
             error.close()

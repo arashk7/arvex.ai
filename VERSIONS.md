@@ -1,6 +1,6 @@
 # Versions
-## 0.13.0
 
+## 0.13.0
 
 - Drag an agent’s handle onto one or more projects in the main graph. Dropping a project agent onto the same project again reuses its instance. Manage portable agent connections from the canvas or CLI.
 - Discover other agents on the graph, delegate a question or task, and receive the reply. Launch multiple independent workers from the same agent definition. New project agents enable delegation by default.
@@ -10,6 +10,15 @@
 - Schedule local workflows and resume runs paused for approval.
 - Use **Arvexer** for VS Code to code with the Vexcod agent. The Linux x64 extension bundles Python and Arvex and creates its own virtual environment on first activation. [Installation and usage](test_projects/vexcod/README.md)
 - Choose a model and approval mode beside the Arvexer chat composer. Attach files or selections, preview diffs, approve commands, and undo individual edits. Track context usage and active subagents, delegate a read-only code review, and resume work from a `PROJECT_STATE.md` checkpoint.
+
+- Restore the 0.12.0 project workbench and Agent Studio as the default GUI. Open the schema 2 canvas with `arvex gui --compact`.
+
+- Create and install definitions with `arvex agent create` and `arvex agent install`. Open a canvas with `arvex gui`.
+- Register and run developer-provided Python functions with validated arguments, approvals, and private run traces.
+- Edit only the step limit during a run. Scope changes to the current run or save them for later runs.
+- Use schema version 2 for new definitions and preserve the local registry, conversation memory, and knowledge retrieval.
+- Save canvas projects and agent placements in `arvex.json` only after a workspace change. Open the full Agent Editor from an agent’s actions.
+- Release Arvex under Apache-2.0. Retire the older workbench, remote client, delegation, channels, and plugin platform.
 
 ## 0.12.0
 

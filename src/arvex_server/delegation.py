@@ -132,6 +132,8 @@ class ScopedTools:
                          parent.get("subagent_access", "read"))
         def revalidate():
             current = self.check()
+            if self.session.agent.work_directory != self.session.work_directory:
+                raise ArvexError("The project working directory changed. Start a new run.")
             self.template.check_identity()
             source = read_json(self.template.path / "agent.json")
             if access != _levels(self.access, current.get("file_access", "none"), source.get("file_access", "none"),
@@ -142,7 +144,7 @@ class ScopedTools:
         if self.session.files is not None and self.session.files.plugins.tools.sandbox_policy().enabled:
             return self.session.files.execute_scoped(operation, path, content, {"paths": self.scope, "access": access}, check=revalidate)
         approved = self.write_granted or effective_approval_mode(parent) == "always"
-        return ScopedFileManager(self.session.agent.project, access, scope=self.scope,
+        return ScopedFileManager(self.session.work_directory, access, scope=self.scope,
                                  config_dir=self.session.agent.config_dir,
                                  approval_mode="always" if approved else "ask", check=revalidate).execute(operation, path, content)
 
@@ -157,6 +159,7 @@ class ScopedTools:
 class WorkSession:
     def __init__(self, agent, files, *, confirm=None, remote=False, capabilities=None, fixed_model=False):
         self.agent, self.files, self.confirm, self.remote = agent, files, confirm, remote
+        self.work_directory = agent.project if remote else agent.work_directory
         self.store = WorkflowStore(agent)
         self.plan = Planning(self.store)
         self.futures = {}
@@ -235,7 +238,8 @@ class WorkSession:
                 "Use verified:false if checks fail. Never claim tests passed without evidence. You can review or clear only your own children.")
         if not self.fixed_model:
             text += " Use 'select_model' with the desired tier in path to switch your own model for this turn if appropriate."
-        text += "\nAvailable agent templates: " + json.dumps(agent_names(self.agent.project))
+        from arvex.canvas_peers import portable_peers
+        text += "\nAvailable agent templates: " + json.dumps(sorted(set(agent_names(self.agent.project)) | portable_peers(self.agent.project).keys()))
         if self.paused_workers:
             text += "\nUse 'list_subagents' to retrieve results from your previous paused turn when resuming the same task."
         if not self.settings.get("subagents_enabled", True):
@@ -401,7 +405,7 @@ class WorkSession:
             return self._spawn(data)
 
     def _spawn(self, data):
-        from .agent import load_agent, validate_name
+        from .agent import validate_name
 
         if not isinstance(data, dict) or data.keys() - {"task", "template", "name", "model_tier", "scope", "access", "request_id"}:
             raise ArvexError("Invalid subagent settings.")
@@ -425,7 +429,8 @@ class WorkSession:
         task = data.get("task")
         if not isinstance(task, str) or not task.strip() or len(task) > 8000:
             raise ArvexError("Subagent tasks must contain 1–8,000 characters.")
-        template = load_agent(data.get("template", self.agent.name), self.agent.project)
+        from arvex.canvas_peers import native_template
+        template = native_template(self.agent, data.get("template", self.agent.name))
         label = data.get("name", "task")
         validate_name(label)
         tier = data.get("model_tier", "balanced")
@@ -455,7 +460,7 @@ class WorkSession:
         sandboxed = (not self.remote and self.files is not None
                      and self.files.plugins.tools.sandbox_policy().enabled)
         if access == "write" and not self.remote and not sandboxed and effective_approval_mode(current) != "always":
-            request = ApprovalRequest("delegate_write", self.agent.project, json.dumps(scope),
+            request = ApprovalRequest("delegate_write", self.work_directory, json.dumps(scope),
                                       f"Allow {template.name}'s subagent ({tier}) to write only these paths for this task: {task[:400]}?")
             if self.confirm is None or self.confirm(request) is not True:
                 raise ArvexError("Delegated writes require explicit user approval.")

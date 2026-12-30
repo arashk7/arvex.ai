@@ -1,0 +1,20 @@
+{
+  "count_images": {
+    "entry": "tools/images.py:count_images",
+    "description": "Count regular image files directly inside a workspace folder. Supported extensions are .avif, .bmp, .gif, .heic, .jpeg, .jpg, .png, .svg, .tif, .tiff, and .webp, ignoring case. Skip symlinks and do not recurse.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path relative to the run workspace, for example photos or ."
+        }
+      },
+      "required": ["directory"],
+      "additionalProperties": false
+    },
+    "enabled": true,
+    "approval": "ask"
+  }
+}

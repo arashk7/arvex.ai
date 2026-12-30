@@ -26,8 +26,8 @@ VERSION = re.compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0
 ENTRY = re.compile(r"([A-Za-z][A-Za-z0-9_.]*):([A-Za-z][A-Za-z0-9_]*)")
 PERMISSIONS = ("filesystem", "network", "subprocess", "external_actions")
 CAPABILITIES = ("before_run", "input", "harness", "context", "retrieve", "rerank", "route", "tool_action", "tool",
-                "output", "after_run", "observe", "evaluate")
-RESOURCES = ("knowledge", "workflows", "evals", "skills", "components")
+                "output", "after_run", "observe", "evaluate", "workflow_node")
+RESOURCES = ("knowledge", "workflows", "workflow", "loops", "context", "guardrails", "evals", "skills", "components", "plugins", "tools")
 MAX_FILE = 16 * 1024 * 1024
 STARTER = "# Instructions\n\n## Goal\n\nDescribe what this agent should accomplish.\n\n## Constraints\n\nState the boundaries it must follow.\n\n## Completion criteria\n\nDescribe how to verify the result.\n"
 
@@ -96,6 +96,9 @@ def resource_files(root):
 
 
 def validate_agent(data):
+    from .agent_resources import validate_references
+
+    validate_references(data)
     plugins = data.get("plugins")
     if type(data.get("schema_version")) is not int or data["schema_version"] != API_VERSION:
         raise ArvexError(f"Incompatible agent schema version. Expected {API_VERSION}.")
@@ -185,6 +188,10 @@ def plugin_files(directory, data):
         valid_name(name)
         if not isinstance(spec, dict) or not isinstance(spec.get("description"), str) or not isinstance(spec.get("inputSchema"), dict):
             raise ArvexError(f"Tool {name} needs a description and inputSchema.")
+    if "workflow_node" in capabilities:
+        from arvex.workflow_definition import validate_plugin_nodes
+
+        validate_plugin_nodes(data.get("workflow_nodes"))
     project = regular(directory / "pyproject.toml")
     try:
         metadata = tomllib.loads(project.read_text(encoding="utf-8")).get("project", {})
@@ -206,14 +213,14 @@ def package(directory, expected=None):
     version_tuple(data.get("version"))
     if kind == "agent":
         from .studio import component_entries, component_path, validate_arguments, validate_source
-        from .context_layout import validate_layout
+        from .agent_resources import context, guardrails
         from .loop_plan import read_graph as read_loop
 
         validate_agent(data)
         validate_arguments(data.get("arguments", {}))
-        if "context_layout" in data:
-            validate_layout(data["context_layout"])
-        read_loop(directory)
+        context(directory, data)
+        guardrails(directory, data)
+        read_loop(directory, data=data)
         for component in component_entries(directory, data):
             validate_source(regular(component_path(directory, component["id"])).read_text(encoding="utf-8"))
         instructions = regular(directory / "instructions.md")
@@ -232,6 +239,8 @@ def package(directory, expected=None):
 
 
 def scaffold_agent(directory, name, instructions=STARTER):
+    from .agent_resources import DEFAULTS, scaffold_resources
+
     directory = Path(directory).expanduser().resolve(strict=True)
     valid_name(name)
     if not instructions.strip() or len(instructions.encode()) > MAX_FILE:
@@ -239,8 +248,8 @@ def scaffold_agent(directory, name, instructions=STARTER):
     data = {"schema_version": API_VERSION, "id": uuid4().hex, "name": name, "version": "0.1.0",
             "model": DEFAULT_MODEL, "model_source": "agent", "max_model_calls": 16,
             "context_limit": 64_000, "timeout_seconds": 240, "persistent_memory": True,
-            "file_access": "none", "approval_mode": "ask", "subagents_enabled": False, "plugins": {}}
-    scaffold(directory, {"instructions.md": instructions.rstrip() + "\n", "agent.json": data})
+            "file_access": "none", "approval_mode": "ask", "subagents_enabled": True, "plugins": {}, "resources": DEFAULTS}
+    scaffold(directory, {"instructions.md": instructions.rstrip() + "\n", "agent.json": data, **scaffold_resources()})
     return directory
 
 
@@ -322,8 +331,29 @@ class Registry:
             raise ArvexError(f"Installed {kind} {name} is missing from the registry.")
         return path
 
-    def install(self, directory, *, upgrade=False, replace=False):
-        kind, data, files = package(directory)
+    def _check_plugin_dependencies(self, data):
+        for name, binding in data.get("plugins", {}).items():
+            dependency = self.locate("plugin", name, binding["version"])
+            _, manifest, _ = package(dependency, expected="plugin")
+            check_activation(manifest)
+
+    def activate_agent_version(self, name, version, validator):
+        valid_name(name)
+        version_tuple(version)
+        private_directory(self.path)
+        with FileLock(self.path / "registry.lock", mode=0o600):
+            registry = self.entries()
+            path = self.locate("agent", name, version)
+            _, manifest, _ = validator(path)
+            entry = registry["agent"][name]
+            if (manifest["name"], manifest["version"], manifest["id"]) != (name, version, entry["id"]):
+                raise ArvexError("The installed definition no longer matches its registry record.")
+            self._check_plugin_dependencies(manifest)
+            entry["active"] = version
+            write_json(self.path / "registry.json", registry)
+
+    def install(self, directory, *, upgrade=False, replace=False, validator=None):
+        kind, data, files = (validator or package)(directory)
         name, version = data["name"], data["version"]
         private_directory(self.path)
         with FileLock(self.path / "registry.lock", mode=0o600):
@@ -349,13 +379,11 @@ class Registry:
                     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     copyfile(file, destination)
                     destination.chmod(0o600)
-                _, confirmed, _ = package(candidate, expected=kind)
+                _, confirmed, _ = validator(candidate) if validator else package(candidate, expected=kind)
                 if confirmed != data:
                     raise ArvexError("The source manifest changed during installation. Try again.")
                 if kind == "agent":
-                    for plugin, activation in confirmed["plugins"].items():
-                        dependency = self.locate("plugin", plugin, activation["version"])
-                        check_activation(read_json(dependency / "plugin.json"))
+                    self._check_plugin_dependencies(confirmed)
                 target = self.path / "packages" / kind / name / uuid4().hex
                 private_directory(target.parent)
                 candidate.rename(target)

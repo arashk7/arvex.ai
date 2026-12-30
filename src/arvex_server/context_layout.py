@@ -55,21 +55,6 @@ class ContextLayout:
     def limit(self, kind):
         return None if self.allocation is None else self.allocation.get(kind, 0)
 
-    def history(self, turns):
-        remaining = self.limit("history")
-        if remaining is None:
-            return turns
-        kept = []
-        for turn in reversed(turns):
-            _, user, assistant = turn
-            cost = len(json.dumps([{"role": "user", "content": user}, {"role": "assistant", "content": assistant}],
-                                  ensure_ascii=False))
-            if cost > remaining:
-                break
-            remaining -= cost
-            kept.append(turn)
-        return list(reversed(kept))
-
     def message(self, kind, label, content):
         text = label + json.dumps(content, ensure_ascii=False)
         limit = self.limit(kind)
@@ -87,16 +72,36 @@ class ContextLayout:
 
     def recall(self, content):
         label = "Archived conversation (quoted JSON):\n"
-        if self.allocation is None:
-            return self.message("recall", label, content)
-        limit = self.limit("recall")
-        if not limit:
+        if result := self.message("recall", label, content):
+            return result
+        if not self.limit("recall"):
             return None
         items = {"recap": "", "passages": []}
-        if self.message("recall", label, {**items, "recap": content["recap"]}):
-            items["recap"] = content["recap"]
+        selected = []
         for passage in content["passages"]:
-            candidate = {**items, "passages": [*items["passages"], passage]}
+            excerpt = {key: passage[key] for key in ("turn", "role", "text")}
+            candidate = {**items, "passages": [*items["passages"], excerpt]}
+            if self.message("recall", label, candidate):
+                items = candidate
+                selected.append(passage)
+        recap = content["recap"]
+        if self.message("recall", label, {**items, "recap": recap}):
+            items["recap"] = recap
+        else:
+            low, high = 0, len(recap) - 1
+            while low < high:
+                length = (low + high + 1) // 2
+                # Keep both the earlier decisions and the most recent updates.
+                head = (length + 1) // 2
+                excerpt = recap[:head] + " … " + recap[-(length - head):] if length > 1 else recap[:length]
+                if self.message("recall", label, {**items, "recap": excerpt}):
+                    low = length
+                    items["recap"] = excerpt
+                else:
+                    high = length - 1
+        for index, passage in enumerate(selected):
+            candidate = {**items, "passages": list(items["passages"])}
+            candidate["passages"][index] = passage
             if self.message("recall", label, candidate):
                 items = candidate
         return self.message("recall", label, items) if items["recap"] or items["passages"] else None

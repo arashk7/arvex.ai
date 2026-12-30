@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arvex · Agent settings</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/terminal.css">
+  <script type="module" src="/app.js"></script>
+  <script type="module" src="/terminal.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <strong class="brand"><span aria-hidden="true">⌁</span> Arvex</strong>
+    <div><h1 id="agent-name">Agent Editor</h1><p id="agent-path"></p></div>
+    <span id="model-mode"></span>
+    <button id="terminal-toggle" class="quiet terminal-toggle" type="button" aria-controls="terminal-panel" aria-expanded="false">Terminal</button>
+  </header>
+  <main>
+    <p id="access-error" class="error" role="alert" hidden></p>
+    <div class="workspace" id="workspace-view" hidden>
+      <section class="panel" id="settings-panel" aria-labelledby="settings-heading">
+        <header><h2 id="settings-heading">Agent Editor</h2><p>Saved settings apply to the next run.</p></header>
+        <div class="actions"><a id="open-workflow" class="quiet back-link" href="/workflow-editor">Workflow</a><a id="open-loop" class="quiet back-link" href="/loop-editor">Agent loop</a></div>
+        <form id="settings-form">
+          <div class="fields" data-studio-section="configuration">
+            <label>Model ID<input id="model" required maxlength="200" autocomplete="off"></label>
+            <label>Library category<input id="category" required maxlength="48"></label>
+            <label class="inline-check"><input id="remember" type="checkbox"> Retain conversation memory</label>
+          </div>
+          <div class="fields" data-studio-section="harness">
+            <label>Maximum steps<input id="max-steps" required type="number" min="1" max="32"></label>
+            <label>Turn timeout (seconds)<input id="turn-timeout" required type="number" min="10" max="240"></label>
+          </div>
+          <label data-studio-section="instructions">Instructions<textarea id="instructions" required maxlength="12000" rows="16"></textarea></label>
+          <fieldset data-studio-section="tools">
+            <legend>Tools</legend>
+            <div id="tools"></div>
+            <details><summary>Tool registrations</summary>
+              <label>Tools JSON<textarea id="tool-registration" rows="8" spellcheck="false"></textarea></label>
+              <p class="hint">Register a Python entry or a bundled subagent template with its description and argument schema.</p>
+            </details>
+          </fieldset>
+          <details id="context-studio" data-studio-section="context"><summary>Context capacity</summary><div id="context-editor"></div></details>
+          <details id="eval-studio" data-studio-section="evaluation"><summary>Evaluations</summary><div id="eval-cases" class="studio-fields"></div></details>
+          <div class="actions"><button type="submit">Save settings</button><button type="button" class="quiet" id="reload">Reload</button></div>
+          <p id="settings-status" role="status"></p>
+        </form>
+        <details data-studio-section="tools">
+          <summary>Create a Python tool</summary>
+          <form id="create-tool-form">
+            <label>Tool name<input id="new-tool-name" required maxlength="48" placeholder="format-text"></label>
+            <button type="submit">Create and register starter</button>
+            <p id="create-tool-status" role="status"></p>
+          </form>
+        </details>
+        <details id="knowledge-studio" data-studio-section="knowledge"><summary>Knowledge documents</summary>
+          <div class="studio-fields" id="knowledge-editor"></div>
+        </details>
+      </section>
+      <section class="panel run-panel" aria-labelledby="run-heading">
+        <header><h2 id="run-heading">Run agent</h2><p>Inspect every tool call, result, and stop reason.</p></header>
+        <form id="run-form">
+          <label>Tool workspace<input id="workspace" maxlength="4096" autocomplete="off" placeholder="/path/to/your/folder"></label>
+          <label>Message<textarea id="message" rows="3" required maxlength="12000" placeholder="How many images are in the photos folder?"></textarea></label>
+          <div class="actions"><button type="submit" id="run">Start run</button><span id="run-progress" role="status"></span></div>
+          <p id="run-error" class="error" role="alert" hidden></p>
+        </form>
+        <section class="subpanel" id="live" hidden aria-labelledby="live-heading">
+          <h3 id="live-heading">Active step limit</h3>
+          <form id="live-form" class="live-form">
+            <label>New limit<input id="live-limit" type="number" min="1" max="32" required></label>
+            <label>Apply to<select id="live-scope"><option value="run">This run only</option><option value="save">This run and future runs</option></select></label>
+            <button type="submit" class="quiet">Apply</button>
+          </form>
+          <p id="live-status" role="status"></p>
+        </section>
+        <section class="subpanel" id="approval" hidden aria-labelledby="approval-heading">
+          <h3 id="approval-heading">Tool approval</h3>
+          <pre id="approval-details"></pre>
+          <div class="actions"><button id="approve" type="button">Allow once</button><button id="deny" class="quiet" type="button">Deny</button></div>
+        </section>
+        <section class="subpanel" id="result" hidden aria-labelledby="result-heading">
+          <h3 id="result-heading">Result</h3><div id="answer"></div><p id="stop-reason" role="status"></p>
+        </section>
+        <details id="trace" open hidden><summary>Run trace</summary><ol id="events"></ol></details>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

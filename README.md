@@ -1,85 +1,129 @@
-# Arvex.ai
+# Arvex
 
-Arvex is a CLI-first Python platform for creating, installing, and running AI agents. An agent is a directory you can edit with a text editor. The optional workbench opens that same agent as a visual graph with chat, instructions, plugins, approvals, and run activity.
+Arvex is an Apache-2.0 Python toolkit for building, organizing, and running Python agents locally.
 
-## Install Arvex
+An agent is a directory with `agent.json`, `instructions.md`, and any registered Python tools. The terminal and local browser edit the same definition. A run shows which tools were called, their arguments and results, and why execution stopped.
 
-From this checkout, run `uv sync`. The examples assume `arvex` is on your `PATH`. Use `uv run arvex` from the checkout or activate its `.venv` before moving to another directory.
+## Install from this repository
 
-For a live model, run `arvex setup --user --prompt-key` to configure the user provider, or use `OPENAI_API_KEY`. The user provider also supports ChatGPT and Claude connections. An existing Arvex installation can reuse a provider configuration by setting `config_dir` to its absolute directory in `agent.json`.
+Use Python 3.11 or newer. Linux is the tested platform. Python's SQLite build needs FTS5 and loadable extension support for conversation memory and local knowledge. Installation downloads Python dependencies. A browser is optional. The offline demo needs no model account. Live runs use the OpenAI Responses API and require a compatible model and an API key.
 
-## Create, install, and run
+From the repository root in a fresh environment:
 
 ```sh
-mkdir research-assistant
-cd research-assistant
-arvex create agent --name research_assistant \
-  --instruction 'Summarize supplied documents and cite your sources.'
-# Edit instructions.md and agent.json as needed.
-arvex run . --demo -m 'Summarize the purpose of this agent.'
-arvex install
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+arvex --version
+```
+
+For live runs, set `OPENAI_API_KEY` in your environment or use `arvex setup --prompt-key`. The latter stores the key in private provider settings outside the agent directory. Model IDs are set per agent. The default is `gpt-4.1-mini`.
+
+## Try the image counter
+
+Start at the repository root with the installed command in your path. These commands create an isolated registry, install the example, and run it from a different directory.
+
+```sh
+repo="$PWD"
+demo="$(mktemp -d)"
+export ARVEX_REGISTRY="$demo/registry"
+mkdir -p "$demo/agent" "$demo/outside/photos/nested" "$demo/outside/empty"
+touch "$demo/outside/photos/beach.JPG" "$demo/outside/photos/tree.png"
+touch "$demo/outside/photos/notes.txt" "$demo/outside/photos/nested/child.webp"
+
+cd "$demo/agent"
+arvex agent create --name image-counter --instruction-file "$repo/examples/image-counter/instructions.md"
+cp -R "$repo/examples/image-counter/tools" .
+arvex config --tools "$repo/examples/image-counter/tools.json" --show
+arvex agent install
+
+cd "$demo/outside"
 arvex list agents
-arvex inspect agent research_assistant
-arvex run research_assistant -m 'Summarize the materials in my knowledge collection.'
+arvex config image-counter --tool count_images --approval allow --show
+arvex run image-counter --workspace "$PWD" --demo -m '/tool count_images {"directory":"photos"}'
+arvex runs image-counter
 ```
 
-`arvex create agent` prompts for a name in an interactive terminal. Use `--name` in scripts. Use `--instruction-file PATH` for long instructions, or omit both instruction flags for an editable starter. Scaffolding protects existing files. A bare target name selects an installed agent. Use `.` or an explicit path such as `./research-assistant` to run a local directory.
+The demo requests the tool directly. The actual Python function runs, and the trace includes these lines:
 
-| Package path | Purpose |
-| --- | --- |
-| `agent.json` | Stable ID, name, version, schema version, model, budgets, tool permissions, and plugin versions and settings |
-| `instructions.md` | System instructions, goals, constraints, and completion criteria |
-| `knowledge/` | Optional UTF-8 documents for local retrieval |
-| `workflows/default.json` | Optional typed graph. Save from the GUI or edit the same file by hand |
-| `evals/cases.json` | Optional evaluation cases |
-| `skills/` | Optional reusable Markdown skills |
-| `memory/memory.sqlite` | Generated in runtime storage for transcript, durable memory, and knowledge indexes |
-| `state/` | Generated in runtime storage for run traces, action receipts, locks, and approvals |
+```text
+Tool count_images {"directory": "photos"}
+Tool count_images ok: {"directory": "photos", "count": 2}
+Stopped [completed] The model returned a final answer. (...)
+```
 
-`arvex registry` prints the user registry path. On Linux it defaults to `$XDG_DATA_HOME/arvex` or `~/.local/share/arvex`. `ARVEX_REGISTRY` can point at a separate private registry. Installed definitions are published atomically under `packages/`. Data lives under `runtime/` by workspace and stable agent ID. A local checkout and an installed agent have separate runtime data. An installed agent retains runtime data across upgrades. `persistent_memory: false` uses temporary runtime storage for that process.
+The demo answer includes the tool's returned count. The function counts regular files with case-insensitive extensions `.avif`, `.bmp`, `.gif`, `.heic`, `.jpeg`, `.jpg`, `.png`, `.svg`, `.tif`, `.tiff`, and `.webp`. It counts only the specified folder's direct entries and skips symlinked files. The empty folder returns zero. A missing folder gives a tool error with no count.
 
-For a package update, edit its version and run `arvex install --upgrade`. Use `--replace` for deliberate reinstall or version replacement. Package validation and staged copying finish before the active version changes. Installed plugins remain available at pinned versions. A new agent ID cannot replace an existing package of the same name.
-
-## Install and try a plugin
+With credentials configured, ask in natural language from the same directory:
 
 ```sh
-cd ..
-mkdir source-ranker
-cd source-ranker
-arvex create plugin --name source_ranker
-arvex install
-arvex list plugins
-arvex inspect plugin source_ranker
-arvex plugin enable source_ranker --agent research_assistant --settings example-config.json
-arvex run research_assistant --demo --stream \
-  -m '/tool source_ranker/rank {"query":"coastal", "sources":["Budget", "Coastal research findings"]}'
+arvex config image-counter --tool count_images --approval ask --show
+arvex run image-counter --workspace "$PWD" -m 'How many images are in the photos folder?'
 ```
 
-The offline run returns `Coastal research findings` first. The same tool is available to a live model through structured tool calls. The generated `plugin.json`, Python entry point, and `pyproject.toml` form an authoring example. Use `arvex plugin disable source_ranker --agent research_assistant` to remove the activation. [Plugin API and isolation](docs/plugins.md)
+At the terminal prompt, review the path and arguments before approving the call. In noninteractive mode, actions that require approval are denied. Use `--stream` for line-delimited JSON events on stderr. Use `arvex runs image-counter --id RUN_ID` to inspect a specific recorded run.
 
-## Open the workbench
+Open the same installed agent in your browser:
 
 ```sh
-arvex gui research_assistant --demo
+arvex gui --demo
 ```
 
-An agent directory opens directly into **Agent Studio**. Use **Test run** to send the same `/tool` message. Studio provides individual section editors, editable Python component templates, published arguments, workflow wiring, and run traces. In a project workbench, use **Agent library** to drag an installed agent or a definition from an added directory onto the canvas. Use **Properties** for instance arguments, an available model, and channels. Chat remains on the project canvas. [Studio guide](docs/agent-studio.md)
+Open **Agent library**, then drag **image-counter** onto the canvas. Select its card, open **Chat**, and enter `/tool count_images {"directory":"photos"}`. Use a natural-language request when the GUI is launched with a live model. The printed access link works with `--no-browser`.
 
-Run `arvex gui research_assistant` for live model use or `arvex gui .` from a local agent directory. The GUI listens on loopback by default. [Workflow and Telegram guide](docs/agent-platform.md)
+## Workbench
 
-## Runtime capabilities
+`arvex gui` opens the Constellation workbench. Click a project to open Project Editor. Select an agent to open its sidebar, or choose **Open Agent Studio** from its action menu.
 
-- **Harness and context** — Structured model steps, bounded history, summaries, model-call and time limits, and durable action receipts. `--stream` emits live step events on stderr. Streaming provider responses are assembled and validated before dispatching actions or presenting the final answer.
-- **Knowledge** — Place UTF-8 `.md`, `.txt`, `.csv`, `.json`, or `.rst` files in `knowledge/`. The default SQLite index combines FTS5 with local hashed vectors and returns cited passages. Document changes refresh the index. Retrieval and reranking hooks can supply alternatives.
-- **Approvals** — Live tools use the existing confirmation surfaces. A plugin input guard can persist a pause before effects occur. For a terminal pause, record a decision with `arvex approvals research_assistant --decide ID --allow`, then repeat the exact prompt with `arvex run research_assistant --message-id MESSAGE_ID -m '…'`. The workbench can approve and resume these requests in chat. Interrupted turns with possible side effects use the existing replay protection.
-- **Costs and traces** — Use `arvex runs NAME` for traces and `arvex runs NAME --usage` for usage. Configure `max_cost_usd` with `pricing.input_per_million` and `pricing.output_per_million` for an estimated cost threshold. The runtime stops starting model calls once the estimate reaches the threshold. A single provider request can cross it, and unreported usage stops further calls under that limit. Pricing is supplied by the operator. [Run safety](docs/agent-loop-safety.md)
-- **Evaluation and benchmarking** — Run `arvex eval research_assistant --demo` against `evals/cases.json`. Its `cases` array contains `name`, `message`, and `contains` strings. `arvex benchmark research_assistant --samples 5` compares manifest startup and offline runs with plugin activation disabled and enabled on temporary fixtures.
-- **Sandboxing** — Agent filesystem and terminal tools are optional. Use `arvex sandbox --agent NAME init` or the workbench to enable the Docker sandbox for an installed agent. The local policy stays with that agent across updates. Python plugins use a separate isolated worker whenever enabled. [Optional agent tool sandbox](docs/sandbox.md)
+Use **Workflow** in the Agent Editor to edit a portable graph. The `arvex workflow` commands work with the same package files, validation, execution traces, and approval checkpoints. [Workflow guide](docs/workflows.md)
 
-Built-in planning, subagents, and typed workflows remain available. Arbitrary workflow branching, generalized agent handoffs, and knowledge-graph retrieval are extension or future work. The reference plugin runner provides one-shot process isolation and data-only plugins. It does not grant ambient filesystem, network, subprocess, or external-action requests.
+Select an agent on the canvas to open its Properties, Chat, and Profiler in the right sidebar. The profiler shows the current run stage, context usage, and local worker activity. Pin individual readings to the agent card from the Profiler tab.
 
-## Migrate an existing agent
+Open **Agent loop** to wire the model, tool, review, and reply stages. Create, edit, or install Python loop nodes from its palette. Both graph editors use the bundled CodeMirror Python editor. [Agent Editor guide](docs/agent-studio.md)
 
-From an empty directory, export an existing definition with `arvex migrate /path/to/project/agents/NAME`. This copies instructions and supported model, budget, and workflow settings. Review the new `agent.json`, add resources if needed, and run `arvex install`. The new package starts with its own runtime storage. Legacy projects can still be opened with `arvex gui` from their project directory.
+Place portable agents from the **Agent library** in Constellation. To add an existing workspace subfolder as a project, run `arvex canvas project NAME --existing`. Drag a portable agent’s link handle onto each compatible project card, or run `arvex canvas connect AGENT PROJECT`. Use **Working project** in Properties or `arvex canvas use-project AGENT PROJECT` to choose which folder the agent uses for runs. Constellation and the terminal save these connections in `arvex.json`.
 
-[Provider connections](docs/claude-account.md) · [Structured model output](docs/structured-output.md) · [Versions](VERSIONS.md)
+## Connect your own Python function
+
+Run `arvex tool create format-text` in a schema 2 agent directory to create and register a starter tool. Edit `tools/format_text.py` and its registration in `agent.json` to fit your use case. The starter requires approval by default.
+
+See the [platform readiness plan](docs/platform-readiness.md) for the authoring, testing, packaging, and scheduling milestones.
+
+1. Create an agent with `arvex agent create` for an interactive name prompt, or use `arvex agent create --name NAME --instruction "…"`.
+2. Put a Python file under `tools/`. Write a synchronous top-level function that accepts the injected keyword-only `workspace` argument, a `pathlib.Path`, and the declared arguments. Return a JSON-serializable value.
+3. Add a named entry to the `tools` object in `agent.json`, or save just the tools object to a file and run `arvex config --tools FILE --show`. Each entry specifies `entry` as `tools/file.py:function`, a `description`, and a JSON Schema `parameters` object with explicit properties and `additionalProperties: false`. Use the example's [tool registration](examples/image-counter/tools.json) and [Python source](examples/image-counter/tools/images.py) as templates.
+4. Choose `ask` to review each action, `allow` to run it automatically, or `deny` to block it. `enabled: false` removes it from the agent's available tools. Defaults are enabled and ask.
+5. Run `arvex agent install`. A duplicate installation fails. Use `--upgrade` with a higher agent version or `--replace` for an explicit replacement of the same stable agent. The installed definition is a copy. Source changes take effect in that copy after installation or explicit replacement.
+
+Register only functions you trust. Python functions run as your user with a tool timeout and without the provider key in the default child environment. The workspace is passed to the function and used as its working directory. Resolve packaged resources relative to the function’s `__file__`. Arvex's approval policy controls dispatch. Your function is responsible for constraining file paths it accepts. The example rejects paths that resolve outside the workspace.
+
+## Configure and run
+
+- `arvex config NAME` opens interactive settings for an installed agent in a terminal. `--show` and `--json` display settings without prompting. Use `--model`, `--max-steps`, `--instruction-file`, or a tool configuration flag to make a targeted update.
+- `arvex gui` opens Constellation in the current workspace. Pass a directory to open another workspace or a linked local agent folder to open its containing workspace. `arvex gui NAME` opens an installed agent directly. Put an installed name or an explicit definition directory after `run` and `config`. Omitting the target for those commands uses the local agent in the current directory.
+- `max_steps` counts model calls in a turn, including responses that request a tool or return an intermediate draft. The default is 10 and the range is 1–32. Each step can dispatch at most one registered tool.
+- During a run, the GUI offers an active step limit. In an interactive terminal, use `arvex run NAME --live --workspace DIR`, then `:status`, `:steps 20`, or `:steps 20 save`. Use `:approve yes` or `:approve no` for a pending action. Changes take effect before the next model step, after any current tool call finishes. If the limit is reached, the trace records `step_limit`. Save updates the manifest for future runs. Temporary edits leave the manifest alone.
+- Model, instructions, tool registrations, and approval policies are read at the beginning of each run. Tool calls use that snapshot.
+- Arvex condenses older context when a turn approaches its configured limit. Send `/compact` in Chat or pass it to `arvex run` to archive recent conversation turns and keep a short recap. The transcript stays available. If the required instructions and current request are too large on their own, shorten them or increase the configured budget.
+- For long-running projects, give the agent memory recall and a workspace checkpoint that records decisions, verification, blockers, and the next action. [Long-running agent setup](docs/platform-readiness.md#build-an-agent-for-long-running-projects)
+- Optional local `knowledge/` documents travel with the installed agent. The existing bounded retrieval indexes supported text resources locally. Set `persistent_memory` to `false` in `agent.json` for a fresh conversation on each run. Demo and live conversation memory are stored separately. Execution traces go to the private registry.
+
+## Verification
+
+Run the release acceptance tests from the checkout:
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+The tests send natural-language prompts through a deterministic model adapter and execute the real example function against temporary directories. They cover mixed files, empty and missing folders, denied and unavailable actions, malformed calls, and increasing a live run from 10 to 20 steps with the next run still limited to 10. The demo and those fixtures exercise local runtime behavior. A live model run requires separate verification with valid credentials.
+
+## Scope and compatibility
+
+The workspace organizes agent definitions and projects. Each run executes one agent. The terminal and browser share OpenAI API-key configuration. Constellation reads existing workspace layouts and includes schema 2 placements from `arvex.json`.
+
+The new definitions use `schema_version: 2`. For a previous agent, create a new directory and copy its instructions, compatible knowledge documents, and any Python tools after registering them in the new format. Existing registries, databases, and project directories are left intact. The committed previous platform is available at the local annotated `before-simplification` tag and at commit `67537ee8888cbea2bb5e0ac4f6aa5f228c39671d`, the 0.12.0 baseline.
+
+```sh
+git show 67537ee8888cbea2bb5e0ac4f6aa5f228c39671d:README.md
+```

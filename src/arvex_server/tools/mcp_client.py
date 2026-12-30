@@ -124,6 +124,7 @@ class ToolConnections:
         if self.cancelled:
             raise ArvexError("The agent session was cancelled.")
         self.agent.check_identity()
+        self.plugins.check_directory()
         if self.turn_check is not None:
             self.turn_check()
 
@@ -141,7 +142,7 @@ class ToolConnections:
                     continue
                 if sandboxed and not internet:
                     raise ArvexError("Sandbox sessions only allow HTTP internet MCP services with execution: server; host stdio tools are forbidden.")
-                client = self.clients.setdefault(name, MCPConnection(name, config, self.agent.project))
+                client = self.clients.setdefault(name, MCPConnection(name, config, self.plugins.tools.directory))
                 client.start()
         except BaseException:
             self.close()

@@ -71,11 +71,39 @@ class ApprovalStore:
                 WHERE resumable=1 AND status IN ('pending', 'approved') AND expires > ? ORDER BY rowid DESC LIMIT 40""",
                 (time.time(),))]
 
+    def offer_workflow(self, run_id, prompt):
+        identifier = uuid4().hex
+        with self.connect() as db:
+            db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,?)",
+                       (identifier, run_id, prompt, "Workflow approval", run_id, 2, "pending", time.time() + 1800))
+        return identifier
+
+    def workflow_pending(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute("""SELECT id, message_id AS run_id, prompt, status FROM approvals
+                WHERE resumable=2 AND status IN ('pending', 'approved', 'denied') AND expires > ?
+                ORDER BY rowid DESC LIMIT 40""", (time.time(),))]
+
+    def cancel_workflow(self, run_id):
+        with self.connect() as db:
+            db.execute("UPDATE approvals SET status='cancelled' WHERE message_id=? AND resumable=2 AND status IN ('pending', 'approved', 'denied')",
+                       (run_id,))
+
+    def consume_workflow(self, identifier, run_id):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT status FROM approvals WHERE id=? AND message_id=? AND resumable=2 AND expires>?""",
+                             (identifier, run_id, time.time())).fetchone()
+            if row is None or row["status"] not in ("approved", "denied"):
+                raise ArvexError("Decide the pending approval before resuming the workflow.")
+            db.execute("UPDATE approvals SET status='used' WHERE id=?", (identifier,))
+            return row["status"] == "approved"
+
     def decide(self, identifier, allow, *, live=False):
         with self.connect() as db:
             status = "used" if allow and live else "approved" if allow else "denied"
             changed = db.execute("""UPDATE approvals SET status=? WHERE id=? AND status='pending'
-                AND (resumable=1 OR ?=1) AND expires>?""", (status, identifier, live, time.time())).rowcount
+                AND (resumable IN (1, 2) OR ?=1) AND expires>?""", (status, identifier, live, time.time())).rowcount
             if not changed:
                 raise ArvexError("This approval is no longer pending or can only be decided in its live chat.")
 

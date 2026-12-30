@@ -54,9 +54,13 @@ def configuration(agent):
 
 def update_configuration(agent, **changes):
     """Validate settings together, save atomically, and return a freshly loaded agent."""
-    allowed = {"name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "skills", "active_channel", "disabled_channels", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"}
+    allowed = {"public_properties", "name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "skills", "active_channel", "disabled_channels", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"}
     if changes.keys() - allowed:
         raise ArvexError("Unknown agent setting: " + ", ".join(sorted(changes.keys() - allowed)))
+    if "public_properties" in changes:
+        from .project_agents import validate_public_properties
+
+        validate_public_properties(changes["public_properties"])
     name = changes.pop("name", agent.name)
     validate_name(name)
     renaming = name != agent.name

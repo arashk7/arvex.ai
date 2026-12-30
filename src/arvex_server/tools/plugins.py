@@ -32,8 +32,9 @@ class PluginServices:
     def __init__(self, agent, confirm=None, *, check=None):
         self.agent, self.confirm = agent, confirm
         self.check = check
-        self.tools = LocalTools(agent.project, protected_directory=agent.config_dir, confirm=confirm,
-                                scratch=None if agent.instance else agent.path / ".cache", sandbox_client=False,
+        directory = agent.work_directory
+        self.tools = LocalTools(directory, protected_directory=agent.config_dir, confirm=confirm,
+                                scratch=None if agent.instance or directory != agent.project else agent.path / ".cache", sandbox_client=False,
                                 sandbox_policy_directory=agent.sandbox_policy_directory)
 
     def execute(self, operation, path, content, *, scope=None, check=None):
@@ -42,6 +43,7 @@ class PluginServices:
 
     def _execute(self, operation, path, content, *, scope=None, check=None):
         self.agent.check_identity()
+        self.check_directory()
         data = workflow_settings(self.agent)
         name = "terminal" if operation == "execute" else "filesystem"
         if name not in connected_tools(data):
@@ -52,6 +54,7 @@ class PluginServices:
         policy = self.tools.sandbox_policy()
         def revalidate():
             self.agent.check_identity()
+            self.check_directory()
             if self.check is not None:
                 self.check()
             if check is not None:
@@ -60,6 +63,10 @@ class PluginServices:
                     or self.tools.sandbox_policy() != policy):
                 raise ArvexError("Tool permissions changed while the operation was pending. Request it again under the current permissions.")
         return self.tools.execute(operation, path, content, scope=scope, internet_access=internet_access(data), check=revalidate)
+
+    def check_directory(self):
+        if self.agent.work_directory != self.tools.directory:
+            raise ArvexError("The project working directory changed. Start a new run before using tools.")
 
     def close(self):
         self.tools.close()

@@ -6,13 +6,14 @@ const imageFormats = new Set(imageTypes.values());
 const isImage = (item) => imageFormats.has(item.media_type);
 const dataUrl = (item) => `data:${item.media_type};base64,${item.data}`;
 
-export async function readAttachments(files, existing) {
+export async function readAttachments(files, existing, { textOnly = false } = {}) {
   const selected = Array.from(files, (file) => ({
     file,
     media_type: imageFormats.has(file.type) ? file.type
       : imageTypes.get(file.name.split(".").at(-1).toLowerCase()) || "text/plain",
   }));
   const all = [...existing, ...selected.map(({ file, media_type }) => ({ size: file.size, media_type }))];
+  if (textOnly && all.some(isImage)) throw new Error("This agent accepts UTF-8 text attachments.");
   if (all.length > 3) throw new Error("Attach up to three files.");
   if (all.some((item) => item.size > 4 * 1024 * 1024) || all.reduce((size, item) => size + item.size, 0) > 6 * 1024 * 1024) {
     throw new Error("Images can be up to 4 MiB each and 6 MiB combined.");

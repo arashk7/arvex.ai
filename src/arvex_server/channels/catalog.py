@@ -1,7 +1,6 @@
 """Project communication channels and per-agent availability."""
 
-from filelock import FileLock
-
+from ..project_directory import canvas_document, canvas_lock, canvas_manifest
 from ..settings import ArvexError, read_json, write_json
 
 
@@ -23,9 +22,9 @@ def _catalog_path(project, *, create=False):
 
 
 def project_channels(project):
-    path = _catalog_path(project)
+    document = canvas_document(canvas_manifest(project))
     try:
-        catalog = read_json(path)
+        catalog = document["channels"] if "channels" in document else read_json(_catalog_path(project))
     except FileNotFoundError:
         from ..agent import agent_names, load_agent
         from .telegram import _config, is_paired
@@ -40,8 +39,8 @@ def project_channels(project):
             if isinstance(settings, dict) and is_paired(settings.get("telegram")):
                 catalog["telegram"] = CHANNELS["telegram"]
                 break
-    if any(key not in CHANNELS or not isinstance(title, str) or not title.strip()
-           for key, title in catalog.items()):
+    if not isinstance(catalog, dict) or any(key not in CHANNELS or not isinstance(title, str) or not title.strip()
+                                           for key, title in catalog.items()):
         raise ArvexError("The project channel catalog is invalid.")
     return catalog
 
@@ -57,8 +56,8 @@ def change_channel(project, key, *, operation, name=None):
         name = CHANNELS[key] if name is None else name.strip()
         if not name or not name.isprintable() or len(name) > 80:
             raise ArvexError("Enter a channel name of 1–80 printable characters.")
-    path = _catalog_path(project, create=True)
-    with FileLock(path.parent / ".channels.lock", mode=0o600):
+    path = canvas_manifest(project)
+    with canvas_lock(path):
         catalog = project_channels(project)
         if operation == "add" and key in catalog:
             raise ArvexError("This channel is already in the project.")
@@ -68,7 +67,7 @@ def change_channel(project, key, *, operation, name=None):
             del catalog[key]
         else:
             catalog[key] = catalog.get(key, name) if operation == "ensure" else name
-        write_json(path, catalog)
+        write_json(path, {**canvas_document(path), "channels": catalog})
     return catalog
 
 

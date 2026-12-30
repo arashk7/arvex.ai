@@ -1,12 +1,14 @@
 """Model adapters for the bounded turn loop."""
 
 import json
+import re
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .settings import ArvexError
 from .execution import usage_counts
+from .model_context import ContextLimitError
 from .structured import FILE_STEP_SCHEMA, STEP_SCHEMA, parse_json, validate_step
 
 
@@ -21,6 +23,7 @@ class OpenAIProvider:
         self.provider = "chatgpt" if chatgpt else "openai"
         self._token = token
         self._chatgpt = chatgpt
+        self.request_timeout = 45
 
     def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         self.last_usage = {}
@@ -50,16 +53,32 @@ class OpenAIProvider:
             request = Request("https://api.openai.com/v1/responses", data=json.dumps(payload).encode(),
                               headers={"Content-Type": "application/json",
                                        "Authorization": "Bearer " + self._token}, method="POST")
-            with build_opener(NoRedirect).open(request, timeout=45) as response:
+            with build_opener(NoRedirect).open(request, timeout=self.request_timeout) as response:
                 data = _completed_stream(response, schema) if self._chatgpt else _json_response(response)
         except HTTPError as error:
-            error.close()
+            details = []
+            try:
+                if error.code == 400:
+                    body = json.loads(error.read(8192))
+                    info = body.get("error") if isinstance(body, dict) else None
+                    if isinstance(info, dict):
+                        for field in ("code", "param"):
+                            value = info.get(field)
+                            if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_.\[\]-]{1,80}", value) and value not in self._token:
+                                details.append(f"{field}={value}")
+            except (OSError, ValueError):
+                pass
+            finally:
+                error.close()
             if self._chatgpt and error.code == 401:
                 raise ArvexError("OpenAI rejected the ChatGPT connection (HTTP 401). "
                                  "Reconnect your selected account with arvex setup --openai.") from None
             if self._chatgpt and error.code == 429:
                 raise ArvexError("ChatGPT plan usage is limited (HTTP 429). Check ChatGPT Settings → Usage.") from None
-            raise ArvexError(f"OpenAI request failed (HTTP {error.code}).") from None
+            if "code=context_length_exceeded" in details:
+                raise ContextLimitError("The model rejected the request because its context window was exceeded.") from None
+            suffix = " " + ", ".join(details) + "." if details else ""
+            raise ArvexError(f"OpenAI request failed (HTTP {error.code}).{suffix}") from None
         except (URLError, OSError, ValueError):
             raise ArvexError("Could not complete the OpenAI request.") from None
         try:
@@ -162,10 +181,11 @@ class DemoProvider:
     def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         latest = messages[-1]["content"]
         supported = schema["properties"]["status"]["enum"]
-        if isinstance(latest, str) and latest.startswith("/tool ") and "plugin_tool" in supported:
+        action = next((name for name in ("tool", "plugin_tool") if name in supported), None)
+        if isinstance(latest, str) and latest.startswith("/tool ") and action:
             _, _, command = latest.partition(" ")
             tool, _, arguments = command.partition(" ")
-            return {"status": "plugin_tool", "path": tool, "content": arguments or "{}", "text": ""}
+            return {"status": action, "path": tool, "content": arguments or "{}", "text": ""}
         if isinstance(latest, str) and latest.startswith("Tool result (quoted JSON):"):
             return {"status": "final", "text": "Offline demo: " + latest.split("\n", 1)[-1]}
         if draft is None:

@@ -17,7 +17,7 @@ export function useData(api, path, revision = 0) {
 
 const channelPath = "/v1/project/channels";
 const skillPath = "/v1/project/skills";
-const blankMarkdown = "---\nname:\ndescription:\n---\n\n# Instructions\n";
+const blankMarkdown = "---\nname:\ndescription:\n---\n\n# Instructions\n\n## When to use this skill\nDescribe the requests that should trigger it.\n\n## Steps\n1. Describe the first action.\n\n## Checks\nDescribe how to verify the result and when to ask for review.\n";
 
 export function ProjectChannels({ api, onChange }) {
   const catalog = useData(api, channelPath);

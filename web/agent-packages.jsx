@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { Check, Package, Play, ShieldCheck } from "lucide-react";
 import { useData } from "./project-settings";
 import { useLiveData } from "./workflow";
+import { PluginDrafts } from "./plugin-drafts";
 
 export function AgentPlugins({ name, api, onChange }) {
   const path = `/v1/agents/${encodeURIComponent(name)}/plugins`;
@@ -40,7 +41,7 @@ export function AgentPlugins({ name, api, onChange }) {
     <div className="editor-title"><h2>Plugins</h2><p>Choose installed plugins and settings for {name}.</p></div>
     {loaded.loading && <p role="status">Loading installed plugins…</p>}
     {loaded.error && <p className="error" role="alert">{loaded.error}</p>}
-    {loaded.data && !installed.length && <p className="field-note">Install a plugin with <code>arvex install</code> from its directory.</p>}
+    {loaded.data && !installed.length && <p className="field-note">Install a plugin from a draft or use <code>arvex plugin install</code> from its directory.</p>}
     <div className="project-catalog">{installed.map((item) => <button key={item.name} type="button" className={`project-catalog-row plugin-row ${selected === item.name ? "is-selected" : ""}`} aria-pressed={selected === item.name} onClick={() => select(item)}>
       <Package size={16} /><div><strong>{item.name}</strong><small>{item.capabilities.join(" · ")}</small></div>
       {active[item.name] ? <><Check size={14} /><small>Enabled {active[item.name].version}</small></> : <small>Available</small>}
@@ -53,6 +54,9 @@ export function AgentPlugins({ name, api, onChange }) {
         {active[selected] && <button className="quiet-button" type="button" disabled={busy} onClick={() => save(false)}>Disable plugin</button>}
       </div>
     </form>}
+    <details><summary>Author a Python plugin</summary>
+      <PluginDrafts name={name} api={api} onInstalled={() => setRevision(value => value + 1)} />
+    </details>
     {error && <p role="alert" className="error">{error}</p>}
     {notice && <p role="status">{notice}</p>}
   </div></section>;

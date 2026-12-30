@@ -125,7 +125,7 @@ def main(argv=None):
     gui = commands.add_parser("gui", help="Open the project workbench in a browser")
     gui.add_argument("target", nargs="?", help="Installed agent name or path to a project or agent directory")
     gui.add_argument("--demo", action="store_true", help="Use the offline demo model in the local workbench")
-    add_service_options(gui, 9000, inherit=True)
+    gui.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Local port (default: a free port)")
     gui.add_argument("--no-browser", action="store_true", help="Print the address without opening the browser")
     register_commands(commands)
     sandbox = register_sandbox_commands(commands)
@@ -141,8 +141,8 @@ def main(argv=None):
             launch_parser.error("--host requires --server.")
         if args.command is None and args.port is not None and not args.serve_api:
             parser.error("--port requires --server in terminal mode.")
-        if args.command == "gui" and args.demo and args.serve_api:
-            gui.error("--demo uses the local workbench only.")
+        if args.command == "gui" and args.serve_api:
+            gui.error("The canvas is local. Start the project API separately with --server.")
     elif args.serve_api or args.host is not None or args.port is not None:
         parser.error("--server, --host, and --port are for terminal chat or gui.")
 
@@ -201,11 +201,18 @@ def main(argv=None):
             else:
                 local_chat(agent, args)
         elif args.command == "gui":
-            from .server import serve_gui
+            from arvex.cli import main as canvas_main
 
-            serve_gui(host=args.host, port=args.port, demo=args.demo,
-                      open_browser=not args.no_browser, network=args.serve_api,
-                      **({"project": platform_cli.workbench_target(args.target)} if args.target else {}))
+            command = ["gui"]
+            if args.target:
+                command.append(args.target)
+            if args.port is not None:
+                command.extend(("--port", str(args.port)))
+            if args.demo:
+                command.append("--demo")
+            if args.no_browser:
+                command.append("--no-browser")
+            return canvas_main(command)
     except (ArvexError, OSError, sqlite3.Error, UnicodeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 import errno
 import hmac
+from http import HTTPStatus
 import json
 import logging
 import os
@@ -21,9 +22,7 @@ from threading import Condition, Event, Lock, Thread
 import time
 from typing import Annotated, Any, Literal
 from urllib.error import URLError
-from urllib.parse import quote
 from urllib.request import ProxyHandler, Request, build_opener
-import webbrowser
 
 from filelock import FileLock, Timeout
 from anyio import to_thread
@@ -40,11 +39,12 @@ from arvex_clt import Client
 from arvex_clt.tools.file_manager import FILE_TOOLS, LEGACY_FILE_OPERATIONS, WRITE_OPERATIONS
 from arvex_clt.tools.permissions import validate_approval_mode
 from arvex_clt.tools.project_files import ProjectFiles
+from arvex.workspace_commands import execute as execute_workspace
 
-from .agent import agent_names, agents_directory, create_agent, is_agent_directory, load_agent, project_directory, validate_name
+from .agent import agent_names, create_agent, is_agent_directory, load_agent, project_directory, validate_name
 from .attachments import ATTACHMENT_LIMIT, AttachmentInput, decode_attachments
-from .channels.catalog import CHANNELS, agent_disabled_channels, change_channel, channel_options, project_channels, require_channel
-from .configuration import configuration, update_configuration
+from .channels.catalog import CHANNELS, agent_disabled_channels, channel_options, project_channels, require_channel
+from .configuration import configuration
 from .project_config import (available_models, project_configuration, provider_root, update_project_configuration,
                              sandbox_configuration, update_sandbox_configuration)
 from .connections import ConnectionManager
@@ -55,7 +55,8 @@ from .remote import RemoteTurn, TurnConflict
 from .workflow import MAX_SUBAGENTS, WorkflowStore, project_subagents
 from .execution import execution_report, project_token_usage, recent_runs
 from .agent_graph import AgentGraph, CAPABILITIES, catalog as graph_catalog, graph_checks, read_graph, save_graph, workflow_settings
-from .registry import Registry, scaffold_agent, set_plugin
+from .project_directory import canvas_lock, definition_positions, project_marker, project_settings, workspace_project_nodes
+from .registry import API_VERSION, Registry, set_plugin
 from .channels.telegram_workbench import TelegramWorkbench
 from .delegation import WorkSession, cancel_project_subagents, cancel_subagent, delete_subagent, message_subagent
 from .workbench import ClientConnections, reported_client_directory
@@ -130,6 +131,7 @@ class AgentRuntime:
         settings = {**workflow_settings(agent), "instructions": agent.instructions, "connection_path": str(agent.config_dir)}
         if agent.instance:
             settings["project_instance"] = {key: agent.instance.get(key) for key in ("model", "arguments", "disabled_channels")}
+        settings["work_directory"] = str(agent.work_directory)
         settings.pop("graph_checks", None)
         if settings != self.settings:
             self.context.close()
@@ -161,7 +163,7 @@ class AgentRuntime:
             self.history_revision = revision
 
     def message(self, message, message_id, attachments=(), *, channel="chat", stop=None, confirm_tool_access=None,
-                on_event=None):
+                on_event=None, on_tool_result=None):
         def turn():
             if self.closed:
                 raise TurnConflict("The agent session has closed.")
@@ -180,6 +182,7 @@ class AgentRuntime:
                 return self.chat(message, message_id=message_id,
                                  **({"stop": local_stop} if self.interactive else {}),
                                  **({"on_event": on_event} if on_event else {}),
+                                 **({"on_tool_result": on_tool_result} if on_tool_result else {}),
                                  **({"attachments": attachments} if attachments else {}))
             finally:
                 with self.approval_condition:
@@ -426,6 +429,7 @@ class ToolApproval(BaseModel):
 
 
 class AgentUpdate(BaseModel):
+    public_properties: list[str] | None = Field(default=None, max_length=3)
     model_config = ConfigDict(strict=True, extra="forbid")
 
     name: str | None = None
@@ -603,14 +607,23 @@ class ProjectPosition(BaseModel):
     y: float = Field(ge=-20000, le=20000)
 
 
+class ProjectDetails(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    name: str = Field(min_length=1, max_length=80)
+    description: str = Field(max_length=4000)
+    requirements: str = Field(max_length=16000)
+    structure: str = Field(max_length=16000)
+
+
 class ProjectPlacement(ProjectPosition):
     source: str = Field(min_length=1, max_length=100)
 
 
 class ProjectProperties(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
-    model: str = Field(max_length=200)
-    arguments: dict[str, Any]
+    model: str | None = Field(default=None, max_length=200)
+    model_tier: str | None = Field(default=None, max_length=16)
+    arguments: dict[str, Any] | None = None
     disabled_channels: list[str] | None = Field(default=None, max_length=4)
 
 
@@ -618,9 +631,15 @@ def _telegram_client_token(admin_token):
     return hmac.digest(admin_token.encode(), b"arvex-telegram-client", "sha256").hex()
 
 
-def create_app(project, token, instance, *, demo=False, on_shutdown=None, client_token=None, gui=False):
+def create_app(project, token, instance, *, demo=False, on_shutdown=None, client_token=None, gui=False,
+               project_view=False, terminal=None, gui_frame_origin=None):
     """Build the project's FastAPI application; lifespan owns agent/MCP sessions."""
     project = project_directory(project).resolve()
+    if gui and terminal is None:
+        from arvex.transcript import TerminalLog
+
+        terminal = TerminalLog(secrets=(token, client_token))
+        terminal.write("Workbench ready.")
     runtime = ProjectRuntime(project, demo, interactive=gui)
     connections = ConnectionManager(project)
     telegram = TelegramWorkbench(runtime)
@@ -665,22 +684,87 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     app.state.runtime = runtime
     app.state.connections = connections
 
+    def terminal_progress(agent, event):
+        prefix = f"{project.name}/{agent.name}"
+        if event.get("stage") == "context_compacted":
+            terminal.write(f"{prefix} · Context compacted.")
+            return
+        action = event.get("operation", "model call")
+        terminal.write(f"{prefix} · Step {event['step']} · {action}")
+
+    def terminal_tool_result(agent, operation, target, content, result):
+        prefix = f"{project.name}/{agent.name}"
+        if "error" in result:
+            terminal.write(f"{prefix} · {operation} {target}: {result['error']}", kind="error")
+        elif operation == "execute":
+            output = result["result"]
+            terminal.write(content, kind="command")
+            status = "Timed out" if output.get("timed_out") else f"Exit {output['exit_code']}"
+            suffix = "\n[Output truncated]" if output.get("truncated") else ""
+            terminal.write(f"{prefix} · {target} · {status}\n{output['output']}{suffix}",
+                           kind="error" if output["exit_code"] else "output")
+        else:
+            terminal.write(f"{prefix} · {operation} {target} · Completed")
+
+    def terminal_tools(agent):
+        if terminal is not None:
+            return lambda *args: terminal_tool_result(agent, *args)
+        return None
+
+    def workspace_action(request: APIRequest):
+        def execute(action, *, run=None, **arguments):
+            request.state.workspace_command = True
+            return execute_workspace(project, action, arguments, terminal=terminal, run=run)
+        return execute
+
     @app.middleware("http")
     async def guard_requests(request: APIRequest, call_next):
         # Schema and documentation contain no project data; the API requires a token.
         path = request.url.path
+        if gui and path == "/" and request.method == "GET":
+            from fastapi.responses import HTMLResponse
+
+            nonce = secrets.token_urlsafe(24)
+            page = (_GUI_ASSETS / "index.html").read_text(encoding="utf-8").replace("__ARVEX_STYLE_NONCE__", nonce)
+            frame_origin = gui_frame_origin() if gui_frame_origin else None
+            frame_policy = f"; frame-src 'self' {frame_origin}" if frame_origin else ""
+            headers = {"Content-Security-Policy": f"default-src 'self'; style-src 'self' 'nonce-{nonce}'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'{frame_policy}",
+                       "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"}
+            return HTMLResponse(page, headers=headers)
         is_gui_asset = gui and (path == "/" or path.startswith("/assets/"))
         is_public_doc = show_api_docs and path in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json")
         if not is_gui_asset and not is_public_doc:
             if error := authorization_error(request.headers.get("Authorization"), request.url.path):
                 return JSONResponse({"error": error[1]}, status_code=error[0],
                                     headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"})
+        method = request.method
+        recorded = terminal is not None and path.startswith("/v1/") and (
+            method in {"POST", "PUT", "PATCH", "DELETE"}
+            or method == "GET" and (
+                path in {"/v1/workbench/file", "/v1/workbench/files", "/v1/workbench/project/details"}
+                or re.fullmatch(r"/v1/agents/[^/]+/(?:studio(?:/.*)?|properties)", path)
+            )
+        )
+        def finish_operation(response):
+            if recorded and not getattr(request.state, "workspace_command", False):
+                scope = ("--project", project.name) if project_view else ()
+                terminal.command("workbench", method, path, *scope, internal=True)
+                status = response.status_code
+                label = HTTPStatus(status).phrase
+                detail = getattr(request.state, "terminal_error", "")
+                terminal.write(f"{method} {path} · {status} {label}" + (f" · {detail}" if detail else ""),
+                               kind="error" if status >= 400 else "output")
+            return response
+        if method in {"POST", "PUT"} and re.fullmatch(r"/v1/agents/[^/]+/(?:workflow|loop|studio/plugin-drafts)(?:/.*)?", path):
+            length = request.headers.get("content-length", "")
+            if request.headers.get("transfer-encoding") or not length.isascii() or not length.isdecimal() or len(length) > 7 or int(length) > 1_000_000:
+                return finish_operation(JSONResponse({"error": "Workflow requests are limited to 1 MB."}, status_code=400))
         if (request.method == "PATCH" and path == "/v1/sandbox") or (
             request.method == "POST" and (path in ("/v1/connections", "/v1/client/presence/files", "/v1/project/channels", "/v1/project/skills") or path.startswith("/v1/connections/") and path.endswith("/input"))
         ) or (
             request.method == "PATCH" and (path.endswith("/config") or path.startswith("/v1/project/channels/"))
         ) or (
-            request.method == "PUT" and ("/skills/" in path or path.endswith(("/graph", "/graph/checks")))
+            request.method == "PUT" and ("/skills/" in path or path.endswith(("/graph", "/graph/checks", "/placement", "/project/details")))
         ) or (
             request.method == "POST" and path.rstrip("/").endswith(("/chat", "/results", "/agents", "/subagents", "/messages", "/review",
                                                                   "/graph/evaluate", "/telegram/pair"))
@@ -701,7 +785,8 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                 if not 0 < size <= limit:
                     error = f"JSON request bodies must contain 1–{limit:,} bytes."
             if error:
-                return JSONResponse({"error": error}, status_code=400, headers={"Cache-Control": "no-store"})
+                request.state.terminal_error = error
+                return finish_operation(JSONResponse({"error": error}, status_code=400, headers={"Cache-Control": "no-store"}))
         is_client = client_token is not None and path.startswith("/v1/client/")
         if is_client:
             identity = request.headers.get("X-Arvex-Client", "")
@@ -712,7 +797,12 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
                 directory = reported_client_directory(request.headers.get("X-Arvex-Client-Directory")) if identified else None
                 can_browse = identified and request.headers.get("X-Arvex-Client-Browse") == "1"
                 request.state.client_connection = clients.touch(request.state.client_key, directory, can_browse)
-        response = await call_next(request)
+        try:
+            response = finish_operation(await call_next(request))
+        except Exception:
+            if recorded:
+                terminal.write(f"{method} {path} · 500 Internal Server Error", kind="error")
+            raise
         response.headers["Cache-Control"] = "no-store"
         if is_client:
             response.headers["X-Arvex-Client-Presence"] = "1"
@@ -727,6 +817,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
 
     @app.exception_handler(ArvexError)
     async def agent_error(request, error):
+        request.state.terminal_error = str(error)
         return JSONResponse({"error": str(error)}, status_code=400)
 
     @app.exception_handler(TurnConflict)
@@ -760,6 +851,15 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
             raise HTTPException(404, f"No agent named {name} exists in this project.")
         return load_agent(name, project)
 
+    from .plugin_authoring import router as plugin_authoring_router
+
+    app.include_router(plugin_authoring_router(selected_agent))
+    from .workflow_api import loop_router, profiler_router, router as workflow_router
+
+    app.include_router(workflow_router(selected_agent, terminal=terminal))
+    app.include_router(loop_router(selected_agent, terminal=terminal))
+    app.include_router(profiler_router(selected_agent))
+
     @app.get("/health", response_model=HealthResponse)
     def health():
         return {"status": "ok", "instance": instance, "project": str(project), "demo": demo}
@@ -773,54 +873,100 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         tasks.add_task(on_shutdown)
         return {"status": "stopping"}
 
+    @app.get("/v1/workbench/project")
+    def canvas_project():
+        return {"project": project_settings(project),
+                "projects": [] if project_view else workspace_project_nodes(project)}
+
+    @app.get("/v1/workbench/project/details")
+    def get_project_details(command=Depends(workspace_action)):
+        return command("project-details")
+
+    @app.put("/v1/workbench/project/details")
+    def edit_project_details(body: ProjectDetails, command=Depends(workspace_action)):
+        return command("project-details", settings=body.model_dump())
+
+    if terminal is not None:
+        @app.get("/v1/workbench/terminal", include_in_schema=False)
+        def workbench_terminal(after: Annotated[int, Query(ge=0)] = 0):
+            return terminal.snapshot(after)
+
+    @app.post("/v1/workbench/project", status_code=201)
+    def create_canvas_project(body: AgentCreate, command=Depends(workspace_action)):
+        if project_view:
+            raise ArvexError("Create projects from the workspace canvas.")
+        return command("create-project", name=body.name)
+
+    @app.put("/v1/workbench/project/placement")
+    def move_canvas_project(body: ProjectPosition, command=Depends(workspace_action)):
+        return command("move-project", **body.model_dump())
+
+    @app.put("/v1/workbench/project/{identifier}/placement")
+    def move_workspace_project(identifier: str, body: ProjectPosition, command=Depends(workspace_action)):
+        if project_view:
+            raise ArvexError("Move this project from the workspace canvas.")
+        return command("move-project", identifier=identifier, **body.model_dump())
+
+    @app.delete("/v1/workbench/project/{identifier}")
+    def delete_workspace_project(identifier: str, command=Depends(workspace_action)):
+        if project_view:
+            raise ArvexError("Remove projects from the workspace canvas.")
+        return command("delete-project", identifier=identifier)
+
+    @app.delete("/v1/workbench/project")
+    def delete_canvas_project():
+        if project_view:
+            raise ArvexError("Remove projects from the workspace canvas.")
+        path = project_marker(project)
+        if path.exists():
+            with canvas_lock(path):
+                path.unlink(missing_ok=True)
+        return {"project": None}
+
+    @app.delete("/v1/workbench/agents/{name}")
+    def delete_canvas_agent(name: str, command=Depends(workspace_action)):
+        if name not in agent_names(project):
+            raise HTTPException(404, "This agent is no longer on the canvas.")
+        try:
+            return command("delete-agent", name=name)
+        except Timeout:
+            raise TurnConflict("Finish the agent's active chat or stop its Telegram session before deleting it.") from None
+
     @app.get("/v1/agents", response_model=AgentsResponse)
     def list_agents():
         return {"agents": agent_names(project)}
 
     @app.get("/v1/workbench/mode")
     def workbench_mode():
-        if is_agent_directory(project) and "schema_version" in read_json(project / "agent.json"):
+        if is_agent_directory(project):
             manifest = read_json(project / "agent.json")
-            return {"mode": "studio", "agent": manifest.get("name", project.name)}
+            if manifest.get("schema_version") == API_VERSION:
+                return {"mode": "studio", "agent": manifest.get("name", project.name)}
         return {"mode": "project"}
 
     @app.get("/v1/workbench/agent-library")
-    def agent_library():
-        from .project_agents import library
-
-        return library()
+    def agent_library(command=Depends(workspace_action)):
+        return command("agent-library")
 
     @app.post("/v1/workbench/agent-library/folders")
-    def add_agent_folder(body: AgentFolder):
-        from .project_agents import add_folder
-
-        return add_folder(body.path)
+    def add_agent_folder(body: AgentFolder, command=Depends(workspace_action)):
+        return command("add-agent-directory", path=body.path)
 
     @app.post("/v1/workbench/placements", status_code=201)
-    def deploy_agent(body: ProjectPlacement):
-        from .project_agents import add_instance
-
-        if is_agent_directory(project):
-            raise ArvexError("Open a project directory to deploy agent instances.")
-        return add_instance(project, body.source, body.x, body.y)
+    def deploy_agent(body: ProjectPlacement, command=Depends(workspace_action)):
+        return command("deploy-agent", **body.model_dump())
 
     @app.put("/v1/agents/{name}/placement")
-    def move_agent(body: ProjectPosition, agent=Depends(selected_agent)):
-        from .project_agents import move_instance
-
-        return move_instance(agent, **body.model_dump())
+    def move_agent(body: ProjectPosition, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("move-agent", name=agent.name, **body.model_dump())
 
     @app.get("/v1/agents/{name}/properties")
-    def project_properties(agent=Depends(selected_agent)):
-        from .project_agents import properties
-
-        return properties(agent)
+    def project_properties(agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-properties", name=agent.name)
 
     @app.put("/v1/agents/{name}/properties")
-    def edit_project_properties(body: ProjectProperties, agent=Depends(selected_agent)):
-        from .project_agents import save_properties
-
-        return save_properties(agent, **body.model_dump())
+    def edit_project_properties(body: ProjectProperties, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-properties", name=agent.name, settings=body.model_dump())
 
     @app.get("/v1/agents/{name}/studio")
     def agent_studio(agent=Depends(selected_agent)):
@@ -835,33 +981,20 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return studio_source(agent, identifier)
 
     @app.put("/v1/agents/{name}/studio/components/{identifier}")
-    def save_component(identifier: str, body: StudioComponentUpdate, agent=Depends(selected_agent)):
-        from .studio import update_component
-
-        return update_component(agent, identifier, **body.model_dump())
+    def save_component(identifier: str, body: StudioComponentUpdate, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-studio", name=agent.name, section="component", identifier=identifier, settings=body.model_dump())
 
     @app.put("/v1/agents/{name}/studio/arguments")
-    def publish_arguments(body: StudioArguments, agent=Depends(selected_agent)):
-        from .studio import studio_state, validate_arguments
-
-        if not agent.packaged:
-            raise ArvexError("Public arguments require a portable agent.")
-        with agent.definition_lock():
-            path = agent.path / "agent.json"
-            write_json(path, {**read_json(path), "arguments": validate_arguments(body.arguments)})
-        return studio_state(agent)
+    def publish_arguments(body: StudioArguments, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-studio", name=agent.name, section="arguments", settings=body.model_dump())
 
     @app.put("/v1/agents/{name}/studio/runtime")
-    def update_studio_runtime(body: StudioRuntimeUpdate, agent=Depends(selected_agent)):
-        from .studio import save_studio_settings
-
-        return save_studio_settings(agent, **body.model_dump())
+    def update_studio_runtime(body: StudioRuntimeUpdate, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-studio", name=agent.name, section="runtime", settings=body.model_dump())
 
     @app.put("/v1/agents/{name}/studio/loop")
-    def update_studio_loop(body: StudioLoopGraph, agent=Depends(selected_agent)):
-        from .studio import save_loop
-
-        return save_loop(agent, body.graph, body.revision)
+    def update_studio_loop(body: StudioLoopGraph, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-studio", name=agent.name, section="loop", settings=body.model_dump())
 
     @app.get("/v1/agents/{name}/studio/knowledge")
     def read_studio_knowledge(document: str | None = None, agent=Depends(selected_agent)):
@@ -870,10 +1003,8 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return studio_knowledge(agent, document)
 
     @app.put("/v1/agents/{name}/studio/knowledge")
-    def write_studio_knowledge(body: StudioKnowledgeDocument, agent=Depends(selected_agent)):
-        from .studio import save_knowledge
-
-        return save_knowledge(agent, body.name, body.text, body.revision)
+    def write_studio_knowledge(body: StudioKnowledgeDocument, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-studio", name=agent.name, section="knowledge", settings=body.model_dump())
 
     @app.get("/v1/agents/{name}/studio/evaluations")
     def get_studio_evaluations(agent=Depends(selected_agent)):
@@ -885,23 +1016,12 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
             return {"cases": []}
 
     @app.put("/v1/agents/{name}/studio/evaluations")
-    def set_studio_evaluations(body: StudioEvaluationCases, agent=Depends(selected_agent)):
-        from .platform_eval import cases_path, validate_cases
-
-        if not agent.packaged:
-            raise ArvexError("Use a portable agent to save evaluation cases.")
-        cases = validate_cases(body.cases, allow_empty=True)
-        with agent.definition_lock():
-            path = cases_path(agent)
-            path.parent.mkdir(mode=0o700, exist_ok=True)
-            write_json(path, {"cases": cases})
-        return {"cases": cases}
+    def set_studio_evaluations(body: StudioEvaluationCases, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-studio", name=agent.name, section="evaluations", settings=body.model_dump())
 
     @app.post("/v1/agents/{name}/studio/evaluations/run")
-    def run_studio_evaluations(agent=Depends(selected_agent)):
-        from .platform_eval import evaluate
-
-        return evaluate(agent, demo=demo)
+    def run_studio_evaluations(agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("evaluate", name=agent.name, demo=demo)
 
     @app.get("/v1/workbench")
     def workbench_state():
@@ -910,6 +1030,7 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         states = []
         catalog = project_channels(project)
         deployments = instances(project)
+        positions = definition_positions(project)
         for name in agent_names(project):
             try:
                 agent = load_agent(name, project)
@@ -925,6 +1046,8 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
             if agent.instance:
                 state["placement"] = {axis: agent.instance[axis] for axis in ("x", "y")}
                 state["instance"] = True
+            elif name in positions:
+                state["placement"] = positions[name]
             disabled = agent_disabled_channels(agent)
             state["channels"] = [channel for channel in catalog if channel not in disabled]
             state["subagents"] = [{key: task[key] for key in ("id", "name", "status", "activity", "tier", "template", "review_status", "history_cleared")} for task in state["subagents"]]
@@ -937,12 +1060,13 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return {"agents": states, "clients": clients.snapshot()}
 
     @app.get("/v1/workbench/files")
-    def workbench_files(path: Annotated[str, Query(max_length=4096)] = ".", after: Annotated[str, Query(max_length=4096)] = ""):
-        return ProjectFiles(project).list_directory(path, after)
+    def workbench_files(path: Annotated[str, Query(max_length=4096)] = ".", after: Annotated[str, Query(max_length=4096)] = "",
+                        command=Depends(workspace_action)):
+        return command("list-files", path=path, after=after)
 
     @app.get("/v1/workbench/file")
-    def workbench_file(path: Annotated[str, Query(min_length=1, max_length=4096)]):
-        return ProjectFiles(project).read_text(path)
+    def workbench_file(path: Annotated[str, Query(min_length=1, max_length=4096)], command=Depends(workspace_action)):
+        return command("read-file", path=path)
 
     @app.get("/v1/workbench/clients/{client_id}/files")
     async def workbench_client_files(client_id: int,
@@ -1063,16 +1187,16 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return {"channels": channel_options(project_channels(project)), "supported": channel_options(CHANNELS)}
 
     @app.post("/v1/project/channels", status_code=201)
-    def add_project_channel(body: ChannelCreate):
-        return {"channels": channel_options(change_channel(project, body.id, operation="add", name=body.name))}
+    def add_project_channel(body: ChannelCreate, command=Depends(workspace_action)):
+        return command("channel", operation="add", key=body.id, name=body.name)
 
     @app.patch("/v1/project/channels/{channel}")
-    def edit_project_channel(channel: str, body: ChannelUpdate):
-        return {"channels": channel_options(change_channel(project, channel, operation="edit", name=body.name))}
+    def edit_project_channel(channel: str, body: ChannelUpdate, command=Depends(workspace_action)):
+        return command("channel", operation="edit", key=channel, name=body.name)
 
     @app.delete("/v1/project/channels/{channel}")
-    def delete_project_channel(channel: str):
-        return {"channels": channel_options(change_channel(project, channel, operation="delete"))}
+    def delete_project_channel(channel: str, command=Depends(workspace_action)):
+        return command("channel", operation="delete", key=channel)
 
     @app.get("/v1/project/skills")
     def list_project_skills():
@@ -1166,20 +1290,9 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return save_skill(agent, skill, body.content)
 
     @app.post("/v1/agents", status_code=201)
-    def new_agent(body: AgentCreate):
+    def new_agent(body: AgentCreate, command=Depends(workspace_action)):
         if gui:
-            validate_name(body.name)
-            if body.name == "skills" or body.name in agent_names(project):
-                raise ArvexError("Choose an unused agent name.")
-            root = agents_directory(project, create=True)
-            destination = root / body.name
-            with FileLock(root / ".lock", mode=0o600):
-                try:
-                    destination.mkdir(mode=0o700)
-                except FileExistsError:
-                    raise ArvexError("An agent directory with this name already exists.") from None
-                scaffold_agent(destination, body.name)
-            return configuration(load_agent(body.name, project))
+            return command("create-agent", name=body.name)
         return configuration(create_agent(body.name, project))
 
     @app.get("/v1/agents/{name}/plugins")
@@ -1217,11 +1330,8 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return configuration(agent)
 
     @app.patch("/v1/agents/{name}/config", response_model=dict[str, Any])
-    def edit_agent(body: AgentUpdate, agent=Depends(selected_agent)):
-        changes = body.model_dump(exclude_unset=True)
-        if any(value is None for value in changes.values()):
-            raise ArvexError("Provide a value for each setting you change.")
-        return configuration(update_configuration(agent, **changes))
+    def edit_agent(body: AgentUpdate, agent=Depends(selected_agent), command=Depends(workspace_action)):
+        return command("agent-config", name=agent.name, settings=body.model_dump(exclude_unset=True))
 
     @app.get("/v1/agents/{name}/history", response_model=HistoryResponse)
     def history(agent=Depends(selected_agent)):
@@ -1239,28 +1349,53 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
         return runtime.runtime(agent).clear_history()
 
     @app.post("/v1/agents/{name}/chat", response_model=ChatResponse)
-    def chat(body: ChatRequest, agent=Depends(selected_agent)):
+    def chat(body: ChatRequest, agent=Depends(selected_agent), command=Depends(workspace_action)):
         require_channel(agent, "workbench")
         message_id = body.message_id or secrets.token_hex(16)
-        answer = runtime.runtime(agent).message(body.message, message_id, decode_attachments(body.attachments))
+        callback = (lambda event: terminal_progress(agent, event)) if terminal is not None else None
+        attachments = decode_attachments(body.attachments)
+
+        def turn():
+            return runtime.runtime(agent).message(body.message, message_id, attachments,
+                                                  on_event=callback, on_tool_result=terminal_tools(agent))
+
+        answer = turn() if attachments else command("chat", name=agent.name, message=body.message,
+                                                     message_id=message_id, demo=demo, run=turn)
         return {"agent": agent.name, "answer": answer, "attachments": agent.output_images(message_id)}
 
     @app.post("/v1/agents/{name}/chat/stream")
-    def stream_chat(body: ChatRequest, agent=Depends(selected_agent)):
+    def stream_chat(body: ChatRequest, request: APIRequest, agent=Depends(selected_agent), command=Depends(workspace_action)):
         require_channel(agent, "workbench")
         attachments = decode_attachments(body.attachments)
         message_id = body.message_id or secrets.token_hex(16)
         events = SimpleQueue()
+        request.state.workspace_command = not attachments
+
+        def on_event(event):
+            events.put(event)
+            if terminal is not None:
+                terminal_progress(agent, event)
+
+        def turn():
+            return runtime.runtime(agent).message(body.message, message_id, attachments, on_event=on_event,
+                                                  on_tool_result=terminal_tools(agent))
 
         def work():
             try:
-                answer = runtime.runtime(agent).message(body.message, message_id, attachments, on_event=events.put)
+                answer = turn() if attachments else command("chat", name=agent.name, message=body.message,
+                                                             message_id=message_id, demo=demo, run=turn)
                 events.put({"type": "final", "agent": agent.name, "answer": answer, "attachments": agent.output_images(message_id)})
+                if terminal is not None and attachments:
+                    terminal.write(f"{project.name}/{agent.name} · Run finished.")
             except ArvexError as error:
                 events.put({"type": "error", "error": str(error)})
+                if terminal is not None and attachments:
+                    terminal.write(f"{project.name}/{agent.name} · {error}", kind="error")
             except Exception:
                 logging.exception("Streaming chat failed")
                 events.put({"type": "error", "error": "The run failed. See the server log."})
+                if terminal is not None:
+                    terminal.write(f"{project.name}/{agent.name} · The run failed. See the server log.", kind="error")
             finally:
                 events.put(None)
 
@@ -1364,12 +1499,12 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     return app
 
 
-def _directory(project, *, gui=False, create=True):
+def _directory(project, *, create=True):
     from .agent import is_agent_directory, load_package_agent
 
-    if is_agent_directory(project) and "schema_version" in read_json(project / "agent.json"):
+    if is_agent_directory(project) and read_json(project / "agent.json").get("schema_version") == API_VERSION:
         project = load_package_agent(project).control_dir
-    directory = project / (".arvex-gui" if gui else ".arvex-server")
+    directory = project / ".arvex-server"
     if directory.is_symlink():
         raise ArvexError("The server directory cannot be a symbolic link.")
     if create:
@@ -1421,21 +1556,19 @@ def project_client(project=None, *, file_access="read", terminal_access=False, p
                    approval_mode="ask", confirm_tool_access=None, channel="client"):
     """Use a running project API with the local project as the client directory."""
     project = project_directory(project)
-    for gui in (False, True):
-        directory = _directory(project, gui=gui, create=False)
-        try:
-            if directory.is_dir() and _running(directory):
-                state = read_json(directory / "server.json")
-                if state.get("network", True):
-                    credential = (_telegram_client_token(_token(directory)) if channel == "telegram"
-                                  else _token(directory, "client-token"))
-                    return Client(_local_url(state), credential, project,
-                                  file_access=file_access, terminal_access=terminal_access,
-                                  protected_directory=protected_directory, approval_mode=approval_mode,
-                                  confirm_tool_access=confirm_tool_access)
-        except FileNotFoundError:
-            continue
-    raise ArvexError("Run arvex --server or arvex gui --server in this project first.")
+    directory = _directory(project, create=False)
+    try:
+        if directory.is_dir() and _running(directory):
+            state = read_json(directory / "server.json")
+            credential = (_telegram_client_token(_token(directory)) if channel == "telegram"
+                          else _token(directory, "client-token"))
+            return Client(_local_url(state), credential, project,
+                          file_access=file_access, terminal_access=terminal_access,
+                          protected_directory=protected_directory, approval_mode=approval_mode,
+                          confirm_tool_access=confirm_tool_access)
+    except FileNotFoundError:
+        pass
+    raise ArvexError("Run python -m arvex_server --server in this project first.")
 
 
 def _request(state, token, path="/health", method="GET"):
@@ -1464,24 +1597,18 @@ def _print_addresses(state, *, label, output):
 
 
 @contextmanager
-def serve_project(project=None, *, host=None, port=None, demo=False, gui=False, network=True, output=None):
+def serve_project(project=None, *, host=None, port=None, demo=False, output=None):
     """Keep the project listener running until the foreground session exits."""
     project = project_directory(project).resolve()
-    if not network:
-        if not gui:
-            raise ArvexError("A local listener is only used by the browser workbench.")
-        host = "127.0.0.1"
-    elif host is None:
+    if host is None:
         host = "0.0.0.0"
     automatic = port is None
     if automatic:
-        port = 9000 if gui else 8000
+        port = 8000
     if not isinstance(port, int) or not 0 <= port <= 65535:
         raise ArvexError("Server port must be between 0 and 65535.")
-    if gui and not (_GUI_ASSETS / "index.html").is_file():
-        raise ArvexError("Browser assets are missing. Run npm --prefix web run build from the Arvex checkout.")
-    directory = _directory(project, gui=gui)
-    service = "web workbench" if gui else "API server"
+    directory = _directory(project)
+    service = "API server"
     state_path = directory / "server.json"
     log_path = directory / "server.log"
     with ExitStack() as session:
@@ -1489,22 +1616,20 @@ def serve_project(project=None, *, host=None, port=None, demo=False, gui=False, 
             if _running(directory):
                 raise ArvexError(f"This project's {service} is already running. Press Ctrl+C in its terminal to stop it.")
             token = _token(directory)
-            client_token = _token(directory, "client-token") if network else None
+            client_token = _token(directory, "client-token")
             instance = secrets.token_hex(16)
             state_path.unlink(missing_ok=True)
             command = [sys.executable, "-P", "-m", "arvex_server.server", "--project", str(project),
-                       "--host", host, "--port", str(port), "--instance", instance]
-            command.extend(flag for enabled, flag in ((demo, "--demo"), (gui, "--gui"), (network, "--server"),
-                                                       (automatic, "--next-port")) if enabled)
+                       "--host", host, "--port", str(port), "--instance", instance, "--server"]
+            command.extend(flag for enabled, flag in ((demo, "--demo"), (automatic, "--next-port")) if enabled)
             with open(log_path, "ab", opener=lambda p, flags: os.open(p, flags, 0o600)) as log:
                 process = subprocess.Popen(command, cwd=project, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
             session.callback(_stop_worker, process, directory, token, instance)
             state = _wait_for_worker(process, state_path, token, instance, service, log_path)
 
-        _print_addresses(state, label="Workbench" if gui else "API", output=output)
-        print(f"{'Workbench' if gui else 'API'} token: {token}", file=output)
-        if client_token is not None:
-            print(f"Client API token: {client_token}", file=output)
+        _print_addresses(state, label="API", output=output)
+        print(f"API token: {token}", file=output)
+        print(f"Client API token: {client_token}", file=output)
         print(f"Log: {log_path}", file=output)
         print("Press Ctrl+C to stop the service.", file=output, flush=True)
         yield state, process
@@ -1554,16 +1679,6 @@ def _stop_worker(process, directory, token, instance):
             path.unlink()
 
 
-def serve_gui(*, host, port, demo, open_browser, network, project=None):
-    project = project_directory(project)
-    with serve_project(project, host=host, port=port, demo=demo, gui=True, network=network) as (state, process):
-        if open_browser:
-            token = _token(_directory(project, gui=True))
-            webbrowser.open(_local_url(state) + "/#token=" + quote(token, safe=""))
-        if process.wait():
-            raise ArvexError("The workbench exited unexpectedly. Check its server.log.")
-
-
 def bind_listener(host, port, next_port):
     family, kind, protocol, _, address = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0]
     for candidate in range(port, 65536 if next_port else port + 1):
@@ -1587,14 +1702,11 @@ def main(argv=None):
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--instance", required=True)
     parser.add_argument("--demo", action="store_true")
-    parser.add_argument("--gui", action="store_true")
-    parser.add_argument("--server", action="store_true")
+    parser.add_argument("--server", action="store_true", required=True)
     parser.add_argument("--next-port", action="store_true")
     args = parser.parse_args(argv)
-    if not args.server and (not args.gui or args.host != "127.0.0.1"):
-        parser.error("A local GUI listener uses 127.0.0.1. Network access requires --server.")
     project = project_directory(args.project).resolve()
-    directory = _directory(project, gui=args.gui)
+    directory = _directory(project)
     with FileLock(directory / "run.lock", timeout=0, mode=0o600):
         state_path = directory / "server.json"
         def shutdown():
@@ -1602,13 +1714,13 @@ def main(argv=None):
             server.should_exit = True
 
         app = create_app(project, _token(directory), args.instance, demo=args.demo, on_shutdown=shutdown,
-                         client_token=_token(directory, "client-token") if args.server else None, gui=args.gui)
+                         client_token=_token(directory, "client-token"))
         config = uvicorn.Config(app, host=args.host, port=args.port, timeout_keep_alive=15)
         server = uvicorn.Server(config)
         with bind_listener(args.host, args.port, args.next_port) as listener:
             write_json(state_path, {"project": str(project), "host": args.host, "port": listener.getsockname()[1],
                                     "instance": args.instance, "pid": os.getpid(), "demo": args.demo,
-                                    "network": args.server})
+                                    "network": True})
             try:
                 server.run(sockets=[listener])
             finally:

@@ -1,54 +1,33 @@
 # Agent Studio
 
-An agent definition is an editable package. A project instance points at a definition and keeps its own model selection, public arguments, channel availability, position, and run history. The project keeps Chat and Properties on each node. Open **Agent Studio** to edit the definition those instances share.
+Right-click an agent on the Arvex canvas and choose **Edit agent**. Use the left sidebar to switch between instructions, configuration, graph editors, and testing for the selected agent. The **Project** button returns you to the canvas.
 
-## Open and publish an agent
+- **Model and harness.** Set instructions, the model ID, library category, maximum model calls, turn timeout, and conversation memory. Changes take effect at the start of the next run.
+- **Tools.** Register Python functions and bundled subagent templates in **Tool registrations** and set each tool’s enabled flag and approval policy. Python files live in the agent’s `tools/` directory. The tool workspace is selected separately in a run.
+- **Context capacity.** Set the total character budget and add, remove, or resize the Conversation, Memory recall, and Knowledge volumes. Drag a disk handle or enter a size. An explicit layout keeps required instructions, the current request, and the latest result ahead of optional sources. Use **Use automatic allocation** to restore the default.
+- **Agent loop.** Drag a built-in, local, or installed node from the palette onto the canvas. Connect nodes through their ports or use the selected node’s target selectors in the inspector. **Human review** can require approval before dispatch and follow either decision to a configured route. A **Stop** node returns its configured message.
+- **Knowledge documents.** Create, preview, and edit text documents in `knowledge/`. These files accompany the definition during installation.
+- **Evaluations.** Save a case with its prompt and expected text, then run that saved case. It uses the current runtime and approval rules and reports whether the returned answer contains the expected text.
+- **Run and trace.** Send a message, review tool calls, and inspect arguments, results, errors, and the stop reason. Only the step limit can change during an active run. Choose whether to keep the change for future runs.
 
-```sh
-mkdir sentinel
-cd sentinel
-arvex create agent --name sentinel
-arvex gui . --demo
+Source files and installed copies can have different settings. Use `arvex agent install --upgrade` or `arvex agent install --replace` when you want to publish changes from a local source to its installed definition.
+
+## Python loop nodes
+
+**New Python node** creates a source file under `loops/agent-loop-nodes/`. The Python editor can save the local source and install a specific version for other agents to use. The node declares one typed input and one or more typed outputs. Connect Python nodes on a model’s draft or final-answer route, or on a tool result or observation route. The selected output supplies the next node’s value. The Inspector shows the required settings declared by the Python source.
+
+```bash
+arvex loop --agent ./my-agent alnode create format-reply
+arvex loop --agent ./my-agent alnode install format-reply
+arvex loop --agent ./my-agent alnode list
 ```
 
-A portable agent folder opens directly in Studio. In a project workbench, choose **Open Agent Studio** from an agent’s actions menu or chat panel. Each Studio section has its own view and can open in a separate browser window. **Test run** uses the actual Arvex runtime, including attached Python components. Use `--demo` for the offline model fixture.
+## Profiler
 
-Run `arvex install` from the agent folder when the definition is ready. An installed definition is a registry copy. Project instances using it share that copy with the installed agent’s Studio, while source folders remain distinct.
+Select an agent on the main canvas and open **Profiler** in the sidebar. The context reading uses the character budget Arvex builds for the model request. The CPU reading tracks the local runner thread and sampled child workers. Worker memory is the resident memory of those child processes. Each reading can be pinned to the agent card and removed from the card or the sidebar.
 
-## Author and replace components
+## Agents on the main graph
 
-Studio’s Assembly view opens the Harness, Agent loop, Context, Memory, Knowledge, Guardrails, Tools, Routing, Tracing, and Evaluation sections. Harness edits turn limits. Memory shows allocated conversation and archived recall. Knowledge lists, previews, and edits local documents. Guardrails and Tools expose approvals and tool permissions. Routing selects a configured model tier. Tracing includes run history and an action recording setting. Evaluation saves prompt and expected-text cases and runs them in a temporary copy of the agent package.
+Drag the link handle on an agent card onto a project. A project agent such as `python_dev` gets a project-specific instance backed by its original definition. Repeating the drop reuses the same instance. Open the project to use that instance in the project's working directory.
 
-In **Context**, set the total character capacity and allocate volumes for conversation, memory recall, knowledge, attached Context components, and skills. Add or remove volumes using the list. Resize them by dragging the ring handles, using the arrow keys on a handle, or entering a size in the list. Saving applies the limits on the next run. A removed optional volume leaves that source out of model input. The layout reserves at least 4,000 characters for required context. The runtime can trim optional input further to fit required instructions, the current request, and the latest result. Existing agents use automatic allocation until a layout is saved.
-
-In **Agent loop**, drag nodes from the palette, move them by their headers, and drag or click an output and connect it to a highlighted input. The selected node’s settings also let you choose or disconnect each output and edit a Stop message. To require approval for model-selected actions, connect the Model step’s **Tool action** output to **Human review** and wire its **Approved** and **Denied** outputs. Each reachable output needs a compatible destination. **Save loop** applies the routes on the next run. The **Workflow** section manages channel and capability wiring separately.
-
-Use **New Python component** in a section. In Agent loop you can also drop its template onto the section’s component area. The generated `run(request)` function receives a JSON request with `settings`, `payload`, and `arguments`. Edit and save the source and settings in the inspector, then choose **Attach**. In Agent loop you can also drag a component from the library to **Section components**. Detaching preserves the source and settings. Attaching a new Harness, Loop, Memory, or Routing component replaces the existing custom attachment in that section. Other sections can stack components.
-
-You can create a Python file outside the GUI in `components/<section>/<name>.py`. A valid `run(request)` function appears in that section’s library when Studio loads. For example, put a loop component in `components/loop/stop_early.py`. Installed agent packages include these files. Components run in the same data-only isolated worker as Python plugins. The core retains permission enforcement, structured model output, and cancellation. [Plugin contracts](plugins.md)
-
-| Section | Starter template behavior |
-| --- | --- |
-| Harness | Lower the turn’s model-call ceiling. |
-| Agent loop | Stop after a configured number of steps. |
-| Context | Add bounded reference text to the prompt. |
-| Memory | Select the most recent exchanges. |
-| Knowledge | Return source-tagged passages for a matching query. |
-| Guardrails | Request human approval when the input contains a configured phrase. |
-| Tools | Expose a structured text transformer. |
-| Routing | Suggest a configured model tier for a matching task. |
-| Tracing | Add a label and model-call count to the run trace. |
-| Evaluation | Check that an evaluation answer contains the expected text. |
-
-## Deploy into a project
-
-Publish fields from **Public arguments**. A field has a stable key, type, label, and default. Supported types are text, number, toggle, and choice. The runtime exposes public values to components and includes them as data in the model prompt.
-
-```sh
-arvex create project --name analysis-project
-arvex gui ./analysis-project
-```
-
-Open **Agent library** in the project controls. It lists installed agents and portable definitions found in added directories. Add a directory containing an `agent.json` directly, or add a parent with agent folders. Drag a definition onto the canvas or click the plus button. You can place multiple instances of the same definition. A project can contain several instances and can be created beside other projects under a shared parent directory.
-
-Use **Properties** on a project node to choose a model from the configured tiers, set public argument values, and select which project channels the instance accepts. Those changes apply to the instance’s next run. Use **Project settings → Channels** to manage available channels, and **Connections** in Studio to configure the provider and model tiers. Telegram pairing is per project instance. Project nodes can chat and open the definition editor explicitly.
+Main-graph chat can use other placed agents as templates. A portable agent can ask a peer a question or assign a focused task through its `ask_<name>` tool, subject to approval. Each call creates a fresh worker and returns its reply to the caller. A native template used this way contributes its instructions. Native agents use their subagent controls to launch workers, send follow-up messages, and collect replies. For existing native agents, check **Configuration → Parallel subagents** to enable delegation.

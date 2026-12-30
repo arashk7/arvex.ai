@@ -1,0 +1,160 @@
+{
+  "version": 1,
+  "inputs": {
+    "value": {
+      "type": "string"
+    }
+  },
+  "outputs": {
+    "value": {
+      "type": "string"
+    }
+  },
+  "nodes": [
+    {
+      "id": "start",
+      "type": "Start",
+      "settings": {},
+      "bindings": {}
+    },
+    {
+      "id": "model",
+      "type": "Model",
+      "settings": {
+        "tools": [
+          "workflow.echo"
+        ]
+      },
+      "bindings": {}
+    },
+    {
+      "id": "tool",
+      "type": "Tool",
+      "settings": {
+        "name": "workflow.echo"
+      },
+      "bindings": {}
+    },
+    {
+      "id": "observe",
+      "type": "Transform",
+      "settings": {
+        "expression": {
+          "op": "concat",
+          "args": [
+            "Observation: ",
+            {
+              "ref": "input.value"
+            }
+          ]
+        }
+      },
+      "bindings": {}
+    },
+    {
+      "id": "end",
+      "type": "End",
+      "settings": {},
+      "bindings": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "start-model",
+      "from": "start",
+      "out": "value",
+      "to": "model",
+      "in": "message"
+    },
+    {
+      "id": "model-tool",
+      "from": "model",
+      "out": "arguments",
+      "to": "tool",
+      "in": "arguments",
+      "when": {
+        "op": "eq",
+        "args": [
+          {
+            "ref": "output.done"
+          },
+          false
+        ]
+      },
+      "label": "Tool call"
+    },
+    {
+      "id": "model-end",
+      "from": "model",
+      "out": "value",
+      "to": "end",
+      "in": "value",
+      "default": true,
+      "label": "Final"
+    },
+    {
+      "id": "tool-observe",
+      "from": "tool",
+      "out": "value",
+      "to": "observe",
+      "in": "value"
+    },
+    {
+      "id": "observe-model",
+      "from": "observe",
+      "out": "value",
+      "to": "model",
+      "in": "message",
+      "label": "Next iteration"
+    }
+  ],
+  "limits": {
+    "steps": 32,
+    "cycle_iterations": 5,
+    "seconds": 120
+  },
+  "layout": {
+    "nodes": {
+      "start": {
+        "x": 20,
+        "y": 155
+      },
+      "model": {
+        "x": 265,
+        "y": 155
+      },
+      "tool": {
+        "x": 510,
+        "y": 40
+      },
+      "observe": {
+        "x": 755,
+        "y": 40
+      },
+      "end": {
+        "x": 510,
+        "y": 275
+      }
+    },
+    "edges": {
+      "observe-model": [
+        {
+          "x": 965,
+          "y": 90
+        },
+        {
+          "x": 965,
+          "y": 370
+        },
+        {
+          "x": 225,
+          "y": 370
+        },
+        {
+          "x": 225,
+          "y": 190
+        }
+      ]
+    }
+  }
+}

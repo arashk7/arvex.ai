@@ -1,91 +1,32 @@
-# Arvex agent workbench
+# Arvex workspace and installation
 
-The project constellation shows agent instances and their chat and public properties. Choose **Open Agent Studio** to edit the selected agent definition. A portable agent folder opens directly in Studio. [Agent Studio guide](agent-studio.md)
+`arvex agent create --name NAME` creates a portable agent definition in the current directory. Use `--instruction` or `--instruction-file` for custom instructions, `--model` for an OpenAI model ID, `--category` for the library group, and `--max-steps` for the turn limit. An interactive terminal can prompt for a name. Defaults supply the instructions, model, category, and step limit.
 
-## Design a workflow
+`arvex agent install` copies the current definition, its Python tools, and its knowledge documents into the active Arvex registry. The library indexes the installed copy. Source changes can be installed with `--upgrade` or `--replace`. Use `arvex registry` to see the registry location.
 
-The large **Agent** node shows the ports for its inputs, tools, and outputs.
-Drag a component from the palette onto the canvas, then drag between its
-connector and a compatible Agent port. You can also drop a palette item
-directly onto an Agent port to place and connect it together. Click either
-connector and then its counterpart to make the same connection with a
-keyboard or touch device.
+## Open a workspace
 
-| Port | Connections | Components |
-| --- | --- | --- |
-| Triggers | At least one | Chat, Telegram |
-| Model | One required | Model tier and workflow instructions |
-| Harness | One optional | Model-call, context, and turn limits |
-| Context | Multiple | Memory, Skills, custom instruction blocks |
-| Policy | Multiple | Tool guardrails and Human review |
-| Reply | One required | Reply to the originating channel |
-| Tools | Multiple | Files, Terminal, MCP tools |
-| Orchestration | Multiple | Planning and Subagents |
-| Run checks & tracing | Multiple | Routing checks and Tracing |
+Run `arvex gui` inside a workspace to open Constellation. Its project and agent nodes include portable placements from `arvex.json`. Select a portable agent to change its connection or open its editor.
 
-Select a component to change its settings, connect it, or remove it. Hold
-Shift and press an arrow key to move a focused node. Use **Fit workflow**
-to see the whole canvas. **Save workflow** applies the graph to subsequent
-turns. Previous workflows open in the Agent layout with their routes,
-capability connections, model settings, and instructions.
+- Use **New project** to create a project folder. Use `arvex canvas project NAME --existing` to attach an existing workspace subfolder with portable-agent connections. Click the project card to open Project Editor.
+- Drag a definition from **Agent library** to place it or use its add button. The library includes installed agents and compatible source definitions in the workspace or its immediate subdirectories.
+- Drag a portable agent’s link handle onto a compatible project card or manage the connection in **Properties**.
+- Move a placed node to save its position. Choose **Open Agent Studio** from the agent’s actions menu. Editing a portable agent updates the shared definition.
 
-Use **Custom component** to name and configure an Instructions, Harness,
-Tool guardrails, Human review, or Tracing component. Several instruction
-blocks can connect to Context and are appended in the order you add them.
-Connecting a new Harness replaces the existing Harness connection. Harness
-settings can lower the agent’s limits for model calls, context characters,
-and a turn’s cooperative deadline.
+The first project or agent placement creates `arvex.json`. It stores project IDs, placed agent references, and positions. Local references are relative to the workspace. Installed references resolve through the registry and remain tied to the same stable agent ID across upgrades. Agent code and settings are stored in the definition folders.
 
-Tool components operate within the access granted in **Configuration**.
-Tool guardrails can narrow the available Terminal, MCP, and Subagent routes.
-Human review applies the **Ask** approval policy to host and external tools.
-Isolated sandbox execution follows its sandbox policy. Disconnecting Memory
-removes past turns and recalled excerpts from future model context. Chat
-continues to save the transcript.
+Use `arvex gui NAME` to open an installed agent’s editor directly. The terminal runs one agent with `arvex run NAME`; canvas placements and projects organize definitions and workspace tasks.
 
-**Checks** saves routing expectations per agent. A check compares a trigger’s
-connection and capabilities with your expected settings. Checks run without
-calling the model. Connect **Routing checks** to enforce the saved checks for
-the current trigger before each run. **Activity → Run history** shows the trigger, workflow
-revision, duration, model-call count, and action status for recent runs.
-**Usage and context** shows individual model requests and provider usage.
-Run history keeps up to 200 runs per agent for 30 days. The trace view shows
-the most recent 20. It records action names, durations, and outcomes without
-including arguments or Telegram tokens. Use **Tracing** to control whether
-the run records individual tool actions.
+```sh
+arvex canvas project my-app --existing
+arvex canvas place local:reviewer --project my-app --x 260
+arvex canvas project another-project
+arvex canvas list
+arvex canvas connect reviewer another-project
+arvex canvas use-project reviewer another-project
+arvex canvas disconnect reviewer my-app
+```
 
-## Connect Telegram
+An agent can have multiple connections. **Working project** selects the folder used for a run. Omit the project argument from `arvex canvas disconnect AGENT` to remove every connection. Use a node ID from `arvex canvas list` when multiple nodes share a display name.
 
-1. Open a Telegram chat with BotFather and create a bot.
-2. Add Telegram under **Project settings → Channels**. The **Telegram** tab appears for agents with Telegram enabled in **Configuration**.
-3. Open the agent’s **Telegram** tab, enter the bot token, and select **Pair bot**.
-4. Open the bot’s private chat and send the generated `/pair` command within ten minutes.
-5. Send a message to the bot once the workbench shows **listening**.
-
-The workbench listens only for the paired private user and chat. It keeps the
-token in Arvex’s private configuration directory. The bot uses Telegram long
-polling while the workbench is running. After restarting the workbench, use
-**Start Telegram** to resume a paired bot. Stop the worker before changing
-its pairing or editing agent configuration. Telegram uses the same connected
-workflow capabilities, configured tool permissions, and sandbox as workbench
-chat. For example, connect **Files** and **Terminal** to the Agent’s **Tools** port, enable
-write and terminal access in **Configuration**, and ask the bot to create and
-run a Python program. When a tool needs approval, review its request in your
-paired chat and choose **Allow once** or **Deny**.
-[Telegram Bot API](https://core.telegram.org/bots/api#inlinekeyboardbutton)
-
-## Build order
-
-| Order | Capability | Arvex implementation |
-| --- | --- | --- |
-| 1 | Harness | Reuse the model/tool loop, context budget, cancellation, and durable action receipts. |
-| 2 | Orchestration | Keep planning and subagents. Run the saved workflow through typed Agent ports. |
-| 3 | Guardrails and human review | Use per-operation permissions and the existing approval UI. |
-| 4 | Telegram | Reuse the Bot API worker. Pair and manage its lifecycle in the per-agent workbench. |
-| 5 | Evals | Save deterministic routing checks. Use the existing benchmark for model and task-level behavior. |
-| 6 | Tracing and observability | Correlate trigger, workflow revision, model usage, and action outcomes in Activity. |
-| Deferred | Knowledge graph | Use SQLite recall and vector search for conversation memory. Add entity and relationship storage when workflows need to query those relationships. |
-
-The editor currently describes one model-driven turn per trigger. Conditional
-routing, multi-model pipelines, and resumable scheduled runs need separate
-execution semantics before adding them to the palette.
+[Agent Editor guide](agent-studio.md)
