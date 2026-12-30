@@ -1,6 +1,6 @@
 # Versions
 
-## Unreleased
+## 0.13.0
 
 - Restore the 0.12.0 project workbench and Agent Studio as the default GUI. Open the schema 2 canvas with `arvex gui --compact`.
 
