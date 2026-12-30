@@ -1,0 +1,127 @@
+{
+  "name": "vexcod",
+  "displayName": "Arvexer",
+  "description": "Reviewable workspace coding with the Arvex Arvexer agent.",
+  "version": "0.1.7",
+  "publisher": "arvex-local",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.94.0"
+  },
+  "categories": [
+    "AI",
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "vexcod.open",
+        "title": "Arvexer: Open Coding Workspace"
+      },
+      {
+        "command": "vexcod.configureOpenAI",
+        "title": "Arvexer: Configure OpenAI API Key"
+      },
+      {
+        "command": "vexcod.attachSelection",
+        "title": "Arvexer: Attach Selection to Chat"
+      },
+      {
+        "command": "vexcod.attachFile",
+        "title": "Arvexer: Attach File to Chat"
+      },
+      {
+        "command": "vexcod.openTerminal",
+        "title": "Arvexer: Open Workspace Terminal"
+      },
+      {
+        "command": "vexcod.openProject",
+        "title": "Arvexer: Open Project Folder"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "vexcod.attachSelection",
+          "when": "editorHasSelection",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "vexcod.attachFile",
+          "when": "!explorerResourceIsFolder",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "vexcod.open",
+        "key": "ctrl+alt+v",
+        "mac": "cmd+alt+v"
+      }
+    ],
+    "configuration": {
+      "title": "Arvexer",
+      "properties": {
+        "vexcod.agentPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to a local Arvex agent folder. Leave empty to use the bundled Arvexer definition."
+        },
+        "vexcod.model": {
+          "type": "string",
+          "default": "",
+          "description": "OpenAI model used by Arvexer. Leave empty to use the agent default."
+        },
+        "vexcod.demo": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use the offline Arvex demo provider. It echoes messages and accepts explicit /tool commands."
+        },
+        "vexcod.attachActiveSelection": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include the active workspace editor's selected text in each message."
+        },
+        "vexcod.modelTier": {
+          "type": "string",
+          "enum": [
+            "",
+            "fast",
+            "balanced",
+            "advanced"
+          ],
+          "default": "",
+          "description": "Configured Arvex model tier for this workspace."
+        }
+      }
+    }
+  },
+  "files": [
+    "extension.js",
+    "workspace.js",
+    "runtime.js",
+    "bridge.py",
+    "provision.py",
+    "runtime/**",
+    "media/**",
+    "agent/**",
+    "LICENSE"
+  ],
+  "icon": "media/arvexer_dark_icon.png"
+}

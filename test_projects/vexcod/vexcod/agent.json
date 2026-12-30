@@ -1,0 +1,150 @@
+{
+  "schema_version": 2,
+  "id": "d2f3372aeb094715b26f6420c68e58f5",
+  "name": "vexcod",
+  "version": "0.1.2",
+  "model": "gpt-4.1-mini",
+  "max_steps": 24,
+  "category": "Coding",
+  "tools": {
+    "review_project": {
+      "agent": "subagents/vexcod-reviewer",
+      "description": "Launch a fresh read-only coding reviewer on one focused task. Include relevant project paths. Use its findings as evidence and verify them before editing.",
+      "approval": "allow",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "task": { "type": "string", "minLength": 1, "maxLength": 4000 }
+        },
+        "required": ["task"],
+        "additionalProperties": false
+      }
+    },
+    "list_files": {
+      "entry": "tools/workspace_tools.py:list_files",
+      "description": "List project files under a workspace-relative directory.",
+      "approval": "allow",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "directory": {
+            "type": "string",
+            "maxLength": 250
+          }
+        },
+        "required": [
+          "directory"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "read_file": {
+      "entry": "tools/workspace_tools.py:read_file",
+      "description": "Read a UTF-8 excerpt and file hash. Set start_line for later lines.",
+      "approval": "allow",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "maxLength": 250
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "search_text": {
+      "entry": "tools/workspace_tools.py:search_text",
+      "description": "Search project files for literal text.",
+      "approval": "allow",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "directory": {
+            "type": "string",
+            "maxLength": 250
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 250
+          }
+        },
+        "required": [
+          "directory",
+          "query"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "replace_text": {
+      "entry": "tools/workspace_tools.py:replace_text",
+      "description": "Propose a new file or replace one exact excerpt. Use the sha256 from read_file as base; use empty base and old for new files.",
+      "approval": "ask",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "maxLength": 250
+          },
+          "base": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "old": {
+            "type": "string",
+            "maxLength": 3500
+          },
+          "new": {
+            "type": "string",
+            "maxLength": 4500
+          }
+        },
+        "required": [
+          "path",
+          "base",
+          "old",
+          "new"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "run_command": {
+      "entry": "tools/workspace_tools.py:run_command",
+      "description": "Run a build or check in the workspace with explicit argv after approval.",
+      "approval": "ask",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "argv": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 24,
+            "items": {
+              "type": "string",
+              "maxLength": 350
+            }
+          }
+        },
+        "required": [
+          "argv"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "resources": {
+    "workflow": "workflow/workflow.json",
+    "loop": "loops/default.json",
+    "context": "context/default.json",
+    "guardrails": "guardrails/default.json"
+  }
+}

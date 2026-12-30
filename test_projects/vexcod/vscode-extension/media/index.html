@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src {{csp}}; style-src {{csp}}; script-src 'nonce-{{nonce}}'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="{{style}}">
+  <title>Arvexer Coding Workspace</title>
+</head>
+<body>
+  <header class="masthead">
+    <div class="identity"><img class="dark-logo" src="{{icon}}" alt=""><img class="light-logo" src="{{lightIcon}}" alt=""><div><h1>Arvexer</h1><p id="workspace"></p></div></div>
+    <button id="new" type="button">New chat</button>
+  </header>
+  <div class="controls">
+    <label>Conversation<select id="sessions"></select></label>
+    <label>Mode<select id="mode"><option value="review">Review edits</option><option value="plan">Plan</option></select></label>
+    
+  </div>
+  <main>
+    <section aria-label="Conversation"><div id="messages" role="log" aria-live="polite"></div></section>
+    <section id="review" aria-label="Approval" hidden>
+      <h2>Review tool request</h2><pre id="request"></pre><div id="decisions"></div>
+    </section>
+    <details id="changes" hidden><summary>Workspace edits</summary><div id="patches"></div></details>
+  </main>
+  <footer>
+    <div id="attachments" aria-label="Attached context"></div>
+    <div class="run-metrics">
+      <div id="context" class="context-metric" title="Context usage appears after the first model step.">
+        <span>Context</span>
+        <progress id="context-used" aria-label="Context window usage" max="1" value="0" aria-valuetext="No measurement yet"></progress>
+        <span id="context-percent" aria-hidden="true">—</span>
+      </div>
+      <span id="subagents" title="Active delegated agents. Tool processes are tracked separately.">0 active subagents</span>
+    </div>
+    <div class="composer-controls"><button id="permission" type="button">Ask for approval</button><button id="model" type="button" title="Choose model">Agent model</button></div>
+    <form>
+      <label for="prompt" class="sr-only">Message Arvexer</label>
+      <textarea id="prompt" rows="3" maxlength="12000" placeholder="Describe the project or the change you want"></textarea>
+      <div class="actions">
+        <button id="attach" type="button">Attach files</button>
+        <button id="compact" type="button" hidden>/compact</button>
+        <span id="status" role="status"></span>
+        <button id="stop" type="button" hidden>Stop</button>
+        <button id="send" class="primary" type="submit">Send</button>
+      </div>
+    </form>
+  </footer>
+  <script nonce="{{nonce}}" src="{{script}}"></script>
+</body>
+</html>

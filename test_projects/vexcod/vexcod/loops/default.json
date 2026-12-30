@@ -1,0 +1,61 @@
+{
+  "nodes": [
+    {
+      "id": "start",
+      "x": 26,
+      "y": 160
+    },
+    {
+      "id": "model",
+      "x": 244,
+      "y": 142
+    },
+    {
+      "id": "tool",
+      "x": 524,
+      "y": 82
+    },
+    {
+      "id": "observe",
+      "x": 524,
+      "y": 328
+    },
+    {
+      "id": "reply",
+      "x": 244,
+      "y": 350
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "out": "next",
+      "to": "model"
+    },
+    {
+      "from": "model",
+      "out": "action",
+      "to": "tool"
+    },
+    {
+      "from": "model",
+      "out": "draft",
+      "to": "model"
+    },
+    {
+      "from": "model",
+      "out": "final",
+      "to": "reply"
+    },
+    {
+      "from": "tool",
+      "out": "result",
+      "to": "observe"
+    },
+    {
+      "from": "observe",
+      "out": "next",
+      "to": "model"
+    }
+  ]
+}

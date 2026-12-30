@@ -1,0 +1,8 @@
+{
+  "capacity": 64000,
+  "volumes": [
+    { "kind": "history", "size": 20000 },
+    { "kind": "recall", "size": 12000 },
+    { "kind": "knowledge", "size": 5000 }
+  ]
+}

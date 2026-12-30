@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "7cfaf44faa714598a349323898d666fa",
+      "kind": "project",
+      "x": 464,
+      "y": 188,
+      "project": null,
+      "name": "proj1"
+    },
+    {
+      "id": "f440358c01724529b2e10bf9c96d748f",
+      "kind": "agent",
+      "x": 206,
+      "y": 168,
+      "project": null,
+      "name": "ag1",
+      "source": "local:ag1",
+      "agent_id": "eb1ef4e0e5464fef9d20e235c2f80476"
+    },
+    {
+      "id": "91f2b3e03c8f42bd902054bd113fe620",
+      "kind": "agent",
+      "x": 35,
+      "y": 56,
+      "project": null,
+      "name": "ag1",
+      "source": "local:ag1",
+      "agent_id": "eb1ef4e0e5464fef9d20e235c2f80476"
+    },
+    {
+      "id": "4ca81809084f494b89897520b88b5e54",
+      "kind": "agent",
+      "x": 225,
+      "y": 52,
+      "project": null,
+      "name": "ag1",
+      "source": "local:ag1",
+      "agent_id": "eb1ef4e0e5464fef9d20e235c2f80476"
+    },
+    {
+      "id": "194f2ae342b94444afc71ffaf2975736",
+      "kind": "agent",
+      "x": 83,
+      "y": 265,
+      "project": null,
+      "name": "ag1",
+      "source": "local:ag1",
+      "agent_id": "eb1ef4e0e5464fef9d20e235c2f80476"
+    },
+    {
+      "id": "779891806772400db182c43fa7fb422a",
+      "kind": "agent",
+      "x": 290,
+      "y": 387,
+      "project": null,
+      "name": "ag1",
+      "source": "local:ag1",
+      "agent_id": "eb1ef4e0e5464fef9d20e235c2f80476"
+    },
+    {
+      "id": "403b14f78728485fa64a7eba6290c526",
+      "kind": "agent",
+      "x": 28,
+      "y": 88,
+      "project": null,
+      "name": "ag1",
+      "source": "local:ag1",
+      "agent_id": "eb1ef4e0e5464fef9d20e235c2f80476"
+    }
+  ]
+}

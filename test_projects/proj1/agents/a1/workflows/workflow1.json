@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "inputs": {
+    "value": {
+      "type": "string"
+    }
+  },
+  "outputs": {
+    "value": {
+      "type": "string"
+    }
+  },
+  "nodes": [
+    {
+      "id": "start",
+      "type": "Start",
+      "settings": {},
+      "bindings": {}
+    },
+    {
+      "id": "agent",
+      "type": "Agent",
+      "settings": {
+        "max_turns": 6,
+        "tools": []
+      },
+      "bindings": {}
+    },
+    {
+      "id": "end",
+      "type": "End",
+      "settings": {},
+      "bindings": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "start-agent",
+      "from": "start",
+      "out": "value",
+      "to": "agent",
+      "in": "message"
+    },
+    {
+      "id": "agent-end",
+      "from": "agent",
+      "out": "value",
+      "to": "end",
+      "in": "value"
+    }
+  ],
+  "limits": {
+    "steps": 32,
+    "cycle_iterations": 5,
+    "seconds": 120
+  },
+  "layout": {
+    "nodes": {
+      "start": {
+        "x": 20,
+        "y": 140
+      },
+      "agent": {
+        "x": 280,
+        "y": 140
+      },
+      "end": {
+        "x": 540,
+        "y": 140
+      }
+    },
+    "edges": {}
+  }
+}

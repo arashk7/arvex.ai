@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "b109464f4700477dbe159d1a0d69f5e6",
+      "kind": "project",
+      "x": 48,
+      "y": 85,
+      "project": null,
+      "name": "Vexcod VS Code extension",
+      "directory": "vscode-extension",
+      "constellation_position": {
+        "x": -6.500509510869563,
+        "y": 89.49558423913044
+      }
+    },
+    {
+      "id": "a83f746eb22940dab3df23b2b864cf83",
+      "kind": "agent",
+      "x": 290,
+      "y": 85,
+      "project": "b109464f4700477dbe159d1a0d69f5e6",
+      "name": "vexcod",
+      "source": "local:vexcod",
+      "agent_id": "d2f3372aeb094715b26f6420c68e58f5",
+      "constellation_position": {
+        "x": -541.0720996805672,
+        "y": -43.66748028470223
+      }
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "definitions": {
+    "testag": {
+      "position": {
+        "x": -232.44062746683477,
+        "y": -125.30225408736091
+      }
+    }
+  },
+  "projects": [
+    {
+      "id": "ca5bf169609149899dc2475a06a7543e",
+      "name": "testproj",
+      "directory": "testproj",
+      "position": {
+        "x": 128.8552989130435,
+        "y": 68.26596467391305
+      }
+    }
+  ]
+}

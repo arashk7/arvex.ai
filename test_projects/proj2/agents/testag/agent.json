@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "8f68d5def3e1420fb53729a8c2bfdc03",
+  "name": "testag",
+  "version": "0.1.0",
+  "model": "gpt-4.1-mini",
+  "model_source": "shared",
+  "max_model_calls": 16,
+  "context_limit": 64000,
+  "timeout_seconds": 240,
+  "persistent_memory": true,
+  "file_access": "write",
+  "approval_mode": "always",
+  "subagents_enabled": true,
+  "plugins": {},
+  "resources": {
+    "context": "context/default.json",
+    "loop": "loops/default.json"
+  },
+  "model_tier": "fast",
+  "internet_access": true,
+  "terminal_access": true,
+  "subagent_access": "write",
+  "planning_enabled": true,
+  "public_properties": [
+    "arguments",
+    "channels"
+  ]
+}

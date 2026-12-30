@@ -1,0 +1,25 @@
+{
+  "capacity": 64000,
+  "volumes": [
+    {
+      "kind": "history",
+      "size": 21372
+    },
+    {
+      "kind": "recall",
+      "size": 18702
+    },
+    {
+      "kind": "knowledge",
+      "size": 8108
+    },
+    {
+      "kind": "components",
+      "size": 4846
+    },
+    {
+      "kind": "skills",
+      "size": 6972
+    }
+  ]
+}

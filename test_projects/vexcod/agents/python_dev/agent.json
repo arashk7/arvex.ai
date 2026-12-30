@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "5a22563fdc8442b8aba0743265b4b864",
+  "name": "python_dev",
+  "version": "0.1.0",
+  "model": "gpt-4.1-mini",
+  "model_source": "agent",
+  "max_model_calls": 16,
+  "context_limit": 64000,
+  "timeout_seconds": 240,
+  "persistent_memory": true,
+  "file_access": "none",
+  "approval_mode": "ask",
+  "subagents_enabled": false,
+  "plugins": {},
+  "resources": {
+    "workflow": "workflow/workflow.json",
+    "loop": "loops/default.json",
+    "context": "context/default.json",
+    "guardrails": "guardrails/default.json"
+  },
+  "terminal_access": true
+}

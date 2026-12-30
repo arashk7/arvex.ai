@@ -1,0 +1,10 @@
+{
+  "schema_version": 2,
+  "id": "eb1ef4e0e5464fef9d20e235c2f80476",
+  "name": "ag1",
+  "version": "0.1.0",
+  "model": "gpt-4.1-mini",
+  "max_steps": 10,
+  "category": "General",
+  "tools": {}
+}

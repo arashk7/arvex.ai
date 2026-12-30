@@ -1,0 +1,10 @@
+{
+  "node": {
+    "type": "Agent",
+    "settings": {
+      "max_turns": 6,
+      "tools": []
+    },
+    "bindings": {}
+  }
+}

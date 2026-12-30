@@ -1,0 +1,27 @@
+{
+  "schema_version": 2,
+  "id": "de18fc9636f04e69b61fa251020e11e9",
+  "name": "vexcod-reviewer",
+  "version": "0.1.0",
+  "model": "gpt-4.1-mini",
+  "category": "Coding",
+  "max_steps": 6,
+  "persistent_memory": false,
+  "timeout_seconds": 90,
+  "tools": {
+    "read_file": {
+      "entry": "tools/review_file.py:read_file",
+      "approval": "allow",
+      "description": "Read a bounded line range of a project text file without modifying it.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "maxLength": 250 },
+          "start_line": { "type": "integer", "minimum": 1, "maximum": 100000 }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
