@@ -1,4 +1,15 @@
 # Versions
+## 0.13.0
+
+
+- Drag an agent’s handle onto one or more projects in the main graph. Dropping a project agent onto the same project again reuses its instance. Manage portable agent connections from the canvas or CLI.
+- Discover other agents on the graph, delegate a question or task, and receive the reply. Launch multiple independent workers from the same agent definition. New project agents enable delegation by default.
+- Select an agent to open Chat, Properties, and Profiler in the collapsible sidebar. Agent authors choose which settings appear in Properties. Pin context usage, activity, CPU, or worker memory readings to the agent card.
+- Build Agent Loops and Workflows by dragging installed nodes onto the graph. Create and edit Python nodes in Studio, inspect their inputs and outputs, and delete local nodes.
+- Compact long conversations automatically as the context fills, or run `/compact` to compact on demand and retain the transcript.
+- Schedule local workflows and resume runs paused for approval.
+- Use **Arvexer** for VS Code to code with the Vexcod agent. The Linux x64 extension bundles Python and Arvex and creates its own virtual environment on first activation. [Installation and usage](test_projects/vexcod/README.md)
+- Choose a model and approval mode beside the Arvexer chat composer. Attach files or selections, preview diffs, approve commands, and undo individual edits. Track context usage and active subagents, delegate a read-only code review, and resume work from a `PROJECT_STATE.md` checkpoint.
 
 ## 0.12.0
 
