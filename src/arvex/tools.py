@@ -42,6 +42,10 @@ class ToolSpec:
 class AgentTool(ToolSpec):
     agent_path: Path
 
+    def template(self):
+        from .config import load_agent
+        return load_agent(self.agent_path)
+
     def invoke(self, arguments, workspace, *, timeout):
         raise ArvexError("Delegate to this agent from an Agent Loop.")
 

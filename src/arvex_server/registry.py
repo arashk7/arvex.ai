@@ -248,7 +248,7 @@ def scaffold_agent(directory, name, instructions=STARTER):
     data = {"schema_version": API_VERSION, "id": uuid4().hex, "name": name, "version": "0.1.0",
             "model": DEFAULT_MODEL, "model_source": "agent", "max_model_calls": 16,
             "context_limit": 64_000, "timeout_seconds": 240, "persistent_memory": True,
-            "file_access": "none", "approval_mode": "ask", "subagents_enabled": False, "plugins": {}, "resources": DEFAULTS}
+            "file_access": "none", "approval_mode": "ask", "subagents_enabled": True, "plugins": {}, "resources": DEFAULTS}
     scaffold(directory, {"instructions.md": instructions.rstrip() + "\n", "agent.json": data, **scaffold_resources()})
     return directory
 

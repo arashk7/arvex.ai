@@ -132,14 +132,24 @@ def instance_agent(project, alias, item):
 
 
 def add_instance(project, source, x, y):
-    from .agent import agent_names
 
     reference = next((record for record in library()["agents"] if record["id"] == source), None)
     if reference is None:
         raise ArvexError("Choose an agent from the library.")
+    return place_definition(project, reference, x, y)
+
+
+def place_definition(project, reference, x, y, *, reuse=False):
+    from .agent import agent_names
+
     index = canvas_manifest(project)
     with canvas_lock(index):
         loaded = instances(project)
+        if reuse:
+            for alias, item in loaded.items():
+                previous = item["definition"]
+                if previous["definition_id"] == reference["definition_id"] and previous["path"] == reference["path"]:
+                    return {"name": alias, "position": {"x": item["x"], "y": item["y"]}}
         names = set(agent_names(project))
         name = reference["name"]
         number = 2

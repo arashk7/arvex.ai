@@ -10,7 +10,7 @@ from uuid import uuid4
 from filelock import FileLock
 
 from arvex_server.project_directory import (
-    create_project_folder, project_folder, project_name, project_settings, save_project_settings, valid_position,
+    create_project_folder, project_folder, project_name, project_settings, save_project_settings, valid_position, list_projects,
 )
 from arvex_server.registry import ID, Registry, STARTER, private_directory, registry_path, regular, valid_name
 from arvex_server.settings import ArvexError, DEFAULT_MODEL, write_json
@@ -222,6 +222,20 @@ class Canvas:
                 raise ArvexError("This agent is no longer placed in that project.")
             return project_folder(self.directory, project["directory"]) if "directory" in project else self.directory
 
+    def _project(self, data, reference):
+        if not any(node["id"] == reference for node in data["nodes"]):
+            entry = next((item for item in list_projects(self.directory) if item["id"] == reference), None)
+            if entry:
+                if len(data["nodes"]) >= MAX_NODES:
+                    raise ArvexError("The canvas is full.")
+                project_folder(self.directory, entry["directory"])
+                node = {"kind": "project", "id": reference, "name": entry["name"], "directory": entry["directory"],
+                        "x": 28, "y": 29, "project": None}
+                if entry.get("position"):
+                    node["constellation_position"] = entry["position"]
+                data["nodes"].append(node)
+        return self._find(data, reference, "project")
+
     def _find(self, data, reference, kind):
         nodes = [node for node in data["nodes"] if node["kind"] == kind]
         exact = next((node for node in nodes if node["id"] == reference), None)
@@ -249,7 +263,9 @@ class Canvas:
             if len(data["nodes"]) >= MAX_NODES:
                 raise ArvexError(f"A workspace supports up to {MAX_NODES} canvas nodes.")
             if parent is not None:
-                node["project"] = self._find(data, parent, "project")["id"]
+                node["project"] = self._project(data, parent)["id"]
+                if len(data["nodes"]) >= MAX_NODES:
+                    raise ArvexError("The canvas is full.")
             if kind == "project":
                 if parent is not None:
                     raise ArvexError("Create projects on the workspace canvas.")
@@ -294,7 +310,7 @@ class Canvas:
             action = payload.get("action", "disconnect" if reference is None else "connect")
             if action not in ("connect", "disconnect", "use-project") or reference is None and action != "disconnect":
                 raise ArvexError("Choose a project connection action.")
-            project = self._find(data, reference, "project") if reference is not None else None
+            project = self._project(data, reference) if reference is not None else None
             if project and action != "disconnect" and "directory" in project:
                 project_folder(self.directory, project["directory"])
             project_id = project["id"] if project else None

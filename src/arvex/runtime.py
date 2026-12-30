@@ -24,7 +24,7 @@ from arvex_server.registry import private_directory, registry_path, runtime_dire
 from arvex_server.settings import ArvexError, load_credentials
 from arvex_server.structured import STEP_SCHEMA, parse_json, validate_step
 
-from .config import load_agent, update_settings, validate_steps
+from .config import update_settings, validate_steps
 from .tools import AgentTool
 
 
@@ -216,10 +216,8 @@ def _delegate(tool, arguments, workspace, provider, demo, deadline, control, emi
     status = "failed"
     timeout = getattr(provider, "request_timeout", None)
     try:
-        template = load_agent(tool.agent_path)
-        if any(isinstance(item, AgentTool) for item in template.tools.values()):
-            raise ArvexError("A delegated agent cannot delegate again.")
-        tools = {name: item for name, item in template.tools.items() if name not in policy.get("denied_tools", ())}
+        template = tool.template()
+        tools = {name: item for name, item in template.tools.items() if not isinstance(item, AgentTool) and name not in policy.get("denied_tools", ())}
         agent = replace(template, tools=tools, data={**template.data, "id": identifier, "persistent_memory": False,
                                         "max_steps": min(6, template.max_steps), "delegated": True,
                                         "timeout_seconds": min(remaining, template.data.get("timeout_seconds", 90))})

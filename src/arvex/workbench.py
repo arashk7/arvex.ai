@@ -113,6 +113,32 @@ def workspace_app(directory, token, *, demo, origin=None, source=None, workspace
             if linked_route:
                 request = Request(scope, receive)
                 route, _, action = path.removeprefix("/v1/workbench/").partition("/")
+                if route == "linked-native":
+                    from arvex_server.agent import load_agent
+                    from arvex_server.project_agents import definition_record, instances, place_definition
+
+                    entries = {item["id"]: item for item in workspace_project_nodes(directory)}
+                    entries.update({item["id"]: item for item in nodes if item["kind"] == "project" and "directory" in item})
+                    if method == "GET":
+                        links = {}
+                        for key, entry in entries.items():
+                            folder = directory / entry["directory"]
+                            if folder.is_dir() and not folder.is_symlink():
+                                for item in instances(folder).values():
+                                    links.setdefault(item["definition"]["path"], []).append(key)
+                        from arvex_server.agent import agent_names
+                        result = {name: links[str(agent.path)] for name in agent_names(directory)
+                                  if str((agent := load_agent(name, directory)).path) in links} if links else {}
+                        return await JSONResponse(result)(scope, receive, send)
+                    if method == "POST":
+                        body = await request.json()
+                        agent = load_agent(body["name"], directory)
+                        entry = entries[body["project"]]
+                        reference = definition_record(agent.path, "directory")
+                        if reference is None:
+                            raise ArvexError("This agent definition is unavailable.")
+                        result = place_definition(project_folder(directory, entry["directory"]), reference, 255, 120, reuse=True)
+                        return await JSONResponse(result)(scope, receive, send)
                 if route == "linked-library" and not action and method == "GET":
                     return await JSONResponse(canvas.catalog())(scope, receive, send)
                 if route == "linked-placements" and not action and method == "POST":

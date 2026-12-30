@@ -506,6 +506,38 @@ class SingleAgentTests(unittest.TestCase):
         self.assertEqual(remaining["project"], other["id"])
         self.assertTrue(package.is_file())
 
+    def test_graph_peer_instances_and_project_connections(self):
+        from fastapi.testclient import TestClient
+        from arvex.canvas import Canvas
+        from arvex.canvas_peers import native_template, with_canvas_peers
+        from arvex.workbench import workspace_app
+        from arvex.workspace_commands import create_agent as create_native
+        from arvex_server.agent import load_agent as load_native
+
+        canvas = Canvas(self.workspace)
+        canvas.create({"kind": "agent", "name": "reviewer", "x": 50, "y": 40})
+        create_native(self.workspace, "builder")
+        app = workspace_app(self.workspace, "test-token", demo=True)
+        with TestClient(app, headers={"Authorization": "Bearer test-token"}) as client:
+            for name in ("first", "second"):
+                project = canvas.create({"kind": "project", "name": name, "x": 120, "y": 50})["node"]
+                for _ in range(2):
+                    result = client.post("/v1/workbench/linked-native", json={"name": "builder", "project": project["id"]})
+                    self.assertEqual(result.json()["name"], "builder")
+                self.assertEqual(client.get(f"/_projects/{project['id']}/v1/agents").json()["agents"], ["builder"])
+            self.assertEqual(len(client.get("/v1/workbench/linked-native").json()["builder"]), 2)
+        parent = with_canvas_peers(load_agent(self.workspace / "reviewer"), canvas)
+        self.assertEqual(native_template(load_native("builder", self.workspace), "reviewer").instructions, parent.instructions)
+        identifiers = set()
+        for _ in range(2):
+            events = []
+            run_agent(parent, '/tool ask_builder {"task":"Review the design"}', workspace=self.workspace,
+                      demo=True, confirm=lambda *_: True, on_event=events.append)
+            result = next(event for event in events if event["type"] == "tool_result")
+            self.assertEqual(result["status"], "ok")
+            identifiers.add(result["result"]["run_id"])
+        self.assertEqual(len(identifiers), 2)
+
     def test_gui_opens_constellation_for_workspace_and_linked_agent(self):
         from urllib.parse import parse_qs, urlsplit
 

@@ -238,7 +238,8 @@ class WorkSession:
                 "Use verified:false if checks fail. Never claim tests passed without evidence. You can review or clear only your own children.")
         if not self.fixed_model:
             text += " Use 'select_model' with the desired tier in path to switch your own model for this turn if appropriate."
-        text += "\nAvailable agent templates: " + json.dumps(agent_names(self.agent.project))
+        from arvex.canvas_peers import portable_peers
+        text += "\nAvailable agent templates: " + json.dumps(sorted(set(agent_names(self.agent.project)) | portable_peers(self.agent.project).keys()))
         if self.paused_workers:
             text += "\nUse 'list_subagents' to retrieve results from your previous paused turn when resuming the same task."
         if not self.settings.get("subagents_enabled", True):
@@ -404,7 +405,7 @@ class WorkSession:
             return self._spawn(data)
 
     def _spawn(self, data):
-        from .agent import load_agent, validate_name
+        from .agent import validate_name
 
         if not isinstance(data, dict) or data.keys() - {"task", "template", "name", "model_tier", "scope", "access", "request_id"}:
             raise ArvexError("Invalid subagent settings.")
@@ -428,7 +429,8 @@ class WorkSession:
         task = data.get("task")
         if not isinstance(task, str) or not task.strip() or len(task) > 8000:
             raise ArvexError("Subagent tasks must contain 1–8,000 characters.")
-        template = load_agent(data.get("template", self.agent.name), self.agent.project)
+        from arvex.canvas_peers import native_template
+        template = native_template(self.agent, data.get("template", self.agent.name))
         label = data.get("name", "task")
         validate_name(label)
         tier = data.get("model_tier", "balanced")

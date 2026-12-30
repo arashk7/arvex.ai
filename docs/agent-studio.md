@@ -25,3 +25,9 @@ arvex loop --agent ./my-agent alnode list
 ## Profiler
 
 Select an agent on the main canvas and open **Profiler** in the sidebar. The context reading uses the character budget Arvex builds for the model request. The CPU reading tracks the local runner thread and sampled child workers. Worker memory is the resident memory of those child processes. Each reading can be pinned to the agent card and removed from the card or the sidebar.
+
+## Agents on the main graph
+
+Drag the link handle on an agent card onto a project. A project agent such as `python_dev` gets a project-specific instance backed by its original definition. Repeating the drop reuses the same instance. Open the project to use that instance in the project's working directory.
+
+Main-graph chat can use other placed agents as templates. A portable agent can ask a peer a question or assign a focused task through its `ask_<name>` tool, subject to approval. Each call creates a fresh worker and returns its reply to the caller. A native template used this way contributes its instructions. Native agents use their subagent controls to launch workers, send follow-up messages, and collect replies. For existing native agents, check **Configuration → Parallel subagents** to enable delegation.

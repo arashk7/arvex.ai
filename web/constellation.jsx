@@ -155,7 +155,7 @@ function layoutGraph(agents, states, clients, placements, projects, hasProject, 
   return { families, peers, placed, projectNodes, portable };
 }
 
-export function Constellation({ treeOpen, onToggleTree, agents, states, clients, usage, project, projectName, hasProject, projects, hubPosition, canCreateProject, onEditProject, ready, selectedAgent, placementRequest, onSelect, onSelectChild, onSelectClient, onDeleteChild, onCreate, onCreateProject, onDeleteNode, onSettings, workflowAgent, studioOpen, onDropAgent, onMoveAgent, onMoveProject, linkedAgents, selectedLinkedAgent, onSelectLinkedAgent, onMoveLinkedAgent, onConnectLinkedAgent, renderProfile, children }) {
+export function Constellation({ treeOpen, onToggleTree, agents, states, clients, usage, project, projectName, hasProject, projects, hubPosition, canCreateProject, onEditProject, ready, selectedAgent, placementRequest, onSelect, onSelectChild, onSelectClient, onDeleteChild, onCreate, onCreateProject, onDeleteNode, onSettings, workflowAgent, studioOpen, onDropAgent, onMoveAgent, onMoveProject, linkedAgents, nativeLinks, onConnectNative, selectedLinkedAgent, onSelectLinkedAgent, onMoveLinkedAgent, onConnectLinkedAgent, renderProfile, children }) {
   const ref = useRef(null), gesture = useRef(null), suppressClick = useRef(false), fitted = useRef(false);
   const [size, setSize] = useState({ width: 1200, height: 800 });
   const [camera, setCamera] = useState({ x: 600, y: 400, scale: 1 });
@@ -165,6 +165,7 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
   const [menu, setMenu] = useState(null), [query, setQuery] = useState("");
   const [connection, setConnection] = useState(null);
   const connector = useRef(null);
+  const [chooseProject, setChooseProject] = useState("");
   const [zooming, setZooming] = useState(false);
   const previousWorkflow = useRef("");
   const { families, peers, placed, projectNodes, portable } = useMemo(() => layoutGraph(agents, states, clients, placements, projects, hasProject, hubPosition, linkedAgents), [agents, states, clients, placements, projects, hasProject, hubPosition, linkedAgents]);
@@ -178,7 +179,7 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
     const point = portablePoint(agent);
     return { x: point.x + agentSize.width, y: point.y + agentSize.height / 2 };
   };
-  const connectionAgent = connection && portable.find(agent => agent.id === connection.id);
+  const connectionAgent = connection && (connection.native ? families.find(agent => agent.name === connection.id) : portable.find(agent => agent.id === connection.id));
   const hub = projectPointAt("", hubPosition || origin);
   useEffect(() => {
     setProjectMoves(current => {
@@ -316,7 +317,7 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
     event.stopPropagation();
     suppressClick.current = false;
     setMenu(null);
-    connector.current = { id: agent.id, pointer: event.pointerId, x: event.clientX, y: event.clientY };
+    connector.current = { native: !agent.id, id: agent.id || agent.name, pointer: event.pointerId, x: event.clientX, y: event.clientY };
     event.currentTarget.setPointerCapture(event.pointerId);
   }
   function updateConnection(event) {
@@ -325,7 +326,7 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
     if (!drag.moved && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
     drag.moved = true;
     const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-project-connect-target]");
-    setConnection({ id: drag.id, point: worldPoint(event), target: target?.dataset.projectConnectTarget });
+    setConnection({ native: drag.native, id: drag.id, point: worldPoint(event), target: target?.dataset.projectConnectTarget });
   }
   function finishConnection(event, agent) {
     const drag = connector.current;
@@ -336,6 +337,7 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
     if (event.type !== "pointerup" || !drag.moved) return;
     const target = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-project-connect-target]");
     if (target) {
+      if (drag.native) { onConnectNative(agent.name, target.dataset.projectConnectTarget); return; }
       const { x, y } = portablePoint(agent);
       onConnectLinkedAgent(agent.id, target.dataset.projectConnectTarget,
         { x: clamp(x, -20000, 20000), y: clamp(y, -20000, 20000) }).catch(() => {});
@@ -369,6 +371,8 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
         <circle r="480" fill="url(#project-aura)" /><g className="graph-orbits" fill="none"><ellipse rx="330" ry="235" /><ellipse rx="490" ry="355" /><ellipse rx="185" ry="310" transform="rotate(-35)" /><path d="M-750 0H750M0-600V600" strokeDasharray="3 14" /></g>
         {families.map((family) => <React.Fragment key={family.name}>
           {hasProject && <path className={`graph-edge graph-agent-edge ${family.working ? "is-live" : ""}`} d={curvedLink(hub, family.center)} />}
+          {projectNodes.filter(entry => nativeLinks?.[family.name]?.includes(entry.id)).map(entry =>
+            <path key={entry.id} className="graph-edge graph-agent-edge" d={curvedLink(port(family), projectPointAt(entry.id, entry))} />)}
           {family.children.map((child) => <path key={child.id} className={`graph-edge graph-worker-edge ${isActive(child) ? "is-live" : ""}`} d={curvedLink(family.center, child.center)} />)}
         </React.Fragment>)}
         {portable.map(agent => agent.parents.map(parent =>
@@ -385,7 +389,7 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
       </div>}
       {projectNodes.map((entry) => {
         const { x, y } = projectPointAt(entry.id, entry);
-        return <div key={entry.id} data-workspace-project={entry.id} data-project-connect-target={entry.canvas ? entry.id : undefined}
+        return <div key={entry.id} data-workspace-project={entry.id} data-project-connect-target={entry.id}
           className={`project-core${connection?.target === entry.id ? " connection-target" : ""}`} style={{ left: x - 88, top: y - 88 }}
           onContextMenu={(event) => openMenu(event, null, null, null, true, entry)}>
           <span className="project-core-ring" aria-hidden="true" />
@@ -414,17 +418,22 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
             <span className="graph-agent-glyph"><Sparkles size={20} /></span><span className="graph-agent-copy"><strong>{agent.name}</strong><small>{agent.parent?.name || "Local agent"}</small></span>
           </button>
           <button type="button" className="graph-node-menu" aria-label={`Actions for ${agent.name}`} aria-haspopup="menu" onClick={actions}><MoreHorizontal size={17} /></button>
-          {!agent.preview && <button type="button" className="graph-connection-handle" aria-label={`Connect ${agent.name} to a project`} title="Drag to a project. Click to choose a project."
+          <button type="button" className="graph-connection-handle" aria-label={`Connect ${agent.name} to a project`} title="Drag to a project. Click to choose a project."
             onPointerDown={(event) => startConnection(event, agent)} onPointerMove={updateConnection}
             onPointerUp={(event) => finishConnection(event, agent)} onPointerCancel={(event) => finishConnection(event, agent)}
             onLostPointerCapture={(event) => finishConnection(event, agent)}
-            onClick={(event) => activateNode(event, () => onSelectLinkedAgent(agent.id))}><Link2 size={12} /></button>}
+            onClick={(event) => activateNode(event, () => onSelectLinkedAgent(agent.id))}><Link2 size={12} /></button>
         </article>;
       })}
       {families.map((family, index) => <React.Fragment key={family.name}><article className={`graph-agent ${selectedAgent === family.name ? "is-selected" : ""} ${family.working ? "is-working" : ""}`} data-agent-index={index} aria-label={family.name} style={{ left: family.x, top: family.y }}>
         <button className="graph-agent-button" onPointerDown={(event) => start(event, family)} onClick={(event) => activateNode(event, () => onSelect(family.name, "properties"))} onContextMenu={(event) => openMenu(event, family.name)} onKeyDown={(event) => keyboardMenu(event, family.name)} aria-label={`Select ${family.name}`} aria-pressed={selectedAgent === family.name}>
           <span className="graph-agent-glyph"><Sparkles size={20} /></span><span className="graph-agent-copy"><strong>{family.name}</strong><Status value={family.state?.status} activity={family.state?.activity} /><TokenCount usage={usage?.[family.name]?.total} label="Agent and subagents" /></span>
         </button><button className="graph-node-menu" aria-label={`Actions for ${family.name}`} aria-haspopup="menu" onClick={(event) => openMenu(event, family.name)}><MoreHorizontal size={17} /></button>
+        <button type="button" className="graph-connection-handle" aria-label={`Connect ${family.name} to a project`} title="Drag to connect to a project"
+          onPointerDown={event => startConnection(event, family)} onPointerMove={updateConnection}
+          onPointerUp={event => finishConnection(event, family)} onPointerCancel={event => finishConnection(event, family)}
+          onClick={event => { if (!suppressClick.current) setChooseProject(family.name); suppressClick.current = false; }}>
+          <Link2 size={12} /></button>
         <SkillLights skills={family.skills} onSelect={() => onSelect(family.name, "skills")} />
         {renderProfile?.(family.name)}
       </article>
@@ -437,6 +446,11 @@ export function Constellation({ treeOpen, onToggleTree, agents, states, clients,
         </div>)}
       </React.Fragment>)}
     </div>
+    {chooseProject && <div className="constellation-menu" role="dialog" aria-label="Connect to project">
+      {projects.map(entry => <button key={entry.id} onClick={() => { onConnectNative(chooseProject, entry.id); setChooseProject(""); }}>{entry.name}</button>)}
+      {!projects.length && <span>Create a project first.</span>}
+      <button onClick={() => setChooseProject("")}>Close</button>
+    </div>}
     <div className="canvas-heading"><span className="eyebrow"><span className="live-dot" /> LIVE CONSTELLATION</span><p>{agents.length ? "A shared orbit. Independent minds." : "Your next idea starts with one agent."}</p></div>
     <div className="graph-search"><Search size={16} /><input type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Find an agent" placeholder="Find an agent…" onKeyDown={(event) => { if (event.key === "Escape") setQuery(""); if (event.key === "Enter" && searchResults[0]) { event.preventDefault(); focusFamily(searchResults[0]); } }} />
       {!!query.trim() && <div className="graph-search-results">{searchResults.map((family) => <button key={family.name} onClick={() => focusFamily(family)}><Sparkles size={14} /><span>{family.name}</span><Status value={family.state?.status} activity={family.state?.activity} /></button>)}{!searchResults.length && <p>No matching agents.</p>}</div>}

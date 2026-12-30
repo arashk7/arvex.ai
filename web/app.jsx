@@ -854,6 +854,7 @@ function Workbench({ api, onDisconnect, portableAgent }) {
   const health = useData(api, "/health");
   const listing = useLiveData(api, rootPath, 3000, revision);
   const canvasProject = useLiveData(api, "/v1/workbench/project", 3000, revision);
+  const nativeLinks = useLiveData(api, "/v1/workbench/linked-native", 5000, revision);
   const projects = canvasProject.data?.projects || [];
   const linkedAgents = canvasProject.data?.linked_agents || [];
   const liveWork = useLiveData(api, "/v1/workbench", 1500, workRevision);
@@ -988,7 +989,12 @@ function Workbench({ api, onDisconnect, portableAgent }) {
     }
   }
   const moveLinkedAgent = (id, point) => updateLinkedAgent(id, "/placement", point);
-  const connectLinkedAgent = (id, project, position) => updateLinkedAgent(id, "", { project, position });
+  async function connectLinkedAgent(id, project, position) {
+    if (id === "direct") {
+      const definition = await api("/v1/workbench/linked-agents/direct");
+      await deploy(definition.source, position, project);
+    } else await updateLinkedAgent(id, "", { project, position });
+  }
   function openProjectEditor(entry, section = "details") {
     const projectEditor = entry?.id || "";
     setWorkflowAgent("");
@@ -1051,6 +1057,12 @@ function Workbench({ api, onDisconnect, portableAgent }) {
   return <main className={`constellation-workspace ${studioOpen ? "workflow-open" : ""}${(focused?.agent || focused?.linkedAgent) && !studioOpen ? " with-agent-sidebar" : ""}`}>
     <Constellation treeOpen={treeOpen} onToggleTree={() => setTreeOpen((value) => !value)} clients={clients} agents={agents} states={states.map((state) => ({ ...state, skills: [], subagents: [] }))} usage={usage.data?.agents} project={project} projectName={projectName} hasProject={Boolean(canvasProject.data?.project)} projects={projects} hubPosition={canvasProject.data?.project?.position} canCreateProject onEditProject={openProjectEditor} ready={Boolean(listing.data && canvasProject.data)} selectedAgent={!selectedAgent?.projectId ? selectedAgent?.name : null} placementRequest={placementRequest}
       linkedAgents={linkedAgents} selectedLinkedAgent={focused?.linkedAgent} onSelectLinkedAgent={openLinkedAgent}
+      nativeLinks={nativeLinks.data || {}} onConnectNative={async (name, project) => {
+        try {
+          await api("/v1/workbench/linked-native", { method: "POST", data: { name, project } });
+          refresh();
+        } catch (error) { setWorkError(error.message); }
+      }}
       onMoveLinkedAgent={moveLinkedAgent} onConnectLinkedAgent={connectLinkedAgent}
       renderProfile={name => <ProfilePins name={name} api={api} profileKey={profileKey(name)} />}
       onSelect={open} onSelectChild={openWorker} onSelectClient={openClient} onDeleteChild={removeChild} onCreate={create} onCreateProject={createProject} onDeleteNode={deleteNode} onSettings={() => open("", "channels")} workflowAgent={workflowAgent} studioOpen={studioOpen} onDropAgent={deploy} onMoveAgent={savePlacement} onMoveProject={saveProjectPlacement}>

@@ -183,6 +183,9 @@ class Workbench:
         if not isinstance(workspace, str) or len(workspace) > 4096:
             raise ArvexError("Choose a workspace directory.")
         agent = self.agent(target)
+        if self.canvas:
+            from .canvas_peers import with_canvas_peers
+            agent = with_canvas_peers(agent, self.canvas)
         evaluation = None
         if case_name is not None:
             evaluation = next((case for case in agent.data.get("evaluations", ()) if case["name"] == case_name), None)
