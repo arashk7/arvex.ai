@@ -2,9 +2,15 @@
   "name": "arvex-ui",
   "private": true,
   "scripts": {
-    "build": "node build.mjs && esbuild app.jsx --bundle --minify --outfile=../src/arvex_server/gui_assets/workbench.js && tailwindcss --input=style.css --content='./*.jsx' --minify --output=../src/arvex_server/gui_assets/workbench.css"
+    "build": "node build.mjs && esbuild app.jsx --bundle --minify --supported:template-literal=false --outfile=../src/arvex_server/gui_assets/workbench.js && tailwindcss --input=style.css --content='./*.jsx' --minify --output=../src/arvex_server/gui_assets/workbench.css"
   },
   "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-python": "6.2.1",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.5",
+    "@xyflow/react": "12.10.2",
     "lucide-react": "0.294.0",
     "react": "18.3.1",
     "react-dom": "18.3.1"

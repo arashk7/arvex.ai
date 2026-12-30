@@ -1,5 +1,16 @@
 # Versions
 
+## Unreleased
+
+- Restore the 0.12.0 project workbench and Agent Studio as the default GUI. Open the schema 2 canvas with `arvex gui --compact`.
+
+- Create and install definitions with `arvex agent create` and `arvex agent install`. Open a canvas with `arvex gui`.
+- Register and run developer-provided Python functions with validated arguments, approvals, and private run traces.
+- Edit only the step limit during a run. Scope changes to the current run or save them for later runs.
+- Use schema version 2 for new definitions and preserve the local registry, conversation memory, and knowledge retrieval.
+- Save canvas projects and agent placements in `arvex.json` only after a workspace change. Open the full Agent Editor from an agent’s actions.
+- Release Arvex under Apache-2.0. Retire the older workbench, remote client, delegation, channels, and plugin platform.
+
 ## 0.12.0
 
 - Open portable agents in the dedicated Agent Studio and author isolated Python components from per-section templates.

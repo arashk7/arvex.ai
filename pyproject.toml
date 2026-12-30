@@ -4,46 +4,59 @@ build-backend = "hatchling.build"
 
 [project]
 name = "arvex"
-version = "0.6.0"
-description = "CLI-first agent packages and plugins with a shared visual workbench"
+version = "0.13.0.dev0"
+description = "Local agent canvas and Python toolkit for building and running configurable agents"
 readme = "README.md"
 requires-python = ">=3.11"
-# Claude Console sign-in also requires Anthropic's standalone `ant` executable
-# on the Arvex host's PATH. It is installed separately, not through pip/uv;
-# the PyPI packages `anthropic` and `anthropic-cli` do not supply this executable.
-# See the "Claude CLI installation" project URL below for official instructions.
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 dependencies = [
-    "PyJWT[crypto]>=2.10.1,<3",
     "anyio>=4.5,<5",
-    "arvex-clt>=0.6,<0.7",
     "fastapi>=0.115,<1",
+    "mcp>=2,<3",
+    "PyJWT[crypto]>=2.10.1,<3",
+    "uvicorn>=0.30,<1",
     "filelock>=3.16,<5",
     "jsonschema>=4.26,<5",
-    "mcp>=2,<3",
     "referencing>=0.37,<1",
     "sqlite-vec>=0.1.9,<0.2",
-    "uvicorn>=0.30,<1",
 ]
 
-[project.optional-dependencies]
-# Official SDK wheels bundle Claude Code, used for Claude account sign-in.
-claude-account = ["claude-agent-sdk>=0.2.191,<0.3"]
-
 [project.scripts]
-arvex = "arvex_server.cli:main"
+arvex = "arvex.cli:main"
 
-[project.urls]
-"Claude CLI installation" = "https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart"
-
-[tool.uv.workspace]
-members = ["packages/arvex-clt"]
-
-[tool.uv.sources]
-arvex-clt = { workspace = true }
+[tool.hatch.build]
+include = [
+    "/src/arvex/*.py",
+    "/src/arvex/templates/**",
+    "/src/arvex/ui/**",
+    "/src/arvex_server/**",
+    "/src/arvex_clt/**",
+    "/web/*.jsx",
+    "/web/*.css",
+    "/web/*.html",
+    "/web/*.mjs",
+    "/web/package*.json",
+    "/examples/image-counter/**",
+    "/examples/workflow-node/**",
+    "/docs/agent-platform.md",
+    "/docs/agent-studio.md",
+    "/docs/workflows.md",
+    "/docs/dependency-licenses.md",
+    "/docs/architecture-alignment.md",
+    "/docs/platform-readiness.md",
+    "/docs/extension-authoring.md",
+    "/tests/**",
+    "/README.md",
+    "/VERSIONS.md",
+]
+exclude = ["**/__pycache__/**"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/arvex", "src/arvex_server"]
+sources = ["src"]
+only-packages = true
 
-[tool.hatch.build.targets.sdist]
-include = ["/src", "/web", "/demo", "/docs", "/README.md", "/VERSIONS.md"]
-exclude = ["/web/node_modules"]
+[tool.hatch.build.targets.wheel.force-include]
+"src/arvex/ui" = "arvex/ui"
+"src/arvex/templates" = "arvex/templates"
+"src/arvex_server/gui_assets" = "arvex_server/gui_assets"

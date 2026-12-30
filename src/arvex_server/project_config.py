@@ -10,13 +10,14 @@ from filelock import FileLock
 
 from .provider import NoRedirect, _json_response
 from .models import connection_key, model_tiers as effective_model_tiers, openai_key, validate_model_tiers
+from .registry import API_VERSION
 from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json
 
 
 def provider_root(project):
     from .agent import is_agent_directory, load_package_agent
 
-    if is_agent_directory(project) and "schema_version" in read_json(project / "agent.json"):
+    if is_agent_directory(project) and read_json(project / "agent.json").get("schema_version") == API_VERSION:
         return load_package_agent(project).config_dir
     return config_directory(project / ".arvex")
 
@@ -24,7 +25,7 @@ def provider_root(project):
 def sandbox_policy_root(project):
     from .agent import is_agent_directory, load_package_agent
 
-    if is_agent_directory(project) and "schema_version" in read_json(project / "agent.json"):
+    if is_agent_directory(project) and read_json(project / "agent.json").get("schema_version") == API_VERSION:
         return load_package_agent(project).sandbox_policy_directory
     return project
 

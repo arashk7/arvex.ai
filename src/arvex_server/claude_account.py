@@ -164,6 +164,7 @@ def saved_accounts():
 class ClaudeAccountProvider:
     def __init__(self, model=DEFAULT_MODEL, account="default"):
         self.model, self.account, self.provider = model, account, "claude_account"
+        self.request_timeout = 120
 
     def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         self.last_usage = {}
@@ -196,7 +197,7 @@ class ClaudeAccountProvider:
                 "--settings", '{"disableAllHooks":true,"forceLoginMethod":"claudeai","enableAllProjectMcpServers":false}',
                 "--disable-slash-commands", "--no-chrome", "--permission-mode", "dontAsk",
                 "--no-session-persistence", "--max-turns", "3",
-            ], self.account, stdin=prompt, cwd=directory, timeout=120, stream=bool(images))
+            ], self.account, stdin=prompt, cwd=directory, timeout=self.request_timeout, stream=bool(images))
         self.last_usage = usage_counts(data.get("usage"), claude=True)
         if code != 0 or data.get("is_error") or data.get("subtype") != "success":
             raise ArvexError("Claude account request did not complete. Check your plan's usage or reconnect. "

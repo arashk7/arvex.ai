@@ -85,15 +85,6 @@ def resolve_target(target=None):
     return load_package_agent(Registry().locate("agent", target))
 
 
-def workbench_target(target):
-    if "/" in target or target in (".", ".."):
-        directory = Path(target).expanduser().resolve()
-        if not directory.is_dir():
-            raise ArvexError(f"Workbench directory does not exist: {target}")
-        return directory
-    return resolve_target(target).path
-
-
 def run_command(args):
     from arvex_clt.tools.permissions import console_approval
     from .channels.catalog import require_channel

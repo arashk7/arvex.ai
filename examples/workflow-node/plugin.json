@@ -1,0 +1,23 @@
+{
+  "id": "workflow-sample",
+  "name": "workflow-sample",
+  "version": "0.1.0",
+  "api_version": 1,
+  "capabilities": ["workflow_node"],
+  "entry_points": {"workflow_node": "arvex_workflow_sample:run"},
+  "permissions": {"filesystem": false, "network": false, "subprocess": false, "external_actions": false},
+  "dependencies": [],
+  "workflow_nodes": {
+    "prefix": {
+      "label": "Prefix text",
+      "inputs": {"value": "string"},
+      "outputs": {"value": "string"},
+      "settings": {
+        "type": "object",
+        "properties": {"prefix": {"type": "string", "title": "Prefix", "maxLength": 120}},
+        "required": ["prefix"],
+        "additionalProperties": false
+      }
+    }
+  }
+}

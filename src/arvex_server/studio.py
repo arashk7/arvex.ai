@@ -11,6 +11,7 @@ from .registry import regular, resource_files, valid_name
 from .settings import ArvexError, read_json, write_json, write_text
 from .context_layout import RESERVE, VOLUMES, default_layout, validate_layout
 from . import loop_plan
+from . import agent_resources
 
 
 SECTIONS = {
@@ -159,7 +160,7 @@ def studio_state(agent):
 
     data = read_json(agent.path / "agent.json")
     limits = {key: data.get(key, default) for key, default in (("max_model_calls", 32), ("timeout_seconds", 240), ("context_limit", 64000))}
-    context = data.get("context_layout")
+    context = agent_resources.context(agent.path, data)
     loop = loop_plan.read_graph(agent.path) if agent.packaged else loop_plan.default_graph()
     return {"name": data.get("name", agent.name), "path": str(agent.path), "packaged": agent.packaged,
             "sections": catalog(), "components": component_entries(agent.path, data) if agent.packaged else [],
@@ -253,7 +254,12 @@ def save_studio_settings(agent, *, layout=None, limits=None, record_actions=None
     with agent.definition_lock():
         agent.check_identity()
         path = agent.path / "agent.json"
-        write_json(path, {**read_json(path), **fields})
+        data = {**read_json(path), **fields}
+        if layout is not None:
+            context = data.pop("context_layout")
+            agent_resources.write_configuration(agent.path, data, {"context": context})
+        else:
+            write_json(path, data)
     return studio_state(agent)
 
 
@@ -268,9 +274,9 @@ def save_loop(agent, graph, expected):
         agent.check_identity()
         if expected != revision(loop_plan.read_graph(agent.path)):
             raise TurnConflict("The Loop changed in another window. Reload Studio before saving.")
-        path = loop_plan.graph_path(agent.path)
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        write_json(path, graph)
+        data = read_json(agent.path / "agent.json")
+        data.pop("loop", None)
+        agent_resources.write_configuration(agent.path, data, {"loop": graph})
     return studio_state(agent)
 
 

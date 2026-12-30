@@ -7,11 +7,11 @@ import re
 import time
 from uuid import uuid4
 
+from .model_context import ContextBuilder, DEFAULT_CONTEXT_LIMIT
 from .settings import ArvexError
 from .workflow import WorkflowStore
 
 
-DEFAULT_CONTEXT_LIMIT = 64_000
 _ARTIFACT_LIMIT = 128_000
 _TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens", "cache_creation_input_tokens", "total_tokens")
 
@@ -229,53 +229,6 @@ class ExecutionTrace:
                 db.execute("DELETE FROM model_calls WHERE created < ? OR id NOT IN "
                            "(SELECT id FROM model_calls ORDER BY id DESC LIMIT 2000)", (time.time() - 30 * 86400,))
 
-
-class ContextBuilder:
-    """Keep the latest request and loaded skills intact; evict older evidence first."""
-    def __init__(self, messages, limit=DEFAULT_CONTEXT_LIMIT):
-        if type(limit) is not int or not 16_000 <= limit <= 256_000:
-            raise ArvexError("context_limit must be between 16,000 and 256,000 characters.")
-        self.limit = limit
-        self.entries = [(dict(message), index == len(messages) - 1, None) for index, message in enumerate(messages)]
-
-    def append(self, message, *, pinned=False, artifact=None):
-        self.entries.append((message, pinned, artifact))
-
-    @staticmethod
-    def text_fields(message):
-        # Images have their own upload limits and are counted in provider usage.
-        return {key: value for key, value in message.items() if key != "images"}
-
-    def build(self, instructions, draft=None, *, schema=None):
-        overhead = len(instructions) + len(draft or "") + len(json.dumps(schema or {}, ensure_ascii=False)) + 2048
-        chosen = {index for index, (_, pinned, _) in enumerate(self.entries) if pinned}
-        if self.entries:
-            chosen.add(len(self.entries) - 1)
-        size = overhead + sum(len(self.entries[index][0]["content"]) for index in chosen)
-        if size > self.limit:
-            raise ArvexError("Required instructions, current request, or latest result exceed context_limit. "
-                             "Increase the limit or request a smaller result; mandatory instructions were preserved.")
-        omitted = []
-        for index in range(len(self.entries) - 1, -1, -1):
-            if index in chosen:
-                continue
-            message, _, artifact = self.entries[index]
-            length = len(json.dumps(self.text_fields(message), ensure_ascii=False))
-            if size + length <= self.limit:
-                chosen.add(index)
-                size += length
-            elif artifact:
-                omitted.append(artifact)
-        messages = [message for index, (message, _, _) in enumerate(self.entries) if index in chosen]
-        if omitted:
-            note = "Earlier tool evidence omitted to fit the context budget. Read using read_artifact: " + ", ".join(omitted[:20])
-            # The fixed reserve covers this bounded index and message framing.
-            messages.insert(0, {"role": "user", "content": note})
-        selected = overhead - 2048 + len(json.dumps([self.text_fields(message) for message in messages], ensure_ascii=False))
-        if selected > self.limit:
-            raise ArvexError("Context framing exceeds context_limit; increase the limit.")
-        return messages, {"limit_characters": self.limit, "selected_characters": selected,
-                          "included_messages": len(chosen), "omitted_messages": len(self.entries) - len(chosen)}
 
 
 class SummaryProvider:

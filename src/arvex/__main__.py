@@ -1,3 +1,3 @@
-from arvex_server.cli import main
+from .cli import main
 
 raise SystemExit(main())

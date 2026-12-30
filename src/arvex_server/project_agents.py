@@ -7,24 +7,29 @@ from uuid import uuid4
 
 from filelock import FileLock
 
+from .project_directory import canvas_document, canvas_lock, canvas_manifest
 from .registry import Registry, private_directory, regular, runtime_directory, validate_agent, valid_name
 from .settings import ArvexError, read_json, shared_settings, write_json
 from .studio import argument_values, validate_arguments
 
 
-def _index(project):
-    root = project / ".arvex"
-    path = root / "project-agents.json"
-    if root.is_symlink() or path.is_symlink():
-        raise ArvexError("Project agent settings cannot be symbolic links.")
-    return path
-
-
 def instances(project):
-    try:
-        return read_json(_index(project)).get("agents", {})
-    except FileNotFoundError:
-        return {}
+    document = canvas_document(canvas_manifest(project))
+    if "agents" in document:
+        agents = document["agents"]
+        if not isinstance(agents, dict):
+            raise ArvexError("Canvas agent placements must be an object.")
+        return agents
+    legacy = project / ".arvex" / "project-agents.json"
+    if legacy.parent.is_symlink():
+        raise ArvexError("Project agent settings cannot be symbolic links.")
+    if legacy.exists() or legacy.is_symlink():
+        return read_json(regular(legacy)).get("agents", {})
+    return {}
+
+
+def _write_instances(path, agents):
+    write_json(path, {**canvas_document(path), "agents": agents})
 
 
 def _folders_file():
@@ -132,9 +137,8 @@ def add_instance(project, source, x, y):
     reference = next((record for record in library()["agents"] if record["id"] == source), None)
     if reference is None:
         raise ArvexError("Choose an agent from the library.")
-    index = _index(project)
-    index.parent.mkdir(mode=0o700, exist_ok=True)
-    with FileLock(index.with_suffix(".lock"), mode=0o600):
+    index = canvas_manifest(project)
+    with canvas_lock(index):
         loaded = instances(project)
         names = set(agent_names(project))
         name = reference["name"]
@@ -145,48 +149,78 @@ def add_instance(project, source, x, y):
         item = {"id": uuid4().hex, "definition_id": reference["definition_id"], "definition": reference,
                 "arguments": {}, "model": "", "x": x, "y": y}
         loaded[name] = item
-        write_json(index, {"agents": loaded})
+        _write_instances(index, loaded)
     return {"name": name, "position": {"x": x, "y": y}}
 
 
+PUBLIC_PROPERTIES = ("model", "arguments", "channels")
+
+
+def validate_public_properties(fields):
+    if (not isinstance(fields, list) or any(field not in PUBLIC_PROPERTIES for field in fields)
+            or len(fields) != len(set(fields))):
+        raise ArvexError("Choose unique Properties fields from model, arguments, and channels.")
+    return fields
+
+
 def properties(agent):
-    from .models import model_tiers, selected_model
+    from .models import model_tiers, selected_model, uses_custom_model
     from .channels.catalog import channel_options, disabled_channels, project_channels
 
     data = read_json(agent.path / "agent.json")
-    definitions = validate_arguments(data.get("arguments", {})) if agent.packaged else {}
+    exposed = validate_public_properties(data.get("public_properties", list(PUBLIC_PROPERTIES)))
+    definitions = validate_arguments(data.get("arguments", {})) if agent.packaged and "arguments" in exposed else {}
     item = agent.instance or {}
     shared = shared_settings(agent.config_dir)
     model = selected_model(agent.config_dir, data, shared)
-    return {"name": agent.name, "definition": data.get("name", agent.name), "instance": bool(agent.instance),
+    tiers = {} if data.get("max_cost_usd") else {tier: value for tier, value in model_tiers(agent.config_dir, shared).items() if value}
+    view = {"public_properties": exposed, "name": agent.name, "definition": data.get("name", agent.name), "instance": bool(agent.instance),
+            "version": data.get("version"), "category": data.get("category"),
             "arguments": definitions, "values": argument_values(definitions, item.get("arguments")),
-            "model": item.get("model", ""), "default_model": model,
+            "model": item.get("model", ""), "default_model": model, "model_tiers": tiers,
+            "model_tier": item.get("model_tier") if agent.instance else (data.get("model_tier", "balanced") if not uses_custom_model(data, shared) else None),
             "models": [model] if data.get("max_cost_usd") else list(dict.fromkeys([model, *model_tiers(agent.config_dir, shared).values()])),
             "channels": channel_options(project_channels(agent.project)), "disabled_channels": item.get("disabled_channels", []),
             "definition_disabled_channels": disabled_channels(data)}
+    if "model" not in exposed:
+        view.update(model="", default_model=None, model_tiers={}, model_tier=None, models=[])
+    if "channels" not in exposed:
+        view.update(channels=[], disabled_channels=[], definition_disabled_channels=[])
+    return view
 
 
 def move_instance(agent, *, x, y):
     if not agent.instance:
         raise ArvexError("Only deployed instances have a saved position.")
-    index = _index(agent.project)
-    with FileLock(index.with_suffix(".lock"), mode=0o600):
+    index = canvas_manifest(agent.project)
+    with canvas_lock(index):
         current = instances(agent.project)
         item = current.get(agent.name)
         if not item or item["id"] != agent.instance["id"]:
             raise ArvexError("This project instance has changed.")
         item.update(x=x, y=y)
-        write_json(index, {"agents": current})
+        _write_instances(index, current)
     return {"x": x, "y": y}
 
 
-def save_properties(agent, *, model, arguments, disabled_channels=None):
+def save_properties(agent, *, model=None, arguments=None, disabled_channels=None, model_tier=None):
     from .channels.catalog import disabled_channels as validate_disabled
 
+    view = properties(agent)
+    requested = {"model": model is not None or model_tier is not None, "arguments": arguments is not None,
+                 "channels": disabled_channels is not None}
+    if any(changed and field not in view["public_properties"] for field, changed in requested.items()):
+        raise ArvexError("This agent does not expose one or more requested Properties fields.")
+    if model_tier is not None and (model or model_tier not in view["model_tiers"]):
+        raise ArvexError("Choose a model tier already configured for the agent.")
     if not agent.instance:
-        raise ArvexError("Add this definition as a project instance to edit public values.")
-    index = _index(agent.project)
-    with FileLock(index.with_suffix(".lock"), mode=0o600):
+        if model_tier is None or arguments or disabled_channels is not None:
+            raise ArvexError("Choose a model tier for this agent definition.")
+        from .configuration import update_configuration
+
+        return properties(update_configuration(agent, model_tier=model_tier))
+    index = canvas_manifest(agent.project)
+    with canvas_lock(index):
         current = instances(agent.project)
         item = current.get(agent.name)
         if not item or item["id"] != agent.instance["id"]:
@@ -194,9 +228,41 @@ def save_properties(agent, *, model, arguments, disabled_channels=None):
         view = properties(agent)
         if model and model not in view["models"]:
             raise ArvexError("Choose a model already configured for the agent.")
-        item["arguments"] = argument_values(view["arguments"], arguments, reject_unknown=True)
-        item["model"] = model
+        if arguments is not None:
+            item["arguments"] = argument_values(view["arguments"], arguments, reject_unknown=True)
+        if requested["model"]:
+            item["model"] = model or ""
+            if model_tier is None:
+                item.pop("model_tier", None)
+            else:
+                item["model_tier"] = model_tier
         if disabled_channels is not None:
             item["disabled_channels"] = validate_disabled({"disabled_channels": disabled_channels})
-        write_json(index, {"agents": current})
+        _write_instances(index, current)
     return properties(instance_agent(agent.project, agent.name, item))
+
+
+def remove_canvas_agent(agent):
+    """Remove a placement or move a project-owned definition to a recoverable folder."""
+    from .workflow import ACTIVE, WorkflowStore
+
+    with agent.definition_lock(), agent.chat_lock(timeout=0):
+        agent.check_identity()
+        if any(task["status"] in ACTIVE for task in WorkflowStore(agent).tasks()):
+            raise ArvexError("Finish or cancel the agent's active work before deleting it.")
+        with FileLock(agent.state_dir / "telegram.lock", timeout=0, mode=0o600):
+            if agent.instance:
+                index = canvas_manifest(agent.project)
+                with canvas_lock(index):
+                    current = instances(agent.project)
+                    if current.get(agent.name, {}).get("id") != agent.instance["id"]:
+                        raise ArvexError("This project instance has changed.")
+                    current.pop(agent.name)
+                    _write_instances(index, current)
+                return {"archived": None}
+            if agent.path not in (agent.project / "agents" / agent.name, agent.project / f".{agent.name}"):
+                raise ArvexError("Only a project-owned agent can be deleted from this canvas.")
+            archive = private_directory(agent.project / ".arvex" / "deleted-agents")
+            destination = archive / (agent.name + "-" + uuid4().hex)
+            agent.path.rename(destination)
+            return {"archived": str(destination)}

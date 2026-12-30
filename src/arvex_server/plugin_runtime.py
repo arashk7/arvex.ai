@@ -62,7 +62,7 @@ except Exception:
 '''
 
 
-def plugin_worker(directory, entry, dependencies, request):
+def plugin_worker(directory, entry, dependencies, request, *, timeout=8):
     sandbox = Path("/usr/bin/bwrap")
     python = Path("/usr/bin/python3")
     sdk = Path(__file__).resolve().parents[1] / "arvex" / "plugin.py"
@@ -83,7 +83,7 @@ def plugin_worker(directory, entry, dependencies, request):
     with TemporaryFile() as stdin:
         stdin.write(payload)
         stdin.seek(0)
-        result = run_process(command, timeout=8, stdin=stdin, env={}, output_limit=64_000)
+        result = run_process(command, timeout=min(8, timeout), stdin=stdin, env={}, output_limit=64_000)
     if result["timed_out"] or result["truncated"]:
         raise ArvexError("The isolated plugin exceeded its execution or output limit.")
     if result["exit_code"]:
@@ -128,7 +128,7 @@ class PluginSet:
     def hosts(self, stage):
         return [name for name, (_, manifest, _) in self.enabled.items() if stage in manifest["entry_points"]]
 
-    def invoke(self, name, stage, payload):
+    def invoke(self, name, stage, payload, *, timeout=None):
         if self.check:
             self.check()
         directory, manifest, settings = self.enabled[name]
@@ -144,7 +144,8 @@ class PluginSet:
 
                 result = invoke_component(directory, self.local[name], request, plugin_worker)
             else:
-                result = plugin_worker(directory, manifest["entry_points"][stage], manifest["dependencies"], request)
+                options = {} if timeout is None else {"timeout": timeout}
+                result = plugin_worker(directory, manifest["entry_points"][stage], manifest["dependencies"], request, **options)
             if self.check:
                 self.check()
             status = "completed"

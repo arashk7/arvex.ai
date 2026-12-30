@@ -34,14 +34,15 @@ def _initialize_state(db):
 
 
 def _initialize(db):
-    try:
-        db.enable_load_extension(True)
+    if not db.execute("SELECT 1 FROM pragma_function_list WHERE name = 'vec_version'").fetchone():
         try:
-            sqlite_vec.load(db)
-        finally:
-            db.enable_load_extension(False)
-    except (AttributeError, sqlite3.Error) as error:
-        raise ArvexError("Agent memory requires Python SQLite with loadable extension support for sqlite-vec.") from error
+            db.enable_load_extension(True)
+            try:
+                sqlite_vec.load(db)
+            finally:
+                db.enable_load_extension(False)
+        except (AttributeError, sqlite3.Error) as error:
+            raise ArvexError("Agent memory requires Python SQLite with loadable extension support for sqlite-vec.") from error
 
     _initialize_state(db)
     db.execute("""CREATE TABLE IF NOT EXISTS memory_passages (
@@ -202,7 +203,7 @@ def _compact(db, previous, cutoff, recap, provider):
     return recent
 
 
-def chat_context(db, query, *, summary_provider):
+def chat_context(db, query, *, summary_provider, history_limit=None):
     """Return recent turns and recalled context inside the caller's write transaction."""
     _initialize(db)
     previous, recap = db.execute("SELECT archived_through, recap FROM memory_state WHERE id = 1").fetchone() or (0, "")
@@ -212,11 +213,15 @@ def chat_context(db, query, *, summary_provider):
     # Once the window fills, compact several turns at once to avoid summarizing on every turn.
     keep = _RECENT_TURNS - 2 if len(newest) > _RECENT_TURNS else _RECENT_TURNS
     recent = []
-    remaining = _RECENT_CHARS
+    remaining = _RECENT_CHARS if history_limit is None else min(history_limit, _RECENT_CHARS)
     for turn_id, message, answer in newest[:keep]:
-        remaining -= len(message) + len(answer)
+        cost = len(message) + len(answer)
+        if history_limit is not None:
+            cost = len(json.dumps([{"role": "user", "content": message}, {"role": "assistant", "content": answer}],
+                                  ensure_ascii=False))
+        remaining -= cost
         if remaining < 0:
-            if not recent:
+            if not recent and history_limit is None:
                 recent.append((turn_id, _excerpt(message, _RECENT_CHARS // 2), _excerpt(answer, _RECENT_CHARS // 2)))
             break
         recent.append((turn_id, message, answer))
@@ -233,16 +238,26 @@ def chat_context(db, query, *, summary_provider):
     return list(reversed(recent)), memory
 
 
-def clear_history(db):
-    """Retain searchable memory, then delete transcript and retry receipts atomically."""
+def compact_history(db, *, summary_provider=None):
+    """Archive recent turns and retain the transcript for history and recall."""
     _initialize(db)
     previous, recap = db.execute("SELECT archived_through, recap FROM memory_state WHERE id = 1").fetchone() or (0, "")
-    latest = db.execute("SELECT COALESCE(MAX(id), 0) FROM turns").fetchone()[0]
-    if latest > previous:
-        _archive(db, previous, latest)
-        recap = _compact(db, previous, latest, recap, provider=None)
-        previous = latest
-    db.execute("INSERT OR REPLACE INTO memory_state(id, archived_through, recap) VALUES (1, ?, ?)", (previous, recap))
+    count, cutoff = db.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM turns WHERE id > ?", (previous,)).fetchone()
+    if count:
+        _archive(db, previous, cutoff)
+        recap = _compact(db, previous, cutoff, recap, summary_provider)
+        db.execute("INSERT OR REPLACE INTO memory_state(id, archived_through, recap) VALUES (1, ?, ?)", (cutoff, recap))
+    return count
+
+
+def compact_message(count):
+    return (f"Compacted {count} conversation {'turn' if count == 1 else 'turns'}. Your chat history is still available."
+            if count else "There are no recent conversation turns to compact.")
+
+
+def clear_history(db):
+    """Retain searchable memory, then delete transcript and retry receipts atomically."""
+    compact_history(db)
     if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'message_receipts'").fetchone():
         db.execute("DELETE FROM message_receipts")
     if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_attachments'").fetchone():
