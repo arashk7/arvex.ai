@@ -3,7 +3,7 @@
 from hashlib import sha256
 import os
 
-from .settings import ArvexError, read_json, shared_settings
+from .settings import CONNECTIONS, ArvexError, shared_settings
 
 
 MODEL_TIERS = ("fast", "balanced", "advanced")
@@ -21,6 +21,8 @@ def connection_key(data):
         return "claude:" + profile
     if account := data.get("chatgpt_account"):
         return "chatgpt:" + account
+    if name := data.get("endpoint"):
+        return "endpoint:" + name
     # Token changes must not silently reuse another connection's assignments.
     return "openai:" + sha256(openai_key(data).encode()).hexdigest()[:16]
 
@@ -43,6 +45,9 @@ def default_model(directory, data=None):
     if account := data.get("chatgpt_account"):
         from .chatgpt import account_record
         return account_record(directory, account).get("model")
+    if name := data.get("endpoint"):
+        from .endpoints import endpoint_record
+        return endpoint_record(data, name)["model"]
     return data["model"]
 
 
@@ -63,7 +68,7 @@ def uses_custom_model(agent_data, data):
     if "model_tier" in agent_data:
         return False
     return agent_data.get("model_source") == "agent" or (
-        "model_source" not in agent_data and not data.get("chatgpt_account") and not data.get("claude_profile") and not data.get("claude_account"))
+        "model_source" not in agent_data and not any(data.get(key) for key in CONNECTIONS))
 
 
 def selected_model(directory, agent_data, data=None, *, fallback=None):

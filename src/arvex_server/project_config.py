@@ -12,7 +12,7 @@ from filelock import FileLock
 from .provider import NoRedirect, _json_response
 from .models import connection_key, model_tiers as effective_model_tiers, openai_key, validate_model_tiers
 from .registry import API_VERSION
-from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json
+from .settings import ArvexError, activate_connection, config_directory, load_credentials, read_json, shared_settings, write_json
 
 
 def provider_root(project):
@@ -102,8 +102,14 @@ def project_configuration(project):
         provider, account = "chatgpt", data["chatgpt_account"]
         record = account_record(root, account)
         model, connected = record.get("model"), bool(record.get("access_token"))
+    elif data.get("endpoint"):
+        from .endpoints import describe, endpoint_record
+        provider, account = "endpoint", data["endpoint"]
+        endpoint = describe(account, endpoint_record(data, account))
+        model, connected = endpoint["model"], True
     tiers = effective_model_tiers(root, data, fallback=model)
-    return {"provider": provider, "account": account, "model": tiers["balanced"],
+    return {**({"endpoint": endpoint} if provider == "endpoint" else {}),
+            "provider": provider, "account": account, "model": tiers["balanced"],
             "model_tiers": tiers, "default_model_tier": "balanced", "connected": connected,
             "theme": data.get("theme", "light"),
             "config_dir": str(root), "available_tools": ["filesystem", "terminal"]}
@@ -130,10 +136,10 @@ def update_project_configuration(project, *, model=None, model_tiers=None, api_k
             return project_configuration(project)
         current = project_configuration(project)
         provider = provider or current["provider"]
-        if provider not in ("openai", "chatgpt", "claude", "claude_account"):
-            raise ArvexError("Choose openai, chatgpt, claude_account, or claude (Console).")
+        if provider not in ("openai", "chatgpt", "claude", "claude_account", "endpoint"):
+            raise ArvexError("Choose openai, chatgpt, claude_account, claude (Console), or endpoint (another LLM API or local model).")
         if api_key is not None and provider != "openai":
-            raise ArvexError("API keys here are for the OpenAI API connection.")
+            raise ArvexError("API keys here are for the OpenAI API connection. Reconnect another service to change its key.")
         if provider == "chatgpt":
             from .chatgpt import account_record, set_model
             selected = account or data.get("chatgpt_account") or "default"
@@ -147,37 +153,42 @@ def update_project_configuration(project, *, model=None, model_tiers=None, api_k
                 if model.strip() not in _available_models(token):
                     raise ArvexError("That model is unavailable for this ChatGPT connection.")
                 set_model(root, selected, model.strip())
-            data["chatgpt_account"] = selected
-            data.pop("claude_profile", None)
-            data.pop("claude_account", None)
+            activate_connection(data, "chatgpt_account", selected)
         elif provider == "claude":
             selected = account or data.get("claude_profile") or "default"
             from .claude import _access_token, DEFAULT_MODEL
             _access_token(selected)
-            data["claude_profile"] = selected
+            activate_connection(data, "claude_profile", selected)
             data["claude_model"] = model.strip() if model else data.get("claude_model", DEFAULT_MODEL)
-            data.pop("chatgpt_account", None)
-            data.pop("claude_account", None)
         elif provider == "claude_account":
             from .claude_account import account_status, DEFAULT_MODEL
             selected = account or data.get("claude_account") or "default"
             if not account_status(selected)["ready"]:
                 raise ArvexError("Connect your Claude account in General settings first.")
-            data["claude_account"] = selected
+            activate_connection(data, "claude_account", selected)
             data["claude_account_model"] = model.strip() if model else data.get("claude_account_model", DEFAULT_MODEL)
-            data.pop("claude_profile", None)
-            data.pop("chatgpt_account", None)
+        elif provider == "endpoint":
+            from .endpoints import endpoint_record
+            selected = account or data.get("endpoint")
+            if not selected:
+                raise ArvexError("Choose a saved LLM connection, or connect a new one in General settings.")
+            record = endpoint_record(data, selected)
+            # Portable agents follow the same everyday model as the Balanced tier.
+            if chosen := model or (model_tiers or {}).get("balanced"):
+                record["model"] = chosen.strip()
+            activate_connection(data, "endpoint", selected)
         else:
-            data.pop("chatgpt_account", None)
-            data.pop("claude_profile", None)
-            data.pop("claude_account", None)
+            activate_connection(data)
             if api_key is not None:
                 data["credentials"]["openai_api_key"] = api_key.strip()
             if model is not None:
                 data["model"] = model.strip()
         configured = dict(data.get("model_tiers", {}))
         key = connection_key(data)
-        if model_tiers is not None:
+        if model_tiers is not None and provider == "endpoint":
+            # Servers may accept models that they do not list.
+            configured[key] = model_tiers
+        elif model_tiers is not None:
             available = available_models(root, settings=data)["models"]
             unavailable = sorted(set(model_tiers.values()) - set(available))
             if unavailable:
@@ -199,6 +210,12 @@ def available_models(directory, *, settings=None):
             raise ArvexError("Reconnect your Claude account in General settings.")
         return {"provider": "claude_account", "models": list(MODEL_ALIASES), "discovery": "runtime_aliases",
                 "note": "Claude Code model aliases; access and usage limits depend on your Claude plan. No Console API discovery is used."}
+    if name := data.get("endpoint"):
+        from .endpoints import endpoint_key, endpoint_record, list_models
+        record = endpoint_record(data, name)
+        models = list_models(record, endpoint_key(data, name, record))
+        return {"provider": "endpoint", "models": sorted(models if models is not None else [record["model"]]), "custom": True,
+                **({"note": "This server does not list its models. Type a model ID."} if models is None else {})}
     if profile := data.get("claude_profile"):
         from .claude import _access_token
         provider, token = "claude", _access_token(profile)

@@ -157,11 +157,14 @@ def read_run(agent, run_id=None):
 
 
 def _provider(agent, demo, workspace=None):
-    """Use the project's saved connection first, then the user's, then an OpenAI API key."""
     if demo:
         return DemoProvider(), ""
+    return connected_provider(agent.data["model"], workspace)
+
+
+def connected_provider(model, workspace=None):
+    """Use the project's saved connection first, then the user's, then an OpenAI API key."""
     user = registry_path() / "provider"
-    model = agent.data["model"]
     for directory in ([Path(workspace) / ".arvex"] if workspace is not None else []) + [user]:
         settings = shared_settings(directory)
         # An OpenAI model ID on a definition cannot be served by a Claude connection, and vice versa.
@@ -179,10 +182,16 @@ def _provider(agent, demo, workspace=None):
             token, connected = credentials(directory, account)
             custom = model != DEFAULT_MODEL and not model.startswith("claude")
             return OpenAIProvider(model if custom else connected, token, chatgpt=True), token
+        if name := settings.get("endpoint"):
+            from arvex_server.endpoints import endpoint_record, provider_for, serves
+
+            selected = provider_for(settings, name, model if serves(endpoint_record(settings, name), model) else None)
+            return selected, selected._token
         if key := load_credentials(directory).get("openai_api_key", "").strip():
             return OpenAIProvider(model, key), key
     raise ArvexError("Set OPENAI_API_KEY or run arvex setup --prompt-key before starting a live run. "
-                     "Use arvex setup --user with --openai, --claude, or --claude-account to connect an account.")
+                     "Use arvex setup --user with --openai, --claude, or --claude-account to connect an account, "
+                     "or arvex setup --user --llm for a local model or another LLM API.")
 
 
 def _redact(value, secret):

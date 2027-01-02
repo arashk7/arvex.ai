@@ -23,7 +23,7 @@ def configuration(agent):
     """Return agent settings and a credential-free description of effective settings."""
     data = read_json(agent.path / "agent.json")
     shared = shared_settings(agent.config_dir)
-    provider = "claude_account" if shared.get("claude_account") else "claude" if shared.get("claude_profile") else "chatgpt" if shared.get("chatgpt_account") else "openai"
+    provider = "claude_account" if shared.get("claude_account") else "claude" if shared.get("claude_profile") else "chatgpt" if shared.get("chatgpt_account") else "endpoint" if shared.get("endpoint") else "openai"
     custom = uses_custom_model(data, shared)
     source = "agent" if custom else "shared"
     tiers = model_tiers(agent.config_dir, shared)

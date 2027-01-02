@@ -9,6 +9,7 @@ import { AgentPlugins, StoredApprovals } from "./agent-packages";
 import { AgentStudio, StudioLayout } from "./agent-studio";
 import { InstanceProperties, ProjectAgentLibrary } from "./project-agents";
 import { WorkbenchTerminal } from "./workbench-terminal";
+import { LLMConnection } from "./llm-connection";
 import { ProjectEditor } from "./project-editor";
 import { WorkflowEditor } from "./workflow-editor";
 import { LoopEditor } from "./studio-loop";
@@ -469,13 +470,15 @@ function ModelTierSettings({ api, revision, values, onChange, disabled }) {
       <button type="button" className="quiet-button" disabled={disabled || listing.loading} onClick={() => setRefresh((value) => value + 1)}>Refresh models</button></div>
     {listing.data?.note && <p className="field-note">{listing.data.note}</p>}
     {listing.data?.provider === "chatgpt" && <p className="field-note">These models come from your ChatGPT plan. Select OpenAI API key under LLM connection to see your API models.</p>}
+    {listing.data?.custom && <datalist id="tier-models">{models.map((model) => <option key={model} value={model} />)}</datalist>}
     {modelTiers.map(([tier, label, description]) => <div key={tier} className="model-field"><label htmlFor={`model-${tier}`}>{label}</label>
+      {listing.data?.custom ? <input className="model-input" id={`model-${tier}`} list="tier-models" autoComplete="off" spellCheck={false} value={values[tier] || ""} disabled={disabled} onChange={(event) => onChange({ ...values, [tier]: event.target.value })} /> :
       <select id={`model-${tier}`} value={values[tier] || ""} disabled={disabled || listing.loading || !listing.data} onChange={(event) => onChange({ ...values, [tier]: event.target.value })}>
         {!values[tier] && <option value="">Select a model</option>}
         {values[tier] && !models.includes(values[tier]) && <option value={values[tier]} disabled>{values[tier]} (unavailable to this connection)</option>}
         {lightweight.size > 0 && <optgroup label="Lightweight models">{Array.from(lightweight, (model) => <option key={model} value={model}>{model}</option>)}</optgroup>}
         {otherOptions}
-      </select><p className="field-note">{description}</p>
+      </select>}<p className="field-note">{description}</p>
     </div>)}
   </section>;
 }
@@ -626,13 +629,16 @@ function GeneralForm({ api, config }) {
   const [notice, setNotice] = useState("");
   const [revision, setRevision] = useState(0);
   const [authBusy, setAuthBusy] = useState(false);
-  const connected = React.useCallback((updated) => {
-    setSaved(updated); setFields((current) => ({ ...updated, theme: current.theme })); setApiKey(""); setRevision((value) => value + 1); setNotice("Connected");
+  const [local, setLocal] = useState(config.endpoint?.local ?? true);
+  const connected = React.useCallback((updated, message = "Connected") => {
+    setSaved(updated); setFields((current) => ({ ...updated, theme: current.theme })); setApiKey(""); setRevision((value) => value + 1); setNotice(message);
+    if (updated.endpoint) setLocal(updated.endpoint.local);
   }, []);
+  const endpoint = fields.provider === "endpoint";
   const change = (key, value) => { setFields((current) => ({ ...current, [key]: value })); setNotice(""); };
   async function save(event) {
     event.preventDefault(); setBusy(true); setError(""); setNotice("");
-    const data = Object.fromEntries(["provider", "account", "theme"].filter((key) => fields[key] && fields[key] !== saved[key]).map((key) => [key, fields[key]]));
+    const data = Object.fromEntries((endpoint ? ["theme"] : ["provider", "account", "theme"]).filter((key) => fields[key] && fields[key] !== saved[key]).map((key) => [key, fields[key]]));
     if (apiKey) data.api_key = apiKey;
     if (JSON.stringify(fields.model_tiers) !== JSON.stringify(saved.model_tiers)) data.model_tiers = fields.model_tiers;
     try {
@@ -646,15 +652,17 @@ function GeneralForm({ api, config }) {
       <label>Theme<select aria-label="Theme" value={fields.theme} onChange={(event) => { change("theme", event.target.value); setTheme(event.target.value); }}>
         <option value="light">Light</option><option value="dark">Dark</option>
       </select><span className="field-note">Preview changes immediately. Save general settings to remember the theme for this project.</span></label>
-      <label>LLM connection<select disabled={authBusy} aria-label="LLM connection" value={fields.provider} onChange={(event) => { const provider = event.target.value; setFields((current) => ({ ...current, provider, account: provider === saved.provider ? saved.account : "default" })); setNotice(""); }}>
+      <label>LLM connection<select disabled={authBusy} aria-label="LLM connection" value={endpoint ? (local ? "local" : "api") : fields.provider} onChange={(event) => { const choice = event.target.value, other = ["local", "api"].includes(choice), provider = other ? "endpoint" : choice; if (other) setLocal(choice === "local"); setFields((current) => ({ ...current, provider, account: provider === saved.provider ? saved.account : "default" })); setNotice(""); }}>
         <option value="openai">OpenAI API key</option><option value="chatgpt">ChatGPT account</option><option value="claude_account">Claude account · subscription</option><option value="claude">Claude Console · API billing</option>
+        <option value="local">Local model · Ollama, LM Studio, and others</option><option value="api">Other LLM API · OpenRouter, Gemini, Groq, and others</option>
       </select></label>
       {fields.provider === "openai" ? <label>API key<input type="password" autoComplete="off" placeholder={saved.connected && saved.provider === "openai" ? "Key configured · enter a new key to replace" : "Enter your API key"}
         value={apiKey} onChange={(event) => setApiKey(event.target.value)} /></label> :
+        endpoint ? <LLMConnection key={local ? "local" : "api"} api={api} local={local} active={saved.provider === "endpoint"} onConnected={connected} onPending={setAuthBusy} /> :
         <><label>Saved account / profile<input disabled={authBusy} list={`saved-${fields.provider}-accounts`} value={fields.account || "default"} onChange={(event) => change("account", event.target.value)} />
           <span className="field-note">Use default for your usual connection. Choose a different label only to add another account or workspace.</span></label>
         <ProviderSignIn key={fields.provider} api={api} provider={fields.provider} account={fields.account || "default"} onConnected={connected} onPending={setAuthBusy} /></>}
-      <p className="field-note">{saved.connected ? `Active connection: ${saved.provider}${saved.account ? ` / ${saved.account}` : ""}` : "No LLM connected yet."} Save a new connection before refreshing its model list.</p>
+      <p className="field-note">{saved.connected ? `Active connection: ${saved.endpoint ? `${saved.endpoint.label} / ${saved.endpoint.model}` : `${saved.provider}${saved.account ? ` / ${saved.account}` : ""}`}` : "No LLM connected yet"}{!endpoint && ". Save a new connection before refreshing its model list."}</p>
       <ModelTierSettings api={api} revision={revision} values={fields.model_tiers} onChange={(tiers) => change("model_tiers", tiers)}
         disabled={fields.provider !== saved.provider || (fields.provider !== "openai" && fields.account !== saved.account) || Boolean(apiKey)} />
       <p className="field-note">Settings directory: {saved.config_dir}</p>

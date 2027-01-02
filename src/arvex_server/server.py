@@ -41,6 +41,7 @@ from arvex_clt.tools.permissions import validate_approval_mode
 from arvex_clt.tools.project_files import ProjectFiles
 from arvex.workspace_commands import execute as execute_workspace
 
+from . import endpoints
 from .agent import agent_names, create_agent, is_agent_directory, load_agent, project_directory, validate_name
 from .attachments import ATTACHMENT_LIMIT, AttachmentInput, decode_attachments
 from .channels.catalog import CHANNELS, agent_disabled_channels, channel_options, project_channels, require_channel
@@ -48,9 +49,11 @@ from .configuration import configuration
 from .project_config import (available_models, project_configuration, provider_root, update_project_configuration,
                              review_sandbox_changes, sandbox_changes, sandbox_configuration, update_sandbox_configuration)
 from .connections import ConnectionManager
+from .endpoints import PRESETS, PROTOCOLS
+from .models import model_tiers
 from .skills import available_skills, project_skill, project_skill_files, save_skill, skill_catalog, skill_metadata
 from .tools.plugins import internet_access
-from .settings import ArvexError, DEFAULT_MODEL, read_json, write_json
+from .settings import ArvexError, DEFAULT_MODEL, read_json, shared_settings, write_json
 from .remote import RemoteTurn, TurnConflict
 from .workflow import MAX_SUBAGENTS, WorkflowStore, project_subagents
 from .execution import execution_report, project_token_usage, recent_runs
@@ -481,11 +484,24 @@ class SubagentReview(BaseModel):
 class ProjectUpdate(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     theme: Literal["light", "dark"] | None = None
-    provider: Literal["openai", "chatgpt", "claude", "claude_account"] | None = None
+    provider: Literal["openai", "chatgpt", "claude", "claude_account", "endpoint"] | None = None
     account: str | None = None
     model: str | None = None
     model_tiers: dict[Literal["fast", "balanced", "advanced"], str] | None = None
     api_key: str | None = None
+
+
+class EndpointDetails(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    preset: Literal[tuple(PRESETS)]
+    name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+    url: str | None = Field(default=None, max_length=500)
+    protocol: Literal[PROTOCOLS] | None = None
+    api_key: str | None = Field(default=None, max_length=4096)
+
+
+class EndpointConnect(EndpointDetails):
+    model: str | None = Field(default=None, max_length=200)
 
 
 class ConnectionStart(BaseModel):
@@ -1254,6 +1270,35 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     @app.post("/v1/sandbox/changes/{session}/{action}")
     def decide_sandbox_changes(session: str, action: Literal["apply", "discard"]):
         return review_sandbox_changes(project, session, action)
+
+    @app.get("/v1/llm")
+    def llm_connections():
+        return {"presets": endpoints.presets(), "saved": endpoints.saved_endpoints(provider_root(project))}
+
+    @app.post("/v1/llm")
+    def connect_llm(body: EndpointConnect):
+        endpoints.connect(provider_root(project), **body.model_dump())
+        return project_configuration(project)
+
+    @app.post("/v1/llm/models")
+    def discover_llm_models(body: EndpointDetails):
+        models = endpoints.discover(shared_settings(provider_root(project)), **body.model_dump())[3]
+        return {"models": models or [], "listed": models is not None}
+
+    @app.post("/v1/llm/check")
+    def check_llm():
+        data = shared_settings(provider_root(project))
+        if not data.get("endpoint"):
+            raise ArvexError("Connect a local model or LLM API first.")
+        provider = endpoints.provider_for(data, data["endpoint"], model_tiers(provider_root(project), data)["balanced"])
+        started = time.monotonic()
+        endpoints.check(provider)
+        return {"model": provider.model, "seconds": round(time.monotonic() - started, 1)}
+
+    @app.delete("/v1/llm/{name}")
+    def remove_llm(name: str):
+        endpoints.remove(provider_root(project), name)
+        return project_configuration(project)
 
     @app.get("/v1/connections")
     def saved_connections():

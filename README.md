@@ -23,6 +23,16 @@ For live runs, connect one account for all your agents:
 arvex setup --user --claude-account   # or --openai for ChatGPT, or --claude for Claude Console
 ```
 
+To use a model on your own computer or any other LLM API, run `arvex setup --user --llm` and choose from the list, or name it directly:
+
+```sh
+arvex setup --user --llm ollama --model llama3.2
+arvex setup --user --llm openrouter --model VENDOR/MODEL
+arvex setup --user --llm custom --url http://127.0.0.1:8000/v1 --model MODEL
+```
+
+In the browser, open **General settings** and choose **Local model** or **Other LLM API**. See [Connect any LLM](docs/llm-connections.md).
+
 To use an OpenAI API key, set `OPENAI_API_KEY` or run `arvex setup --prompt-key`. Connections are stored in private settings outside the agent directory. Model IDs are set per agent, and a connected account uses its own default model when the agent names a model from another provider.
 
 ## Start from a ready-made agent

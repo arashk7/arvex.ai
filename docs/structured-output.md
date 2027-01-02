@@ -4,8 +4,15 @@ Every live provider requests one JSON step using the schema selected for that
 call. OpenAI and ChatGPT use the Responses API's `text.format` with
 `type: "json_schema"` and `strict: true`. Claude Console uses
 `output_config.format`; Claude account uses Claude Code's `--json-schema`.
-An unsupported model or schema produces an error; Arvex does not fall back to
-unconstrained JSON or prose.
+For these connections, an unsupported model or schema produces an error; Arvex
+does not fall back to unconstrained JSON or prose.
+
+[Other LLM APIs and local models](llm-connections.md) request the same schema, but
+some servers cannot enforce one. Arvex then asks for plain JSON and describes the
+schema in the prompt. For these connections only, it removes a leading `<think>`
+block or a Markdown fence around the whole reply, fills in an omitted `path` or
+`content` on a reply that runs no tool, and allows one correction request per step.
+Every reply must still pass the local validation below before anything runs.
 
 The shared step schemas require all declared fields and prohibit extra fields.
 Chat and memory summaries use `status` and `text`. Calls with tools also require

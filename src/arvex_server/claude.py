@@ -235,6 +235,15 @@ class ClaudeProvider:
         self._profile = profile
         self.request_timeout = REQUEST_TIMEOUT
 
+    def _target(self):
+        return "https://api.anthropic.com/v1/messages", {
+            "Content-Type": "application/json", "anthropic-version": "2026-10-21",
+            "Authorization": "Bearer " + _access_token(self._profile)}
+
+    def _unauthorized(self):
+        return ("Claude rejected the connection. Use Reconnect in General settings or "
+                f"arvex setup --claude {self._profile} --reconnect.")
+
     def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         self.last_usage = {}
         if draft is not None:
@@ -254,19 +263,15 @@ class ClaudeProvider:
             "messages": messages,
             "output_config": {"format": {"type": "json_schema", "schema": schema}},
         }
-        token = _access_token(self._profile)
+        url, headers = self._target()
         try:
-            request = Request("https://api.anthropic.com/v1/messages", data=json.dumps(payload).encode(),
-                              headers={"Content-Type": "application/json", "anthropic-version": "2026-10-21",
-                                       "Authorization": "Bearer " + token}, method="POST")
+            request = Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
             with build_opener(NoRedirect).open(request, timeout=self.request_timeout) as response:
                 data = _json_response(response)
         except HTTPError as error:
             error.close()
             if error.code == 401:
-                raise ArvexError(
-                    f"Claude rejected the connection. Use Reconnect in General settings or "
-                    f"arvex setup --claude {self._profile} --reconnect.") from None
+                raise ArvexError(self._unauthorized()) from None
             raise ArvexError(f"Claude request failed (HTTP {error.code}).") from None
         except (URLError, OSError, ValueError):
             raise ArvexError("Could not complete the Claude request.") from None

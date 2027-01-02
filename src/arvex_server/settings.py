@@ -50,6 +50,17 @@ def shared_settings(directory):
     return data
 
 
+CONNECTIONS = ("claude_account", "claude_profile", "chatgpt_account", "endpoint")
+
+
+def activate_connection(data, key=None, value=None):
+    """Select one connection; without a key, the OpenAI API key applies."""
+    for name in CONNECTIONS:
+        data.pop(name, None)
+    if key is not None:
+        data[key] = value
+
+
 def setup(directory: str | Path | None = None, *, api_key: str | None = None,
           model: str | None = None, openai: bool | None = None, claude: bool = False,
           account: str = "default", reconnect: bool = False, claude_account: bool = False) -> Path:
@@ -68,9 +79,7 @@ def setup(directory: str | Path | None = None, *, api_key: str | None = None,
         from .claude_account import DEFAULT_MODEL as ACCOUNT_MODEL, connect
         connect(account, **({"reconnect": True} if reconnect else {}))
         data = shared_settings(root)
-        data.pop("chatgpt_account", None)
-        data.pop("claude_profile", None)
-        data["claude_account"] = account
+        activate_connection(data, "claude_account", account)
         data["claude_account_model"] = model.strip() if model is not None else data.get("claude_account_model", ACCOUNT_MODEL)
         write_json(root / "config.json", data)
         return root
@@ -79,9 +88,7 @@ def setup(directory: str | Path | None = None, *, api_key: str | None = None,
 
         connect(account, **({"reconnect": True} if reconnect else {}))
         data = shared_settings(root)
-        data.pop("chatgpt_account", None)
-        data.pop("claude_account", None)
-        data["claude_profile"] = account
+        activate_connection(data, "claude_profile", account)
         data["claude_model"] = model.strip() if model is not None else data.get("claude_model", DEFAULT_CLAUDE_MODEL)
         write_json(root / "config.json", data)
         return root
@@ -91,19 +98,19 @@ def setup(directory: str | Path | None = None, *, api_key: str | None = None,
         connect(root, account, model.strip() if model is not None else None,
                 **({"reconnect": True} if reconnect else {}))
         data = shared_settings(root)
-        data.pop("claude_profile", None)
-        data.pop("claude_account", None)
-        data["chatgpt_account"] = account
+        activate_connection(data, "chatgpt_account", account)
         write_json(root / "config.json", data)
         return root
     if api_key is not None or openai is False:
-        data.pop("chatgpt_account", None)
-        data.pop("claude_profile", None)
-        data.pop("claude_account", None)
+        activate_connection(data)
     if api_key is not None:
         data["credentials"]["openai_api_key"] = api_key.strip()
     if model is not None:
-        data["model"] = model.strip()
+        if name := data.get("endpoint"):
+            from .endpoints import endpoint_record
+            endpoint_record(data, name)["model"] = model.strip()
+        else:
+            data["model"] = model.strip()
     write_json(root / "config.json", data)
     return root
 

@@ -25,7 +25,7 @@ from .turn_safety import TurnSafety
 from .agent_graph import AgentGraph, revision as graph_revision, workflow_settings
 from .attachments import attachment_message, attachment_table, load_attachments, save_attachments, Attachment
 from .attachments import output_image_table, decode_output_image, save_output_images
-from .settings import ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json, write_text
+from .settings import CONNECTIONS, ArvexError, config_directory, load_credentials, read_json, shared_settings, write_json, write_text
 from .tools.file_manager import FILE_OPERATIONS, validate_file_access
 from arvex_clt.tools.file_manager import SHOW_IMAGE
 from .tools.mcp_client import ToolConnections
@@ -636,6 +636,10 @@ class Agent:
 
             token, model = credentials(self.config_dir, account)
             return OpenAIProvider(selected_model(self.config_dir, data, settings, fallback=model), token, chatgpt=True)
+        if name := settings.get("endpoint"):
+            from .endpoints import provider_for
+
+            return provider_for(settings, name, selected_model(self.config_dir, data, settings))
         reference = data.get("secret_refs", {}).get("openai_api_key")
         if reference is not None:
             key = os.environ.get(reference.removeprefix("env:"), "").strip()
@@ -645,7 +649,7 @@ class Agent:
             key = load_credentials(self.config_dir).get("openai_api_key", "").strip()
         if not key:
             raise ArvexError(f"No model provider is configured for {self.name} in {self.config_dir}. "
-                             "Connect a provider in Workbench settings or set OPENAI_API_KEY.")
+                             "Connect one in General settings, run arvex setup --llm, or set OPENAI_API_KEY.")
         return OpenAIProvider(selected_model(self.config_dir, data, settings), key)
 
 
@@ -1093,7 +1097,7 @@ def load_package_agent(path, *, workspace=None, data=None):
     if not config:
         project_provider = workspace / ".arvex"
         project_settings = shared_settings(project_provider) if workspace != path else {}
-        configured = any(project_settings.get(key) for key in ("chatgpt_account", "claude_account", "claude_profile"))
+        configured = any(project_settings.get(key) for key in CONNECTIONS)
         configured = configured or bool(project_settings.get("credentials", {}).get("openai_api_key"))
         config = str(project_provider if configured else registry_path() / "provider")
     if not isinstance(config, str) or not Path(config).expanduser().is_absolute():

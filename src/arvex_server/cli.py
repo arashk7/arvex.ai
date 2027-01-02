@@ -11,7 +11,9 @@ from . import ArvexError, load_agent, setup
 from .agent import agent_names, is_agent_directory
 from .channels import register_commands
 from .tools.file_manager import FILE_ACCESS
+from .endpoints import PRESETS, PROTOCOLS
 from .models import MODEL_TIERS
+from .settings import config_directory, shared_settings
 from . import platform_cli
 from arvex_clt.tools.permissions import console_approval
 from arvex_clt.sandbox.cli import register_commands as register_sandbox_commands, run as run_sandbox
@@ -64,6 +66,92 @@ def local_chat(agent, args):
                     print(f"Error: {error}", file=sys.stderr)
 
 
+def choose(prompt, options):
+    """Ask for one option by number or by value."""
+    while True:
+        answer = input(prompt).strip()
+        if answer in options:
+            return answer
+        if answer.isdecimal() and len(answer) <= 5 and 1 <= int(answer) <= len(options):
+            return options[int(answer) - 1]
+        print("Choose one of the listed options.")
+
+
+def connect_llm(directory, args):
+    from . import endpoints
+
+    if args.forget:
+        endpoints.remove(directory, args.forget)
+        print(f"Removed the {args.forget} connection and its key.")
+        return 0
+    interactive = sys.stdin.isatty()
+    service = args.llm
+    if not service:
+        if not interactive:
+            raise ArvexError("Name the service: arvex setup --llm " + "|".join(PRESETS))
+        for index, (name, item) in enumerate(PRESETS.items(), 1):
+            print(f"{index:>3}. {item['label']}{' (runs on your computer)' if item.get('local') else ''}")
+        service = choose("Choose a service by number or name: ", list(PRESETS))
+    data = shared_settings(directory)
+    saved = data.get("endpoints", {})
+    details = {"url": args.url, "protocol": args.protocol, "key_env": args.key_env, "name": args.name}
+    if service in saved:
+        details.update(preset=saved[service]["preset"], name=args.name or service)
+    elif service in PRESETS:
+        details["preset"] = service
+    else:
+        raise ArvexError(f"Unknown service {service!r}. Choose one of: {', '.join([*PRESETS, *sorted(set(saved) - set(PRESETS))])}.")
+    preset = PRESETS[details["preset"]]
+    name = details["name"] or details["preset"]
+    if not preset["url"] and not args.url and name not in saved:
+        if not interactive:
+            raise ArvexError("Add the server address with --url.")
+        details["url"] = input("Server address (for example http://127.0.0.1:8000/v1): ").strip()
+    _, record, key = endpoints.resolve(data, **details)
+    if args.key_env is None and (args.reconnect or not key) and ("env" in preset or details["preset"] == "custom" and interactive):
+        # An unknown server may need no key, so an empty answer is fine there.
+        entered = getpass.getpass(f"API key for {preset['label'].removesuffix(' API key')}{'' if 'env' in preset else ' (press Enter for none)'}: ").strip()
+        if entered:
+            details["api_key"] = entered
+    model = args.model
+    if model is None and interactive and (args.reconnect or name not in saved):
+        models = endpoints.discover(data, **details)[3]
+        if models and len(models) > 1:
+            shown = models[:40]
+            for index, item in enumerate(shown, 1):
+                print(f"{index:>3}. {item}")
+            if len(models) > len(shown):
+                print(f"     … and {len(models) - len(shown)} more. You can type any model ID.")
+            answer = input("Choose a model by number or ID: ").strip()
+            model = shown[int(answer) - 1] if answer.isdecimal() and len(answer) < 4 and 1 <= int(answer) <= len(shown) else answer
+        elif models is None:
+            model = input("Model ID: ").strip()
+    connection = endpoints.connect(directory, model=model, **details)
+    print(f"Connected to {connection['label']} at {connection['url']} with {connection['model']}.")
+    print(f"Saved in {directory}. Test it with: arvex check-provider", file=sys.stderr)
+    return 0
+
+
+def print_models(directory):
+    from .endpoints import saved_endpoints
+    from .models import model_tiers
+    from .project_config import available_models
+
+    saved = saved_endpoints(directory)
+    for item in saved:
+        print(f"{'*' if item['active'] else ' '} {item['name']}: {item['label']} at {item['url']} with {item['model']}")
+    if saved:
+        print("* is the active connection. Switch with: arvex setup --llm NAME\n")
+    result = available_models(directory)
+    used = {}
+    for tier, model in model_tiers(directory).items():
+        used.setdefault(model, []).append(tier)
+    for model in result["models"]:
+        print(model + (f"  [{', '.join(used[model])}]" if model in used else ""))
+    if note := result.get("note"):
+        print(note, file=sys.stderr)
+
+
 def add_service_options(parser, default_port, *, inherit=False):
     parser.add_argument("--server", dest="serve_api", action="store_true",
                         default=argparse.SUPPRESS if inherit else False,
@@ -95,8 +183,17 @@ def main(argv=None):
     auth.add_argument("--claude-account", nargs="?", const="default", metavar="ACCOUNT",
                       help="Use your Claude plan through the official Claude Code runtime")
     auth.add_argument("--use-api-key", action="store_true", help="Use the configured or environment OpenAI API key")
+    auth.add_argument("--llm", nargs="?", const="", metavar="SERVICE",
+                      help="Connect a local model or any LLM API: " + ", ".join(PRESETS) + ", or the name of a saved connection")
+    auth.add_argument("--forget", metavar="NAME", help="Remove a saved --llm connection and its key")
+    setup_parser.add_argument("--url", help="Server address for --llm, such as http://127.0.0.1:8000/v1")
+    setup_parser.add_argument("--name", help="Save this --llm connection under its own name")
+    setup_parser.add_argument("--protocol", choices=PROTOCOLS, help="API style of the --llm server (default: openai)")
+    setup_parser.add_argument("--key-env", metavar="VARIABLE", help="Read the --llm key from this environment variable on every run")
     setup_parser.add_argument("--reconnect", action="store_true",
                               help="Explicitly reauthorize the selected saved ChatGPT or Claude connection")
+    models = commands.add_parser("models", help="List the connected LLM's models and the saved LLM connections")
+    models.add_argument("--user", action="store_true", help="Use the user-level connection for portable agents")
     config = commands.add_parser("config", help="View and edit an agent in the current project")
     config.add_argument("name", nargs="?", help="Agent name; optional when exactly one exists here")
     config.add_argument("--show", action="store_true", help="Display settings without interactive editing")
@@ -151,7 +248,7 @@ def main(argv=None):
     try:
         if args.command in platform_cli.COMMANDS:
             return platform_cli.run(args)
-        if args.command not in ("setup", "gui", "sandbox") and is_agent_directory(Path.cwd()):
+        if args.command not in ("setup", "models", "gui", "sandbox") and is_agent_directory(Path.cwd()):
             raise ArvexError("Run this command from the project directory containing the agent folders.")
         if args.command == "sandbox":
             from .project_config import sandbox_policy_root
@@ -163,14 +260,23 @@ def main(argv=None):
         elif args.command == "setup":
             from .registry import private_directory, registry_path
 
-            key = getpass.getpass("OpenAI API key: ") if args.prompt_key else None
+            if args.llm is None and any((args.url, args.name, args.protocol, args.key_env)):
+                raise ArvexError("--url, --name, --protocol, and --key-env belong to --llm.")
             openai = False if args.use_api_key else (True if args.openai else None)
             config = args.config_dir
             if config is None and (args.user or is_agent_directory(Path.cwd())):
                 config = private_directory(registry_path()) / "provider"
+            if args.llm is not None or args.forget:
+                return connect_llm(config_directory(config), args)
+            key = getpass.getpass("OpenAI API key: ") if args.prompt_key else None
             print(setup(config, api_key=key, model=args.model, openai=openai,
                         claude=args.claude is not None, account=args.claude_account or args.claude or args.openai or "default",
                         reconnect=args.reconnect, **({"claude_account": True} if args.claude_account else {})))
+        elif args.command == "models":
+            from .registry import private_directory, registry_path
+
+            shared = args.user or is_agent_directory(Path.cwd())
+            print_models(private_directory(registry_path()) / "provider" if shared else config_directory())
         elif args.command == "agents":
             for name in agent_names():
                 from .workflow import WorkflowStore

@@ -13,7 +13,7 @@ from importlib.metadata import version
 from filelock import Timeout
 
 from arvex_server.registry import Registry, private_directory, registry_path
-from arvex_server.settings import ArvexError, setup
+from arvex_server.settings import DEFAULT_MODEL, ArvexError, setup
 from arvex_server.structured import parse_json
 
 from .agent_templates import ORDER, catalog
@@ -23,7 +23,7 @@ from .transcript import run_event_line
 
 
 # Commands for project agents and the client API live in arvex_server.cli. They share this entry point.
-_PROJECT_COMMANDS = frozenset({"agents", "history", "channel", "sandbox", "create", "migrate", "eval", "benchmark", "approvals"})
+_PROJECT_COMMANDS = frozenset({"agents", "models", "history", "channel", "sandbox", "create", "migrate", "eval", "benchmark", "approvals"})
 _PROJECT_PLUGIN = frozenset({"enable", "disable"})
 _PROJECT_OPTIONS = frozenset({"--server", "--host", "--port", "--agent", "--message", "-m"})
 _PROJECT_CONFIG = frozenset({"--rename", "--model-tier", "--config-dir", "--file-access", "--approval-mode", "--internet",
@@ -32,6 +32,7 @@ _PROJECT_CONFIG = frozenset({"--rename", "--model-tier", "--config-dir", "--file
 _PROJECT_HELP = """project agents and client API:
   arvex agents                    List project agents and their activity
   arvex history [NAME] [--clear]  Read or clear a project agent's chat history
+  arvex models [--user]           List the connected LLM's models and saved connections
   arvex channel, arvex sandbox    Manage chat channels and the tool sandbox
   arvex create plugin|project     Scaffold a runtime plugin or a project
   arvex plugin enable|disable     Pin or remove an agent's runtime plugin
@@ -39,7 +40,8 @@ _PROJECT_HELP = """project agents and client API:
   arvex --agent NAME [-m TEXT]    Chat with a project agent in the terminal
   arvex --server [--host --port]  Chat and serve the project API to arvex-clt
 """
-_PROJECT_SETUP = ("Connect an account with --openai, --claude, or --claude-account. Add --user to share it with every "
+_PROJECT_SETUP = ("Connect an account with --openai, --claude, or --claude-account. Connect a local model or any other LLM API "
+                  "with --llm [SERVICE], for example: arvex setup --user --llm ollama. Add --user to share it with every "
                   "portable agent; otherwise it applies to the current project. Add --reconnect to sign in again.")
 
 
@@ -51,7 +53,8 @@ def _project_command(argv):
     if argv[0] in _PROJECT_COMMANDS or argv[0].partition("=")[0] in _PROJECT_OPTIONS:
         return True
     if argv[0] == "setup":
-        return bool(options & {"--user", "--openai", "--claude", "--claude-account", "--use-api-key", "--reconnect", "--config-dir", "--model"})
+        return bool(options & {"--user", "--openai", "--claude", "--claude-account", "--use-api-key", "--reconnect", "--config-dir", "--model",
+                               "--llm", "--forget", "--url", "--name", "--protocol", "--key-env"})
     if argv[0] == "plugin":
         return len(argv) > 1 and argv[1] in _PROJECT_PLUGIN
     if argv[0] == "gui":
@@ -132,7 +135,7 @@ def parser():
                                help="Let this agent ask to use your desktop through Vexpilot while it runs")
 
     provider_check = actions.add_parser("check-provider", help="Send a minimal live request with the configured provider and model")
-    provider_check.add_argument("--agent", help="Installed name or definition directory")
+    provider_check.add_argument("--agent", help="Installed name or definition directory; without one, check the current connection")
 
     connect = actions.add_parser("setup", help="Configure OpenAI credentials in private user settings")
     connect.add_argument("--prompt-key", action="store_true", required=True, help="Save an OpenAI API key for portable agents")
@@ -429,16 +432,17 @@ def main(argv=None):
         elif args.command == "config":
             configure(args)
         elif args.command == "check-provider":
+            from arvex_server.endpoints import check
+            from .runtime import connected_provider
             from .workflow_cli import resolve_agent
             from .workflow_runtime import _provider
 
-            agent = resolve_agent(args.agent)
-            provider = _provider(agent, False, None, Path.cwd())
-            step = provider.step("Return a final answer with the text ready.",
-                                 [{"role": "user", "content": "Run the connection check."}], None)
-            if step.get("status") != "final":
-                raise ArvexError("The provider responded, but did not return a final step.")
-            print("The configured provider and model returned a valid response.")
+            if args.agent is None and not Path("agent.json").is_file():
+                provider = connected_provider(DEFAULT_MODEL, Path.cwd())[0]
+            else:
+                provider = _provider(resolve_agent(args.agent), False, None, Path.cwd())
+            check(provider)
+            print(f"{provider.model} returned a valid response.")
         elif args.command == "setup":
             root = private_directory(private_directory(registry_path()) / "provider")
             print(setup(root, api_key=getpass("OpenAI API key: ")))
