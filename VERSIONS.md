@@ -1,8 +1,11 @@
 # Versions
 
-## 0.13.0
+## 0.14.0
 
 - Connect a local model (Ollama, LM Studio, llama.cpp, vLLM) or any LLM API (OpenRouter, Gemini, Anthropic, Groq, Mistral, DeepSeek, xAI, Together AI, or any compatible server) in **General settings** or with `arvex setup --llm`. List models with `arvex models`, and save several connections to switch between them.
+
+## 0.13.0
+
 - Start from eight ready-made agent types: coding, research, data, writing, planner, assistant, support, and manager. Choose one under **New agent**, or use `arvex agent create --template TYPE` or `arvex canvas create NAME --template TYPE`.
 - Agents see the request they made next to each tool result, so they can quote a query or command and avoid repeating it.
 - The workflow and loop editors show their **Save** and **New node** buttons for portable agents and open with the whole graph in view. New agents no longer overlap on the canvas.
