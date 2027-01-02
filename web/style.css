@@ -261,6 +261,18 @@ label .field-note, .field-note { color: var(--muted); font-size: 11px; font-weig
 .primary:disabled { background: var(--disabled); color: var(--disabled-ink); }
 .error { background: var(--error-surface); border: 1px solid var(--error-border); color: var(--error); padding: 9px 12px; border-radius: 8px; font-size: 13px; margin: 10px 0; overflow-wrap: anywhere; }
 dialog { width: min(420px, calc(100vw - 32px)); background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 15px; padding: 21px; box-shadow: 0 20px 70px #171a4940; }
+.new-agent-dialog { width: min(660px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; }
+.template-picker { border: 0; padding: 0; min-width: 0; display: grid; gap: 9px; }
+.template-picker legend { font-weight: 700; margin-bottom: 8px; }
+.template-picker > div { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
+.template-card { position: relative; display: block; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--paper); cursor: pointer; }
+.template-card:hover { border-color: var(--accent); }
+.template-card:has(:checked) { border-color: var(--accent); background: var(--tint); box-shadow: 0 0 0 1px var(--accent); }
+.template-card:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+.template-card input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.template-card strong, .template-card small { display: block; }
+.template-card strong { font-size: 13px; }
+.template-card small { color: var(--muted); font-size: 11px; font-weight: 500; line-height: 1.4; margin-top: 2px; }
 dialog::backdrop { background: #1e1f3a70; backdrop-filter: blur(4px); }
 .login { min-height: 100dvh; display: grid; align-content: center; justify-items: center; gap: 18px; padding: 25px; background: radial-gradient(ellipse at top, var(--login-glow), var(--paper) 65%); }
 .login-card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; display: grid; gap: 12px; padding: 30px; width: min(100%, 460px); box-shadow: 0 10px 40px #272a6315; }
@@ -753,7 +765,9 @@ button.project-file-row:hover, summary.project-file-row:hover, .project-file-row
 .studio-zoom { display: flex; padding: 1px 3px; border: 1px solid var(--line); border-radius: 8px; }
 
 /* Agent Studio */
-.astudio { --studio-bg: var(--paper); --studio-panel: var(--sidebar); --studio-card: var(--surface); --studio-line: var(--line); --studio-text: var(--ink); --studio-soft: var(--muted); --studio-accent: var(--accent); --studio-accent-dark: var(--selected); --studio-code: var(--selected-ink);
+/* The graph editors use these outside .astudio too. */
+:root { --studio-bg: var(--paper); --studio-panel: var(--sidebar); --studio-card: var(--surface); --studio-line: var(--line); --studio-text: var(--ink); --studio-soft: var(--muted); --studio-accent: var(--accent); --studio-accent-dark: var(--selected); --studio-code: var(--selected-ink); }
+.astudio {
   --volume-tool: var(--avatar-gold-ink); --volume-knowledge: var(--avatar-green-ink); --volume-context: var(--avatar-blue-ink);
   display: grid; grid-template-rows: 66px minmax(0, 1fr) 32px; width: 100%; height: 100dvh; min-height: 390px; color: var(--studio-text); background: var(--studio-bg);
   font-family: "Inter", system-ui, sans-serif; }
@@ -966,7 +980,7 @@ button.project-file-row:hover, summary.project-file-row:hover, .project-file-row
 .wf-editor { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: 13px; background: var(--surface); overflow: hidden; }
 .wf-toolbar { flex: none; padding: 9px; border-bottom: 1px solid var(--line); }
 .wf-status { margin-left: auto; color: var(--muted); font-size: 12px; }
-.wf-body { display: grid; flex: 1; grid-template-columns: minmax(118px, .7fr) minmax(0, 3fr) minmax(205px, 1fr); min-height: 0; }
+.wf-body { display: grid; flex: 1; grid-template-columns: minmax(165px, .7fr) minmax(0, 3fr) minmax(205px, 1fr); min-height: 0; }
 .wf-palette, .wf-inspector { display: flex; flex-direction: column; min-width: 0; gap: 8px; padding: 11px; overflow: auto; background: var(--sidebar); }
 .wf-palette { border-right: 1px solid var(--line); }
 .wf-inspector { border-left: 1px solid var(--line); }
@@ -1007,7 +1021,7 @@ button.project-file-row:hover, summary.project-file-row:hover, .project-file-row
 .wf-events { overflow: auto; max-height: 185px; }
 .wf-run pre { font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 1250px) {
-  .wf-body { grid-template-columns: 116px minmax(0, 1fr) 185px; }
+  .wf-body { grid-template-columns: 150px minmax(0, 1fr) 185px; }
 }
 @media (max-width: 850px) {
   .wf-body { grid-template-columns: 108px minmax(0, 1fr); grid-template-rows: minmax(0, 2fr) minmax(0, 1fr); }
@@ -1034,7 +1048,7 @@ button.project-file-row:hover, summary.project-file-row:hover, .project-file-row
 }
 .wf-palette-heading, .wf-source-head, .wf-source-file { display: flex; align-items: center; gap: 8px; }
 .wf-palette-heading h2, .wf-source-head h2, .wf-source-file code { margin: 0; flex: 1; min-width: 0; }
-.wf-new-node { justify-content: center; text-align: left; }
+.wf-new-node { justify-content: center; text-align: left; white-space: normal; }
 .wf-palette-group { display: grid; gap: 5px; }
 .wf-palette-group h3 {
   color: var(--muted); font: 9px ui-monospace, monospace; letter-spacing: .12em; text-transform: uppercase; margin: 6px 0 3px;
@@ -1113,6 +1127,7 @@ button.project-file-row:hover, summary.project-file-row:hover, .project-file-row
 @media (max-width: 700px) {
   .constellation-workspace { --agent-sidebar-width: min(380px, 90vw); }
   .with-agent-sidebar .constellation-canvas { right: 0; }
+  .with-agent-sidebar .constellation-dock { display: none; }
 }
 .agent-profiler { display: grid; gap: 12px; padding: 18px; }
 .profile-row { display: flex; align-items: flex-start; gap: 7px; padding: 10px; border: 1px solid var(--line); background: var(--surface); border-radius: 8px; }
@@ -1126,3 +1141,4 @@ button.project-file-row:hover, summary.project-file-row:hover, .project-file-row
 .agent-profile-pins .profile-reading { font-size: 10px; }
 .agent-profile-pins button { color: var(--muted); }
 .agent-profile-pins button:hover { color: var(--error); }
+.sandbox-diff { max-height: 320px; overflow: auto; margin: 6px 0 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); font-size: 12px; white-space: pre; }

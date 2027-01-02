@@ -8,7 +8,7 @@ installs this client alongside the server.
 From this directory, install with `pip install .`. From the repository
 root, build the client with `uv build --package arvex-clt`.
 
-On the host, run `arvex --server` or `arvex gui --server` in the agent project.
+On the host, run `arvex --server` in the agent project.
 Use the address and client token printed by that session.
 
 ```sh
@@ -106,6 +106,7 @@ arvex-clt chat aras -m "Run the project's tests"
 arvex-clt sandbox list
 arvex-clt sandbox diff SESSION_ID
 arvex-clt sandbox apply SESSION_ID
+arvex-clt sandbox discard SESSION_ID
 ```
 
 This writes machine-local `.arvexclient/sandbox.json`. Inside the isolated copy,
@@ -125,8 +126,9 @@ host, outside the sandbox. Enabled sandboxing fails closed if Docker cannot
 enforce its controls; it never falls back to host execution.
 
 Changes remain in the copy until explicitly reviewed and approved for application.
-Sessions reuse their container and checkpoint changed small text into private
-`.arvex-sandbox/changes/` bundles. Logs omit command bodies and contents.
+Unapplied changes continue into later sessions until you apply or discard them.
+Sessions reuse their container and checkpoint changed files of up to 16 MiB into
+private `.arvex-sandbox/changes/` bundles. Logs omit command bodies and contents.
 Normal close cleans resources, container lifetimes are bounded after crashes,
 and `arvex-clt sandbox cleanup` reclaims stale copied workspaces. In Python,
 use `with Client(...) as client:` or `client.close()` for deterministic cleanup.

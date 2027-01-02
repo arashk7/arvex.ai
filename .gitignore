@@ -11,6 +11,6 @@ dist/
 .arvex-sandbox/
 .arvex-scaffold.lock
 .arvex-definition.lock
-test_projs
 node_modules/
-test_projects
+test_projects/
+graphify-out/

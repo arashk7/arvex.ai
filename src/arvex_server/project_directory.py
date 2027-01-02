@@ -56,16 +56,16 @@ def canvas_lock(path):
     return FileLock(lock_dir / (path.stem + "-manifest.lock"), mode=0o600, timeout=5)
 
 
-def save_project_settings(directory, settings):
+def save_project_settings(directory, settings, *, create=False):
     name = settings["name"].strip()
     if not name or not name.isprintable():
         raise ArvexError("Enter a printable project name.")
     path = project_marker(directory)
     with canvas_lock(path):
         current = project_settings(directory)
-        if current is None:
+        if current is None and not (create and directory.is_dir()):
             raise ArvexError("This project no longer exists.")
-        updated = {**current, **settings, "name": name}
+        updated = {**(current or {"schema_version": 1}), **settings, "name": name}
         write_json(path, updated)
     return updated
 

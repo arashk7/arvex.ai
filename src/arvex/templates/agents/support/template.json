@@ -1,0 +1,22 @@
+{
+  "title": "Customer support",
+  "summary": "Answers from your own help documents and says when it does not know.",
+  "category": "Support",
+  "max_steps": 30,
+  "timeout_seconds": 900,
+  "tools": [
+    "list_files",
+    "read_file",
+    "write_file",
+    "add_task",
+    "list_tasks"
+  ],
+  "example": "A customer asks how long a refund takes. Draft the reply.",
+  "evaluations": [
+    {
+      "name": "Answers from the documents",
+      "message": "How many business days does a refund take?",
+      "contains": "5"
+    }
+  ]
+}

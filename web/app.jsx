@@ -107,12 +107,15 @@ function Login({ onConnect, error }) {
   </main>;
 }
 
-function NewNode({ api, kind, onClose, onCreated }) {
+function NewNode({ api, createApi = api, kind, project, position, onClose, onCreated }) {
   const title = kind === "project" ? "Project" : "Agent";
   const dialog = useRef(null);
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [template, setTemplate] = useState("");
+  const catalog = useData(api, kind === "agent" ? "/v1/workbench/linked-templates" : null);
+  const chosen = catalog.data?.templates.find((item) => item.id === template);
   useEffect(() => { dialog.current.showModal(); }, []);
 
   async function create(event) {
@@ -120,7 +123,13 @@ function NewNode({ api, kind, onClose, onCreated }) {
     setBusy(true);
     setError("");
     try {
-      const result = await api(kind === "project" ? "/v1/workbench/project" : rootPath, { method: "POST", data: { name } });
+      if (template) {
+        const { node } = await api("/v1/workbench/linked-placements", { method: "POST",
+          data: { name, template, position, project: project || null } });
+        onCreated(node.name, node.id);
+        return;
+      }
+      const result = await createApi(kind === "project" ? "/v1/workbench/project" : rootPath, { method: "POST", data: { name } });
       onCreated(kind === "project" ? result.project.name : result.name);
     } catch (failure) {
       setError(failure.message);
@@ -128,12 +137,19 @@ function NewNode({ api, kind, onClose, onCreated }) {
     }
   }
 
-  return <dialog ref={dialog} onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }} aria-labelledby="create-title">
+  return <dialog ref={dialog} className={kind === "agent" ? "new-agent-dialog" : undefined} onCancel={(event) => { event.preventDefault(); if (!busy) onClose(); }} aria-labelledby="create-title">
     <form onSubmit={create} className="flex flex-col gap-4">
       <div className="flex items-center justify-between gap-4">
         <h2 id="create-title">New {kind}</h2>
         <button type="button" className="icon-button" disabled={busy} onClick={onClose} aria-label="Close dialog"><X size={18} /></button>
       </div>
+      {kind === "agent" && <fieldset className="template-picker" disabled={busy}><legend>What should it do?</legend>
+        <div>{[{ id: "", title: "Blank", summary: "A project agent with file and terminal tools that you set up yourself." }, ...(catalog.data?.templates || [])].map((item) =>
+          <label key={item.id} className="template-card"><input type="radio" name="template" value={item.id} checked={template === item.id} onChange={() => setTemplate(item.id)} />
+            <span><strong>{item.title}</strong><small>{item.summary}</small></span></label>)}</div>
+        {catalog.error && <p className="error" role="alert">Agent types could not load: {catalog.error}</p>}
+        <p className="field-note" aria-live="polite">{chosen ? <>Try: “{chosen.example}”</> : "You can change instructions, tools, and the model of any agent later."}</p>
+      </fieldset>}
       <label>{title} name<input autoFocus required pattern={kind === "agent" ? "[A-Za-z0-9][A-Za-z0-9_\\-]{0,47}" : undefined}
                              maxLength={kind === "agent" ? 48 : 80}
                              placeholder="e.g. research" value={name} onChange={(event) => setName(event.target.value)} /></label>
@@ -559,6 +575,37 @@ function SandboxForm({ api, config }) {
   </form>;
 }
 
+function SandboxChanges({ api }) {
+  const [revision, setRevision] = useState(0);
+  const changes = useData(api, "/v1/sandbox/changes", revision);
+  const [busy, setBusy] = useState(""), [error, setError] = useState(""), [notice, setNotice] = useState("");
+  async function act(id, action) {
+    if (action === "discard" && !window.confirm("Discard these sandbox changes? Your project files stay as they are.")) return;
+    setBusy(id); setError(""); setNotice("");
+    try {
+      const result = await api(`/v1/sandbox/changes/${id}/${action}`, { method: "POST", data: {} });
+      setNotice(action === "discard" ? "Sandbox changes discarded." : `Applied ${result.applied.length} ${result.applied.length === 1 ? "file" : "files"}.`
+        + (result.skipped.length ? ` Left out: ${result.skipped.join(", ")}.` : ""));
+      setRevision((value) => value + 1);
+    } catch (failure) { setError(failure.message); } finally { setBusy(""); }
+  }
+  const sets = changes.data?.changes || [];
+  return <section className="editor-form mt-6" aria-label="Sandbox changes">
+    <div className="editor-title"><h2>Sandbox changes</h2><p>Files that sandboxed agents changed. They reach your project only when you apply them.</p></div>
+    {changes.error && <p className="error" role="alert">{changes.error}</p>}
+    {changes.data && !sets.length && <p className="field-note">No changes are waiting for review.</p>}
+    {sets.map((set) => <article key={set.id} className="mt-3" aria-label={`Change set ${set.id.slice(0, 8)}`}>
+      <p><strong>{set.files.length} changed {set.files.length === 1 ? "file" : "files"}</strong>{set.state === "replaced" && <span className="field-note">Part of this set conflicts with a later project edit.</span>}</p>
+      {set.files.map((file) => <details key={file.path}><summary>{{ create: "New", edit: "Changed", delete: "Deleted" }[file.action]} · {file.path}</summary>
+        {file.note && <p className="field-note">{file.note}</p>}{file.diff && <pre className="sandbox-diff" tabIndex={0}>{file.diff}</pre>}</details>)}
+      <div className="save-row"><button type="button" className="primary" disabled={Boolean(busy)} onClick={() => act(set.id, "apply")}>{busy === set.id ? "Working…" : "Apply to project"}</button>
+        <button type="button" disabled={Boolean(busy)} onClick={() => act(set.id, "discard")}>Discard</button></div>
+    </article>)}
+    {error && <p className="error" role="alert">{error}</p>}
+    <div className="save-row"><button type="button" onClick={() => setRevision((value) => value + 1)}>Refresh changes</button><span className="save-notice" role="status">{notice}</span></div>
+  </section>;
+}
+
 function GeneralSettings({ api }) {
   const config = useData(api, "/v1/config");
   if (config.loading) return <p className="editor-pane status">Loading general settings…</p>;
@@ -615,7 +662,7 @@ function GeneralForm({ api, config }) {
     </div></fieldset>
     {error && <p className="error" role="alert">{error}</p>}
     <div className="save-row"><button className="primary" disabled={busy || authBusy}>{busy ? "Saving…" : "Save general settings"}</button><span role="status">{notice}</span></div>
-  </form><SandboxSettings api={api} /></div>;
+  </form><SandboxSettings api={api} /><SandboxChanges api={api} /></div>;
 }
 
 function MCPSettings({ servers, onChange }) {
@@ -725,7 +772,7 @@ function EditorForm({ path, config, api, tab, onSaved }) {
     setNotice("");
     setFields((current) => ({ ...current, [key]: value }));
   };
-  const keys = instructions ? ["instructions"] : ["name", "model_tier", "file_access", "approval_mode", "internet_access", "disabled_channels", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls", "public_properties"];
+  const keys = instructions ? ["instructions"] : ["name", "model_tier", "file_access", "approval_mode", "internet_access", "desktop_access", "disabled_channels", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls", "public_properties"];
   const changes = Object.fromEntries(keys.filter((key) => JSON.stringify(fields[key]) !== JSON.stringify(saved[key]))
     .map((key) => [key, fields[key]]));
 
@@ -809,6 +856,8 @@ function EditorForm({ path, config, api, tab, onSaved }) {
           </div>
           <label className="check-label"><input type="checkbox" aria-label="Internet access" checked={fields.internet_access ?? false} onChange={(event) => change("internet_access", event.target.checked)} />
             <span>Internet access<span className="field-note">Allow web tools and sandbox networking when local policy permits. Model and client connections stay available.</span></span></label>
+          <label className="check-label"><input type="checkbox" aria-label="Desktop control" checked={fields.desktop_access ?? false} onChange={(event) => change("desktop_access", event.target.checked)} />
+            <span>Desktop control<span className="field-note">Let this agent ask to use your desktop through Vexpilot, a separate tool, during a chat. It asks each time, shows an icon in the top bar, and you can stop it there.</span></span></label>
           <label className="check-label"><input type="checkbox" checked={fields.tools.includes("terminal")} onChange={(event) => terminal(event.target.checked)} />
             <span>Terminal tool<span className="field-note">Runs shell commands under the executing machine’s permissions and sandbox policy.</span></span></label>
           <MCPSettings servers={fields.mcp_servers || {}} onChange={(servers) => change("mcp_servers", servers)} />
@@ -912,7 +961,7 @@ function Workbench({ api, onDisconnect, portableAgent }) {
       return [...current, { id: ++nextWindow.current, agent, projectId, tab, openedTabs: [tab], minimised: false, busy: false }];
     });
   }
-  async function deploy(source, point = { x: 255, y: 120 + agents.length * 52 }, projectId = "") {
+  async function deploy(source, point, projectId = "") {
     setWorkError("");
     try {
       if (source.startsWith("local:") || source.startsWith("installed:")) {
@@ -922,7 +971,7 @@ function Workbench({ api, onDisconnect, portableAgent }) {
         openLinkedAgent(node.id);
         return;
       }
-      const result = await apiFor(projectId)("/v1/workbench/placements", { method: "POST", data: { source, ...point } });
+      const result = await apiFor(projectId)("/v1/workbench/placements", { method: "POST", data: { source, ...(point || { x: 255, y: 120 + agents.length * 105 }) } });
       if (projectId) {
         openProjectEditor(projects.find(entry => entry.id === projectId), "agents");
       } else {
@@ -1144,7 +1193,8 @@ function Workbench({ api, onDisconnect, portableAgent }) {
             </section>
           </div> : projectTabs.map(([value]) => <div key={value} role="tabpanel" id={`window-${item.id}-panel-${value}`} aria-labelledby={`window-${item.id}-tab-${value}`} hidden={item.tab !== value} tabIndex={0} className="window-tab-panel">
             {item.openedTabs.includes(value) && (value === "channels" ? <ProjectChannels api={api} onChange={projectChanged} />
-              : value === "skills" ? <ProjectSkills api={api} onChange={projectChanged} /> : <GeneralSettings api={api} />)}
+              : value === "skills" ? <ProjectSkills api={api} onChange={projectChanged} />
+              : <GeneralSettings api={api} />)}
           </div>)}
       </WorkspaceWindow></div>;
     })}</div>
@@ -1158,9 +1208,15 @@ function Workbench({ api, onDisconnect, portableAgent }) {
         <Icon size={15} /><span>{editedEntry?.name || agentName || item.client?.name || item.worker?.name || item.file?.split("/").at(-1) || "Project"}<small>{dockLabel}</small></span>{item.busy && <span className="live-dot" />}
       </button>;
     })}</nav>}
-    {creating && <NewNode api={creating === "agent" ? apiFor(createIn) : api} kind={creating} onClose={() => setCreating("")} onCreated={(name) => {
+    {creating && <NewNode api={api} createApi={creating === "agent" ? apiFor(createIn) : api} kind={creating} project={createIn}
+      position={creationPoint.current}
+      onClose={() => setCreating("")} onCreated={(name, linkedAgent) => {
       setCreating("");
       refresh();
+      if (linkedAgent) {
+        openLinkedAgent(linkedAgent, "chat");
+        return;
+      }
       if (creating === "agent") {
         if (creationPoint.current && !createIn) {
           setPlacementRequest({ name, point: creationPoint.current });
@@ -1354,7 +1410,8 @@ function App() {
         {compactLoop ? <LoopEditor name={new URLSearchParams(location.search).get("workflow_agent") || ""} api={api} />
           : <WorkflowEditor name={new URLSearchParams(location.search).get("workflow_agent") || ""} api={api} />}
       </main> : <WorkbenchEntry api={api} onDisconnect={() => connect("")} />}</div>
-      <WorkbenchTerminal api={api} />
+      {/* An embedded editor shares the Terminal of the workbench around it. */}
+      {!embeddedThemeOrigin && <WorkbenchTerminal api={api} />}
     </div> : <Login onConnect={connect} error={error} />}
   </ThemeContext.Provider>;
 }

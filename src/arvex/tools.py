@@ -1,14 +1,16 @@
 """Validate explicitly registered tools and invoke trusted Python in a bounded child."""
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryFile
+from time import monotonic
 
 from jsonschema import Draft202012Validator, SchemaError
 
@@ -20,8 +22,9 @@ from arvex_server.structured import parse_json, validate_json
 APPROVALS = ("ask", "allow", "deny")
 _ENTRY = re.compile(r"tools/([A-Za-z_][A-Za-z0-9_]*\.py):([A-Za-z_][A-Za-z0-9_]*)")
 _MAX_OUTPUT = 24_000
-_MAX_DIAGNOSTIC = 8_000
+MAX_DIAGNOSTIC = 8_000
 _MAX_SOURCE = 128_000
+DEFAULT_TIMEOUT, MAX_TIMEOUT = 30, 600
 
 
 @dataclass(frozen=True)
@@ -31,6 +34,7 @@ class ToolSpec:
     parameters: dict
     enabled: bool
     approval: str
+    timeout: int = field(default=DEFAULT_TIMEOUT, kw_only=True)
 
     def arguments(self, value):
         if not isinstance(value, dict):
@@ -46,8 +50,35 @@ class AgentTool(ToolSpec):
         from .config import load_agent
         return load_agent(self.agent_path)
 
-    def invoke(self, arguments, workspace, *, timeout):
+    def invoke(self, arguments, workspace, *, timeout, cancelled=None):
         raise ArvexError("Delegate to this agent from an Agent Loop.")
+
+
+def _run_worker(command, request, *, timeout, cancelled=None, **options):
+    """Run the tool in its own process group so a stop also reaches the commands it started."""
+    ends = monotonic() + timeout
+    with subprocess.Popen(command, stdin=subprocess.PIPE, start_new_session=os.name == "posix", **options) as process:
+        try:
+            pending = request
+            while True:
+                if cancelled is not None and cancelled.is_set():
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    process.communicate(pending, timeout=max(.01, min(.2, ends - monotonic())))
+                    return process.returncode
+                except subprocess.TimeoutExpired:
+                    pending = None  # communicate keeps the unsent remainder of the first request.
+                    if monotonic() >= ends:
+                        raise
+        finally:
+            if process.returncode is None:
+                try:
+                    if os.name == "posix":
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except ProcessLookupError:
+                    pass
 
 
 @dataclass(frozen=True)
@@ -57,7 +88,7 @@ class Tool(ToolSpec):
     source_path: Path
     source: str
 
-    def invoke(self, arguments, workspace, *, timeout):
+    def invoke(self, arguments, workspace, *, timeout, cancelled=None):
         request = json.dumps({"source": self.source, "file": str(self.source_path), "function": self.function,
                               "arguments": arguments, "workspace": str(workspace)}, allow_nan=False).encode()
         # Tool code is trusted developer code. The child gets a dedicated result
@@ -66,26 +97,27 @@ class Tool(ToolSpec):
         with TemporaryFile() as output, TemporaryFile() as stdout, TemporaryFile() as stderr:
             command = [sys.executable, "-I", str(Path(__file__).with_name("_tool_worker.py")), str(output.fileno())]
             try:
-                status = subprocess.run(command, input=request, stdout=stdout, stderr=stderr, pass_fds=(output.fileno(),),
-                                        cwd=workspace, env=env, timeout=timeout, check=False)
+                status = _run_worker(command, request, timeout=timeout, cancelled=cancelled, stdout=stdout, stderr=stderr,
+                                     pass_fds=(output.fileno(),), cwd=workspace, env=env)
             except subprocess.TimeoutExpired:
-                result = {"status": "tool_error", "error": "The tool exceeded its time limit."}
+                stopped = cancelled is not None and cancelled.is_set()
+                result = {"status": "tool_error", "error": "The run was interrupted." if stopped else "The tool exceeded its time limit."}
             except OSError:
                 result = {"status": "tool_error", "error": "The Python tool process could not start."}
             else:
                 output.seek(0)
-                result = _tool_response(status.returncode, output.read(_MAX_OUTPUT + 1))
+                result = tool_response(status, output.read(_MAX_OUTPUT + 1))
             for name, stream in (("stdout", stdout), ("stderr", stderr)):
                 stream.seek(0)
-                contents = stream.read(_MAX_DIAGNOSTIC + 1)
+                contents = stream.read(MAX_DIAGNOSTIC + 1)
                 if contents:
-                    result[name] = contents[:_MAX_DIAGNOSTIC].decode("utf-8", errors="replace")
-                    if len(contents) > _MAX_DIAGNOSTIC:
+                    result[name] = contents[:MAX_DIAGNOSTIC].decode("utf-8", errors="replace")
+                    if len(contents) > MAX_DIAGNOSTIC:
                         result[name] += "\n[Output truncated]"
         return result
 
 
-def _tool_response(return_code, raw):
+def tool_response(return_code, raw):
     if return_code or len(raw) > _MAX_OUTPUT:
         return {"status": "tool_error", "error": "The Python tool failed or returned too much data."}
     try:
@@ -107,7 +139,7 @@ def load_tools(root, settings):
     tools = {}
     for name, spec in settings.items():
         valid_name(name)
-        if not isinstance(spec, dict) or spec.keys() - {"entry", "agent", "description", "parameters", "enabled", "approval"}:
+        if not isinstance(spec, dict) or spec.keys() - {"entry", "agent", "description", "parameters", "enabled", "approval", "timeout_seconds"}:
             raise ArvexError(f"Invalid tool registration for {name}.")
         entry = spec.get("entry")
         match = _ENTRY.fullmatch(entry) if isinstance(entry, str) else None
@@ -118,6 +150,9 @@ def load_tools(root, settings):
             raise ArvexError(f"Tool {name} needs a description of 1–600 characters.")
         if type(enabled) is not bool or approval not in APPROVALS:
             raise ArvexError(f"Tool {name} needs a boolean enabled flag and ask, allow, or deny approval.")
+        timeout = spec.get("timeout_seconds", DEFAULT_TIMEOUT)
+        if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT:
+            raise ArvexError(f"Tool {name} timeout_seconds must be an integer from 1 to {MAX_TIMEOUT}.")
         parameters = spec.get("parameters")
         if (not isinstance(parameters, dict) or parameters.get("type") != "object"
                 or parameters.get("additionalProperties") is not False
@@ -149,5 +184,5 @@ def load_tools(root, settings):
             raise ArvexError(f"Tool {name} needs valid UTF-8 Python source in {match[1]}.") from None
         if not any(isinstance(node, ast.FunctionDef) and node.name == match[2] for node in tree.body):
             raise ArvexError(f"Tool {name} needs a top-level synchronous function named {match[2]}.")
-        tools[name] = Tool(name, description, parameters, enabled, approval, entry, match[2], source_file, source)
+        tools[name] = Tool(name, description, parameters, enabled, approval, entry, match[2], source_file, source, timeout=timeout)
     return tools

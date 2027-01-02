@@ -166,25 +166,20 @@ class ServerTests(unittest.TestCase):
         self.assertIn("could not start", result.stderr)
         self.assertFalse((self.project / ".arvex-server" / "server.json").exists())
 
-    def test_api_and_workbench_use_next_port_when_default_is_busy(self):
-        for port, command in ((8000, ()), (9000, ("gui", "--no-browser"))):
-            with self.subTest(port=port), socket.socket() as occupied:
-                # Match bind_listener so an old connection in TIME_WAIT does
-                # not masquerade as an active listener occupying this port.
-                occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                try:
-                    occupied.bind(("127.0.0.1", port))
-                    occupied.listen()
-                except OSError as error:
-                    if error.errno != errno.EADDRINUSE:
-                        raise
-                process = self.start(*command, "--server", "--host", "127.0.0.1", gui=bool(command))
-                self.assertGreater(self.state["port"], port)
-                self.assertEqual(self.request("/v1/agents"), (200, {"agents": ["aras"]}))
-                if not command:
-                    self.interrupt(process)
-        with self.opener.open(self.base) as response:
-            self.assertIn(b"Arvex Workbench", response.read())
+    def test_api_uses_next_port_when_default_is_busy_and_manages_agents(self):
+        with socket.socket() as occupied:
+            # Match bind_listener so an old connection in TIME_WAIT does
+            # not masquerade as an active listener occupying this port.
+            occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                occupied.bind(("127.0.0.1", 8000))
+                occupied.listen()
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+            process = self.start("--server", "--host", "127.0.0.1")
+        self.assertGreater(self.state["port"], 8000)
+        self.assertEqual(self.request("/v1/agents"), (200, {"agents": ["aras"]}))
         self.agent.chat("Before rename", demo=True)
         path = "/v1/agents/aras/config"
         changes = {"name": "renamed", "instructions": "Browser guidance."}
@@ -193,32 +188,39 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(config["instructions"], "Browser guidance.")
         self.assertEqual(self.request("/v1/agents/renamed/history")[1]["messages"][0]["content"], "Before rename")
-        client = Client(self.base, (self.project / ".arvex-gui" / "client-token").read_text(), self.project)
+        client = Client(self.base, (self.project / ".arvex-server" / "client-token").read_text(), self.project)
         self.assertEqual(client.chat("renamed", "Remote message"), "Offline demo: Remote message")
         self.assertEqual(project_client(self.project).history("renamed"), client.history("renamed"))
         stdout, stderr = self.interrupt(process)
         self.assertEqual(process.returncode, 0, stderr)
         self.assertIn("Client API token:", stdout)
-        self.assertFalse((self.project / ".arvex-gui" / "server.json").exists())
+        self.assertFalse((self.project / ".arvex-server" / "server.json").exists())
         with self.assertRaises((URLError, OSError)):
             self.opener.open(self.base + "/health", timeout=1)
 
     def test_gui_is_local_by_default_and_omits_client_api(self):
-        process = self.start("gui", "--no-browser", "--port", "0", gui=True)
-        self.assertEqual(self.state["host"], "127.0.0.1")
-        self.assertFalse(self.state["network"])
-        self.assertFalse((self.project / ".arvex-gui" / "client-token").exists())
-        with self.assertRaisesRegex(ArvexError, "--server"):
-            project_client(self.project)
+        process = subprocess.Popen([sys.executable, "-u", "-m", "arvex", "gui", "--demo", "--no-browser", "--port", "0"],
+                                   cwd=self.project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.interrupt, process)
+        output = [process.stdout.readline(), process.stdout.readline()]
+        self.base, _, self.token = output[1].removeprefix("Workbench: ").strip().partition("/#token=")
+        self.assertRegex(self.base, r"^http://127\.0\.0\.1:\d+$")
         with self.opener.open(self.base) as response:
             self.assertIn(b"Arvex Workbench", response.read())
+        self.assertEqual(self.request("/v1/agents", auth=False)[0], 401)
         status, response = self.request("/v1/agents/aras/chat", {"message": "Local GUI"})
         self.assertEqual((status, response["answer"]), (200, "Offline demo: Local GUI"))
         self.assertEqual(self.request("/v1/client/agents")[0], 404)
         self.assertEqual(self.request("/openapi.json")[0], 404)
-        stdout, stderr = self.interrupt(process)
-        self.assertEqual(process.returncode, 0, stderr)
-        self.assertNotIn("Client API token:", stdout)
+        self.assertFalse((self.project / ".arvex-server" / "client-token").exists())
+        with self.assertRaisesRegex(ArvexError, "--server"):
+            project_client(self.project)
+        self.interrupt(process)
+        self.assertEqual(process.returncode, 0)
+        result = self.cli("gui", "--server", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("The canvas is local", result.stderr)
 
     def test_host_option_requires_server_mode(self):
         for command in ((), ("gui",)):

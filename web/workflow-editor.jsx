@@ -5,6 +5,7 @@ import {
 import { Box, Code2, Plus, Radio, RefreshCw, Settings2, Sparkles, Trash2 } from "lucide-react";
 import { WorkflowNodeEditor } from "./workflow-node-editor";
 import { JsonField, SchemaFields } from "./node-fields";
+import { useInitialFit } from "./use-initial-fit";
 
 const DND = "application/x-arvex-workflow-node";
 const copy = value => JSON.parse(JSON.stringify(value));
@@ -97,6 +98,7 @@ const edgeTypes = { workflow: WorkflowEdge };
 
 function Designer({ api, endpoint, loaded, reload, onEditNode, refreshLibrary, libraryIssues }) {
   const flow = useReactFlow();
+  useInitialFit();
   const [saveState, setSaveState] = useState({ document: loaded.document, revision: loaded.revision });
   const [history, setHistory] = useState({ past: [], now: loaded.document, future: [] });
   const [selection, select] = useState({ nodes: [], edge: null });

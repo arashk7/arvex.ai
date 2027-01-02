@@ -19,13 +19,14 @@ from .tools import AgentTool, load_tools
 
 
 SCHEMA_VERSION = 2
-MIN_STEPS, MAX_STEPS = 1, 32
+MIN_STEPS, MAX_STEPS = 1, 100
+MIN_TIMEOUT, MAX_TIMEOUT = 10, 1800
 DEFAULT_STEPS = 10
 INSTRUCTIONS = "instructions.md"
 EDITABLE = frozenset({"instructions", "model", "max_steps", "tools", "category", "persistent_memory",
-                      "timeout_seconds", "context_layout", "loop", "evaluations"})
+                      "timeout_seconds", "context_layout", "loop", "evaluations", "desktop_access"})
 _FIELDS = frozenset({"schema_version", "id", "name", "version", "model", "max_steps", "tools",
-                     "persistent_memory", "context_limit", "category", "timeout_seconds", "context_layout", "loop", "evaluations", "resources"})
+                     "persistent_memory", "context_limit", "category", "timeout_seconds", "context_layout", "loop", "evaluations", "resources", "desktop_access"})
 
 
 def validate_steps(value):
@@ -63,8 +64,8 @@ def validate_manifest(data):
     validate_steps(data.get("max_steps", DEFAULT_STEPS))
     validate_category(data.get("category", "General"))
     timeout = data.get("timeout_seconds", 240)
-    if type(timeout) is not int or not 10 <= timeout <= 240:
-        raise ArvexError("timeout_seconds must be an integer from 10 to 240.")
+    if type(timeout) is not int or not MIN_TIMEOUT <= timeout <= MAX_TIMEOUT:
+        raise ArvexError(f"timeout_seconds must be an integer from {MIN_TIMEOUT} to {MAX_TIMEOUT:,}.")
     if "context_layout" in data:
         validate_layout(data["context_layout"])
         if any(volume["kind"] not in ("history", "recall", "knowledge") for volume in data["context_layout"]["volumes"]):
@@ -77,6 +78,10 @@ def validate_manifest(data):
         validate_cases(data["evaluations"])
     if type(data.get("persistent_memory", True)) is not bool:
         raise ArvexError("persistent_memory must be true or false.")
+    if type(data.get("desktop_access", False)) is not bool:
+        raise ArvexError("desktop_access must be true or false.")
+    if data.get("desktop_access") and "desktop" in (data.get("tools") or {}):
+        raise ArvexError("Rename the registered tool named desktop before you enable desktop control.")
     limit = data.get("context_limit", 64_000)
     if type(limit) is not int or not 16_000 <= limit <= 256_000:
         raise ArvexError("context_limit must be an integer from 16,000 to 256,000.")
@@ -153,6 +158,7 @@ class Definition:
                     "tools": self.data.get("tools", {}), "category": self.data.get("category", "General"),
                     "persistent_memory": self.data.get("persistent_memory", True),
                     "timeout_seconds": self.data.get("timeout_seconds", 240),
+                    "desktop_access": self.data.get("desktop_access", False),
                     "context_limit": self.data.get("context_limit", 64_000),
                     "context_layout": self.context_layout, "loop": self.loop_graph,
                     "evaluations": self.data.get("evaluations", [])}
@@ -182,17 +188,23 @@ def load_agent(target=None):
         return _load(directory)
 
 
-def create_agent(name, directory=Path("."), instructions=STARTER, *, model=DEFAULT_MODEL,
-                 category="General", max_steps=DEFAULT_STEPS):
+def create_agent(name, directory=Path("."), instructions=None, *, model=DEFAULT_MODEL,
+                 category=None, max_steps=None, template=None):
+    """Create a blank agent, or start from a template. Explicit settings replace the template's own."""
+    from .agent_templates import expand
+
     valid_name(name)
-    validate_instructions(instructions)
+    settings, starter, files = expand(template, model=model) if template is not None else ({"tools": {}}, STARTER, {})
+    instructions = validate_instructions(starter if instructions is None else instructions)
     directory = Path(directory).expanduser().resolve(strict=True)
     data = {"schema_version": SCHEMA_VERSION, "id": uuid4().hex, "name": name, "version": "0.1.0",
-            "model": model, "max_steps": max_steps, "category": validate_category(category), "tools": {},
+            "model": model, "max_steps": DEFAULT_STEPS, "category": "General", **settings,
+            **{key: value for key, value in (("max_steps", max_steps), ("category", category)) if value is not None},
             "resources": agent_resources.DEFAULTS}
+    data["category"] = validate_category(data["category"])
     validate_manifest(data)
     scaffold(directory, {"agent.json": data, INSTRUCTIONS: instructions.rstrip() + "\n",
-                        **agent_resources.scaffold_resources()})
+                        **agent_resources.scaffold_resources(), **files})
     return directory
 
 

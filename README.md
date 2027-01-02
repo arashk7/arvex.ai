@@ -6,7 +6,7 @@ An agent is a directory with `agent.json`, `instructions.md`, and any registered
 
 ## Install from this repository
 
-Use Python 3.11 or newer. Linux is the tested platform. Python's SQLite build needs FTS5 and loadable extension support for conversation memory and local knowledge. Installation downloads Python dependencies. A browser is optional. The offline demo needs no model account. Live runs use the OpenAI Responses API and require a compatible model and an API key.
+Use Python 3.11 or newer. Linux is the tested platform. Python's SQLite build needs FTS5 and loadable extension support for conversation memory and local knowledge. Installation downloads Python dependencies. A browser is optional. The offline demo needs no model account. Live runs use your Claude account, a ChatGPT account, a Claude Console profile, or an OpenAI API key.
 
 From the repository root in a fresh environment:
 
@@ -17,7 +17,36 @@ python -m pip install .
 arvex --version
 ```
 
-For live runs, set `OPENAI_API_KEY` in your environment or use `arvex setup --prompt-key`. The latter stores the key in private provider settings outside the agent directory. Model IDs are set per agent. The default is `gpt-4.1-mini`.
+For live runs, connect one account for all your agents:
+
+```sh
+arvex setup --user --claude-account   # or --openai for ChatGPT, or --claude for Claude Console
+```
+
+To use an OpenAI API key, set `OPENAI_API_KEY` or run `arvex setup --prompt-key`. Connections are stored in private settings outside the agent directory. Model IDs are set per agent, and a connected account uses its own default model when the agent names a model from another provider.
+
+## Start from a ready-made agent
+
+`arvex agent templates` lists eight agent types. Each one is a complete agent with instructions, working Python tools, approval rules, and a test case. You can change all of it.
+
+| Template | What it does |
+| --- | --- |
+| `coding` | Reads a project, edits files, and runs its tests |
+| `research` | Collects evidence from files and web pages and cites every claim |
+| `data` | Profiles CSV, TSV, and JSON tables and answers questions with read-only SQL |
+| `writing` | Drafts and edits documents in your voice |
+| `planner` | Manages a calendar, finds free time, and prevents clashes |
+| `assistant` | Remembers context, tracks tasks, and prepares short briefs |
+| `support` | Answers from your own help documents in `knowledge/` |
+| `manager` | Splits work between a researcher, an analyst, and a reviewer |
+
+```sh
+mkdir my-analyst && cd my-analyst
+arvex agent create --template data --name my-analyst
+arvex run --workspace ~/reports -m 'Which region sold the most in sales.csv?'
+```
+
+In the browser, choose **New agent** and pick a type. In a workspace, `arvex canvas create NAME --template TYPE` does the same from the terminal. Writing files, running commands, and opening web pages need your approval by default. Planner and assistant agents keep their own `calendar.json` and `tasks.json` in the workspace without asking.
 
 ## Try the image counter
 
@@ -83,13 +112,24 @@ Open **Agent loop** to wire the model, tool, review, and reply stages. Create, e
 
 Place portable agents from the **Agent library** in Constellation. To add an existing workspace subfolder as a project, run `arvex canvas project NAME --existing`. Drag a portable agent’s link handle onto each compatible project card, or run `arvex canvas connect AGENT PROJECT`. Use **Working project** in Properties or `arvex canvas use-project AGENT PROJECT` to choose which folder the agent uses for runs. Constellation and the terminal save these connections in `arvex.json`.
 
+## Desktop control
+
+An agent can use your Linux desktop through **Vexpilot**, a separate project with its own command and window. Install it in the environment that runs Arvex, then allow it for one agent:
+
+```sh
+uv pip install /path/to/vexpilot
+arvex config NAME --desktop
+```
+
+It is off by default, and the agent asks you each time. `uv sync` removes packages that Arvex does not list, so use `uv sync --inexact` or install Vexpilot again afterward.
+
 ## Connect your own Python function
 
 Run `arvex tool create format-text` in a schema 2 agent directory to create and register a starter tool. Edit `tools/format_text.py` and its registration in `agent.json` to fit your use case. The starter requires approval by default.
 
 See the [platform readiness plan](docs/platform-readiness.md) for the authoring, testing, packaging, and scheduling milestones.
 
-1. Create an agent with `arvex agent create` for an interactive name prompt, or use `arvex agent create --name NAME --instruction "…"`.
+1. Create an agent with `arvex agent create --template TYPE`, or a blank one with `arvex agent create` for an interactive name prompt, or use `arvex agent create --name NAME --instruction "…"`.
 2. Put a Python file under `tools/`. Write a synchronous top-level function that accepts the injected keyword-only `workspace` argument, a `pathlib.Path`, and the declared arguments. Return a JSON-serializable value.
 3. Add a named entry to the `tools` object in `agent.json`, or save just the tools object to a file and run `arvex config --tools FILE --show`. Each entry specifies `entry` as `tools/file.py:function`, a `description`, and a JSON Schema `parameters` object with explicit properties and `additionalProperties: false`. Use the example's [tool registration](examples/image-counter/tools.json) and [Python source](examples/image-counter/tools/images.py) as templates.
 4. Choose `ask` to review each action, `allow` to run it automatically, or `deny` to block it. `enabled: false` removes it from the agent's available tools. Defaults are enabled and ask.
@@ -101,7 +141,7 @@ Register only functions you trust. Python functions run as your user with a tool
 
 - `arvex config NAME` opens interactive settings for an installed agent in a terminal. `--show` and `--json` display settings without prompting. Use `--model`, `--max-steps`, `--instruction-file`, or a tool configuration flag to make a targeted update.
 - `arvex gui` opens Constellation in the current workspace. Pass a directory to open another workspace or a linked local agent folder to open its containing workspace. `arvex gui NAME` opens an installed agent directly. Put an installed name or an explicit definition directory after `run` and `config`. Omitting the target for those commands uses the local agent in the current directory.
-- `max_steps` counts model calls in a turn, including responses that request a tool or return an intermediate draft. The default is 10 and the range is 1–32. Each step can dispatch at most one registered tool.
+- `max_steps` counts model calls in a turn, including responses that request a tool or return an intermediate draft. The default is 10 and the range is 1–100. Each step can dispatch at most one registered tool.
 - During a run, the GUI offers an active step limit. In an interactive terminal, use `arvex run NAME --live --workspace DIR`, then `:status`, `:steps 20`, or `:steps 20 save`. Use `:approve yes` or `:approve no` for a pending action. Changes take effect before the next model step, after any current tool call finishes. If the limit is reached, the trace records `step_limit`. Save updates the manifest for future runs. Temporary edits leave the manifest alone.
 - Model, instructions, tool registrations, and approval policies are read at the beginning of each run. Tool calls use that snapshot.
 - Arvex condenses older context when a turn approaches its configured limit. Send `/compact` in Chat or pass it to `arvex run` to archive recent conversation turns and keep a short recap. The transcript stays available. If the required instructions and current request are too large on their own, shorten them or increase the configured budget.
@@ -120,7 +160,7 @@ The tests send natural-language prompts through a deterministic model adapter an
 
 ## Scope and compatibility
 
-The workspace organizes agent definitions and projects. Each run executes one agent. The terminal and browser share OpenAI API-key configuration. Constellation reads existing workspace layouts and includes schema 2 placements from `arvex.json`.
+The workspace organizes agent definitions and projects. Each run starts one agent, which can delegate to its subagents. The terminal and browser share the same account connections. Constellation reads existing workspace layouts and includes schema 2 placements from `arvex.json`.
 
 The new definitions use `schema_version: 2`. For a previous agent, create a new directory and copy its instructions, compatible knowledge documents, and any Python tools after registering them in the new format. Existing registries, databases, and project directories are left intact. The committed previous platform is available at the local annotated `before-simplification` tag and at commit `67537ee8888cbea2bb5e0ac4f6aa5f228c39671d`, the 0.12.0 baseline.
 

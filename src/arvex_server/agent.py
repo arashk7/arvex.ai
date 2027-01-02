@@ -540,6 +540,19 @@ class Agent:
                 item = decode_output_image(value)
                 output_images.append(item)
                 return {"name": item.name, "media_type": item.media_type, "shown_in_chat": True}
+            desktop = None
+            # Desktop control needs a person who can answer, so remote, unattended and workflow turns never get it.
+            if (settings.get("desktop_access") is True and confirm is not None and not demo and not remote
+                    and tool_access is None and workflow_options is None):
+                from .desktop import Desktop
+
+                def ask_desktop(question):
+                    return confirm(ApprovalRequest("desktop", tool_directory or self.project, reason=question)) is True
+
+                tool_directory = files.plugins.tools.directory
+                desktop = Desktop(f"{self.name}: {message}", confirm=ask_desktop, on_event=on_event and (lambda event: on_event(
+                                  {**event, "type": "progress", "stage": "desktop"})), cancelled=stop, seconds=timeout + 300)
+                telemetry.callback(desktop.close)
             orchestrate = not demo and bool({"planning", "delegation"}.intersection(capabilities))
             with WorkSession(current, files, confirm=confirm, remote=remote, capabilities=capabilities,
                              fixed_model=bool(tier) or bool(settings.get("max_cost_usd"))) if orchestrate else nullcontext(None) as workflow:
@@ -558,7 +571,7 @@ class Agent:
                                   file_operations=getattr(files, "file_operations", None), extensions=extensions,
                                   on_event=on_event, on_tool_result=on_tool_result, loop=loop, loop_review=review_loop,
                                   plugin_tools_enabled=workflow_options is None, policy=policy,
-                                  loop_deadline=safety.deadline if safety else None)
+                                  loop_deadline=safety.deadline if safety else None, desktop=desktop)
             agent_resources.check_text(policy, "output", answer)
             if extensions:
                 extensions.guard("output", {"answer": answer})
@@ -636,6 +649,12 @@ class Agent:
         return OpenAIProvider(selected_model(self.config_dir, data, settings), key)
 
 
+def desktop_instructions():
+    from .desktop import instructions
+
+    return instructions()
+
+
 def conversation(turns):
     return [entry for message, answer in turns for entry in (
         {"role": "user", "content": message}, {"role": "assistant", "content": answer},
@@ -648,7 +667,7 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
              trace=None, context_limit=DEFAULT_CONTEXT_LIMIT, max_model_calls=32, file_operations=None,
              finish_on_write=False, before_action=None, show_image=None, extensions=None, on_event=None,
              on_tool_result=None,
-             loop=None, loop_review=None, plugin_tools_enabled=True, policy=None, loop_deadline=None):
+             loop=None, loop_review=None, plugin_tools_enabled=True, policy=None, loop_deadline=None, desktop=None):
     loop_deadline = loop_deadline if loop_deadline is not None else time.monotonic() + 240
     instructions += ("\nReturn exactly one JSON step per response, then stop. "
                      "Wait for the actual result of any action before deciding the next step.")
@@ -664,6 +683,10 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
                          "Use this for plots, screenshots, and other images you create or the user requests. "
                          "The image is read from your current project or sandbox and saved with your final chat reply. "
                          "Do not paste image bytes or base64 into text. Finish with a brief description of the images.")
+    if desktop is not None:
+        operations.append("desktop")
+        instructions += ("\nUse status 'desktop' with command lines in content and empty path to operate the user's desktop. "
+                         + desktop_instructions())
     if skill_loader is not None:
         operations.append("load_skill")
     if plugin_tools_enabled and extensions and (plugin_tools := extensions.tools()):
@@ -708,7 +731,7 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
         "status": {"type": "string", "enum": ["continue", "final", *operations]}}}
     if type(max_model_calls) is not int or not 1 <= max_model_calls <= 32:
         raise ArvexError("max_model_calls must be between 1 and 32.")
-    limit = min(max_model_calls, step_limit or (32 if workflow else _FILE_TURN_LIMIT if has_tools else _TURN_LIMIT))
+    limit = min(max_model_calls, step_limit or (32 if workflow or desktop is not None else _FILE_TURN_LIMIT if has_tools else _TURN_LIMIT))
     if trace:
         limit = min(limit, trace.max_calls - trace.calls)
     options = {"schema": schema} if operations else {}
@@ -831,9 +854,10 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
                 record("assistant", {"operation": operation, "path": path, "content": content})
             started = time.monotonic()
             action_status = "failed"
+            screen = None
             try:
                 if policy is not None:
-                    tool = path if operation in ("mcp", "plugin_tool") else (
+                    tool = path if operation in ("mcp", "plugin_tool") else "desktop" if operation == "desktop" else (
                         "terminal.execute" if operation == "execute" else f"filesystem.{operation}")
                     agent_resources.check_tool(policy, operation, tool)
                 if declined:
@@ -858,6 +882,9 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
                                          if all(word in (name + " " + description).casefold() for word in words)][:10]}
                 elif operation == "describe_tool":
                     result = {"result": files.describe_mcp(path)}
+                elif operation == "desktop":
+                    screen = desktop.act(content or path)
+                    result = {"result": screen["brief"]}
                 elif operation == SHOW_IMAGE:
                     result = {"result": show_image(files.execute(operation, path, content))}
                 elif operation == "read_artifact":
@@ -882,13 +909,23 @@ def run_turn(provider, instructions, messages, *, file_access, files, terminal_a
                 if trace:
                     trace.action(operation, action_status, time.monotonic() - started)
             if on_tool_result:
-                on_tool_result(operation, path, content, result)
+                # Typed text and screen contents stay out of event streams.
+                on_tool_result(operation, path, "" if operation == "desktop" else content, result)
             result.update(operation=operation, path=path[:4096])
+            if content and operation != "desktop":
+                # The model sees only these results, so include the start and end of its own request.
+                result["request"] = context.excerpt(content, 1000)
             if record:
                 record("tool", result)
             label = {"execute": "Terminal", "load_skill": "Skill", "mcp": "MCP tool"}.get(operation, "Tool")
             artifact = None
-            if trace and operation != "read_artifact":
+            if screen is not None:
+                if loop and loop.observation(result, after_tool=True, deadline=loop_deadline)[1]:
+                    return loop.stop_message
+                context.append(desktop.observation(screen))
+                draft = None
+                continue
+            if trace and operation not in ("read_artifact", "desktop"):
                 artifact, rendered = trace.artifact(operation, result)
             else:
                 rendered = json.dumps(result, ensure_ascii=False)
@@ -997,7 +1034,7 @@ def load_agent(name: str | None = None, directory: str | Path | None = None) -> 
     if name is None:
         choices = agent_names(project)
         if not choices:
-            raise ArvexError(f"No agents exist in {project}. Run arvex create agent --name NAME.")
+            raise ArvexError(f"No agents exist in {project}. Run arvex workspace create-agent NAME, or arvex agent create for a portable agent.")
         if len(choices) != 1:
             raise ArvexError("Choose an agent by name. Available agents: " + ", ".join(choices))
         name = choices[0]

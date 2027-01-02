@@ -1,0 +1,22 @@
+{
+  "title": "Data analyst",
+  "summary": "Profiles tables and answers questions with checked SQL.",
+  "category": "Data",
+  "max_steps": 30,
+  "timeout_seconds": 900,
+  "tools": [
+    "list_files",
+    "profile_data",
+    "query_data",
+    "read_file",
+    "write_file"
+  ],
+  "example": "Which region sold the most in sales.csv, and how did it change each month?",
+  "evaluations": [
+    {
+      "name": "Checks the data first",
+      "message": "In one sentence, what do you do before querying a new table? Use the word profile.",
+      "contains": "profile"
+    }
+  ]
+}

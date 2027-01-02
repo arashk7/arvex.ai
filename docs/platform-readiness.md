@@ -30,7 +30,7 @@ See the [extension authoring guide](extension-authoring.md) for the runtime supp
 | Assistance | A builder exposes selected Properties, runs a conversation with bounded context, and controls which tools need review. |
 | Management | A builder connects several agents in a workflow, reviews a proposed action, and resumes the run from its checkpoint. |
 
-For each project, start from shipped templates, replace at least one piece with builder-authored code, validate its behavior, then install and run it from a clean workspace.
+For each project, start from a shipped template (`arvex agent templates`), replace at least one piece with builder-authored code, validate its behavior, then install and run it from a clean workspace.
 
 ## Build an agent for long-running projects
 

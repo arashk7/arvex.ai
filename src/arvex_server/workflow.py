@@ -25,7 +25,7 @@ def operation_activity(operation):
         return "developing"
     if operation in ("list", "read", "read_range", "search", "load_skill", "find_tools", "describe_tool", "read_artifact"):
         return "researching"
-    if operation in ("execute", "mcp"):
+    if operation in ("execute", "mcp", "desktop"):
         return "executing"
     if operation in ("final", "ask_user", "send_parent"):
         return "chatting"

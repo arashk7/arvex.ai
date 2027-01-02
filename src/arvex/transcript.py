@@ -34,6 +34,13 @@ def run_event_line(event):
     if kind == "tool_result":
         value = event.get("result") if event["status"] == "ok" else event.get("error")
         return f"Tool {event['tool']} {event['status']}: {json.dumps(value, ensure_ascii=False)}"
+    if kind == "desktop":
+        return ("Answer the desktop's permission dialog to allow control." if event["state"] == "consent"
+                else f"Desktop control ended: {event.get('reason', 'done')}")
+    if kind == "sandbox_changes":
+        count = event["changes"]
+        return (f"Sandbox kept {count} changed {'file' if count == 1 else 'files'}. "
+                f"Review: arvex sandbox diff {event['session']} · Apply: arvex sandbox apply {event['session']}")
     if kind == "run_stopped":
         return f"Stopped [{event['status']}] {event['reason']} ({event['run_id']})"
     return None

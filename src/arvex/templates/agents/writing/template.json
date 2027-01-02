@@ -1,0 +1,22 @@
+{
+  "title": "Writing",
+  "summary": "Drafts and edits documents in your voice.",
+  "category": "Writing",
+  "max_steps": 30,
+  "timeout_seconds": 900,
+  "tools": [
+    "list_files",
+    "read_file",
+    "search_text",
+    "write_file",
+    "replace_text"
+  ],
+  "example": "Turn notes.md into a one-page announcement for customers.",
+  "evaluations": [
+    {
+      "name": "Keeps facts straight",
+      "message": "In one sentence, what do you do when a fact is missing from the notes? Use the word ask.",
+      "contains": "ask"
+    }
+  ]
+}

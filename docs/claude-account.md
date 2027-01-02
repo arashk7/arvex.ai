@@ -24,7 +24,8 @@ uv run --extra claude-account arvex gui
 For a published installation, use `pip install 'arvex[claude-account]'`.
 `claude-agent-sdk` wheels bundle Claude Code, so this mode does not require `ant`
 or a separate Go installation. An existing native `claude` on PATH is also
-accepted. The bundled runtime takes precedence. Keep the extra enabled during
+accepted, and so is the program inside the Claude Code extension for VS Code and
+its variants. The bundled runtime takes precedence, then PATH. Keep the extra enabled during
 later `uv sync`/`uv run` operations to retain it in the environment.
 
 In **General settings → LLM connection**, choose **Claude account · subscription**

@@ -94,11 +94,10 @@ def project_details(workspace, settings=None):
     from arvex_server.server import ProjectDetails
 
     if settings is not None:
-        document = save_project_settings(workspace, _validated(ProjectDetails, settings))
+        document = save_project_settings(workspace, _validated(ProjectDetails, settings), create=True)
     else:
-        document = project_settings(workspace)
-    if document is None:
-        raise ArvexError("Project settings were not found.")
+        # An existing folder on the canvas has no project.json until its details are first saved.
+        document = project_settings(workspace) or {"name": workspace.name}
     return {key: document.get(key, "") for key in ProjectDetails.model_fields}
 
 

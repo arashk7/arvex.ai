@@ -40,9 +40,23 @@ def cli_path():
     if installed := which("claude"):
         if Path(installed).suffix.lower() not in (".bat", ".cmd"):
             return installed
+    if bundled := _editor_cli():
+        return bundled
     raise ArvexError("Install Claude account support with uv sync --extra claude-account "
                      "or pip install 'arvex[claude-account]', then restart Arvex. "
                      "An existing native Claude Code installation on PATH also works; ant is only for Claude Console.")
+
+
+def _editor_cli():
+    """The Claude Code extension of VS Code and its variants brings its own program, but not on PATH."""
+    name = "claude.exe" if os.name == "nt" else "claude"
+    found = []
+    for editor in (".vscode", ".vscode-insiders", ".vscode-server", ".cursor", ".windsurf", ".vscode-oss"):
+        for path in (Path.home() / editor / "extensions").glob("anthropic.claude-code-*/resources/native-binary/" + name):
+            version = re.match(r"anthropic\.claude-code-(\d+)\.(\d+)\.(\d+)", path.parents[2].name)
+            if version and path.is_file() and not path.is_symlink() and os.access(path, os.X_OK):
+                found.append((tuple(map(int, version.groups())), str(path)))
+    return max(found)[1] if found else None
 
 
 def account_directory(account="default"):
@@ -75,7 +89,10 @@ def _json_command(arguments, account="default", *, stdin=None, cwd=None, timeout
             data = next((event for event in (parse_json(line) for line in reversed(reply["output"].splitlines())
                                              if line.lstrip().startswith("{")) if event.get("type") == "result"), None)
         else:
-            data = parse_json(reply["output"])
+            # Warnings share this stream, so start at the line that opens the JSON object.
+            output = reply["output"]
+            start = re.search(r"^\s*\{", output, re.MULTILINE)
+            data = json.JSONDecoder().raw_decode(output[start.start():].lstrip())[0] if start else parse_json(output)
     except (ValueError, RecursionError):
         raise ArvexError("Claude Code returned an invalid response. Check its installation or reconnect in General settings.") from None
     if not isinstance(data, dict):

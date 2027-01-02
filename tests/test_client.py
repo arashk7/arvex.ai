@@ -198,7 +198,7 @@ class ClientIntegrationTests(unittest.TestCase):
 
     def test_gui_sandbox_and_connection_controls_require_admin_and_keep_credentials_private(self):
         admin = Client(self.url, "admin-token", self.local)
-        for path, data in (("/v1/sandbox", {"enabled": True}),
+        for path, data in (("/v1/sandbox/changes/" + "a" * 32 + "/apply", {}), ("/v1/sandbox", {"enabled": True}),
                            ("/v1/connections", {"provider": "chatgpt"})):
             with self.assertRaisesRegex(ClientError, "403"):
                 self.client._request(path, data, method="PATCH" if path.endswith("sandbox") else "POST")

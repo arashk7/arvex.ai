@@ -5,8 +5,6 @@ from urllib.parse import urlparse
 
 from anyio import Event
 from anyio.from_thread import start_blocking_portal
-from mcp.client import Client
-from mcp.client.stdio import StdioServerParameters
 from arvex_clt.tools.permissions import ApprovalRequest
 from arvex_clt.sandbox import ToolRouter
 
@@ -23,7 +21,7 @@ def validate_mcp_servers(servers):
         if not isinstance(name, str) or not name or '/' in name or not isinstance(config, dict):
             raise ArvexError("Each MCP service needs a name without slashes and a connection object.")
         transport = config.get("transport", "stdio")
-        allowed = {"transport", "command", "args", "cwd"} if transport == "stdio" else {"transport", "url", "execution"}
+        allowed = {"transport", "command", "args", "cwd", "env"} if transport == "stdio" else {"transport", "url", "execution"}
         if config.keys() - allowed:
             raise ArvexError(f"Unknown connection settings for MCP service {name}.")
         if transport == "stdio":
@@ -33,6 +31,9 @@ def validate_mcp_servers(servers):
                 raise ArvexError("MCP args must be a list of strings.")
             if "cwd" in config and (not isinstance(config["cwd"], str) or not config["cwd"].strip()):
                 raise ArvexError("MCP cwd must be a nonempty directory path.")
+            environment = config.get("env", {})
+            if not isinstance(environment, dict) or any(not isinstance(item, str) for pair in environment.items() for item in pair):
+                raise ArvexError("MCP env must be an object of string values.")
         elif transport == "http":
             if "execution" in config and config["execution"] != "server":
                 raise ArvexError("HTTP MCP execution must be server when specified.")
@@ -51,10 +52,14 @@ class MCPConnection:
         self.tools = {}
 
     async def _connect(self, *, task_status):
+        # Importing the MCP client takes over a second, so commands without MCP services skip it.
+        from mcp.client import Client
+        from mcp.client.stdio import StdioServerParameters
+
         config = self.config
         server = config["url"] if config.get("transport") == "http" else StdioServerParameters(
             command=config["command"], args=config.get("args", []),
-            cwd=str(self.project / config.get("cwd", ".")))
+            cwd=str(self.project / config.get("cwd", ".")), env=config.get("env") or None)
         async with Client(server, mode="legacy", read_timeout_seconds=120) as client:
             stop = Event()
             task_status.started((client, stop))

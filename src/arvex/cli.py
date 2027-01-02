@@ -6,22 +6,66 @@ from getpass import getpass
 import json
 from pathlib import Path
 import select
+import shlex
 import sys
 from importlib.metadata import version
 
 from filelock import Timeout
 
-from arvex_server.registry import Registry, STARTER, private_directory, registry_path
+from arvex_server.registry import Registry, private_directory, registry_path
 from arvex_server.settings import ArvexError, setup
 from arvex_server.structured import parse_json
 
-from .config import create_agent, create_tool, install_agent, load_agent, update_settings, validate_steps
+from .agent_templates import ORDER, catalog
+from .config import MAX_STEPS, MIN_STEPS, create_agent, create_tool, install_agent, load_agent, update_settings, validate_steps
 from .runtime import RunControl, read_run, run_agent
 from .transcript import run_event_line
 
 
+# Commands for project agents and the client API live in arvex_server.cli. They share this entry point.
+_PROJECT_COMMANDS = frozenset({"agents", "history", "channel", "sandbox", "create", "migrate", "eval", "benchmark", "approvals"})
+_PROJECT_PLUGIN = frozenset({"enable", "disable"})
+_PROJECT_OPTIONS = frozenset({"--server", "--host", "--port", "--agent", "--message", "-m"})
+_PROJECT_CONFIG = frozenset({"--rename", "--model-tier", "--config-dir", "--file-access", "--approval-mode", "--internet",
+                             "--no-internet", "--skills", "--active-channel", "--planning", "--no-planning", "--subagents",
+                             "--no-subagents", "--subagent-access", "--max-subagents"})
+_PROJECT_HELP = """project agents and client API:
+  arvex agents                    List project agents and their activity
+  arvex history [NAME] [--clear]  Read or clear a project agent's chat history
+  arvex channel, arvex sandbox    Manage chat channels and the tool sandbox
+  arvex create plugin|project     Scaffold a runtime plugin or a project
+  arvex plugin enable|disable     Pin or remove an agent's runtime plugin
+  arvex approvals, eval, migrate  Resume approvals, run evals, export a legacy agent
+  arvex --agent NAME [-m TEXT]    Chat with a project agent in the terminal
+  arvex --server [--host --port]  Chat and serve the project API to arvex-clt
+"""
+_PROJECT_SETUP = ("Connect an account with --openai, --claude, or --claude-account. Add --user to share it with every "
+                  "portable agent; otherwise it applies to the current project. Add --reconnect to sign in again.")
+
+
+def _project_command(argv):
+    """Whether arguments belong to the project-agent command line."""
+    options = {argument.partition("=")[0] for argument in argv}
+    if not argv:
+        return False
+    if argv[0] in _PROJECT_COMMANDS or argv[0].partition("=")[0] in _PROJECT_OPTIONS:
+        return True
+    if argv[0] == "setup":
+        return bool(options & {"--user", "--openai", "--claude", "--claude-account", "--use-api-key", "--reconnect", "--config-dir", "--model"})
+    if argv[0] == "plugin":
+        return len(argv) > 1 and argv[1] in _PROJECT_PLUGIN
+    if argv[0] == "gui":
+        return bool(options & {"--server", "--host"})
+    if argv[0] == "config" and options & {"--desktop", "--no-desktop"} and not argv[1].startswith("-"):
+        from arvex_server.agent import agent_names
+
+        return argv[1] in agent_names()
+    return argv[0] == "config" and bool(options & _PROJECT_CONFIG)
+
+
 def parser():
-    commands = argparse.ArgumentParser(prog="arvex", description="Build and run one configurable Python agent at a time.")
+    commands = argparse.ArgumentParser(prog="arvex", description="Build and run one configurable Python agent at a time.",
+                                       epilog=_PROJECT_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands.add_argument("--version", action="version", version=version("arvex"))
     actions = commands.add_subparsers(dest="command", required=True)
 
@@ -29,12 +73,15 @@ def parser():
     agent = agent_actions.add_parser("create", help="Create an agent in the current directory")
     agent.add_argument("--name")
     agent.add_argument("--model")
-    agent.add_argument("--category", default="General")
+    agent.add_argument("--template", choices=ORDER, help="Start from a ready-made agent type")
+    agent.add_argument("--category")
     agent.add_argument("--max-steps", type=int)
     instructions = agent.add_mutually_exclusive_group()
     instructions.add_argument("--instruction")
     instructions.add_argument("--instruction-file", type=Path)
 
+    agent_templates = agent_actions.add_parser("templates", help="List ready-made agent types")
+    agent_templates.add_argument("--json", action="store_true")
     install = agent_actions.add_parser("install", help="Install the current agent in the Arvex library")
     update = install.add_mutually_exclusive_group()
     update.add_argument("--upgrade", action="store_true", help="Install a higher version of the same agent")
@@ -81,12 +128,15 @@ def parser():
     configuration.add_argument("--tool", help="Change settings of a registered tool by name")
     configuration.add_argument("--approval", choices=("ask", "allow", "deny"))
     configuration.add_argument("--enabled", action=argparse.BooleanOptionalAction)
+    configuration.add_argument("--desktop", dest="desktop_access", action=argparse.BooleanOptionalAction, default=None,
+                               help="Let this agent ask to use your desktop through Vexpilot while it runs")
 
     provider_check = actions.add_parser("check-provider", help="Send a minimal live request with the configured provider and model")
     provider_check.add_argument("--agent", help="Installed name or definition directory")
 
     connect = actions.add_parser("setup", help="Configure OpenAI credentials in private user settings")
-    connect.add_argument("--prompt-key", action="store_true", required=True)
+    connect.add_argument("--prompt-key", action="store_true", required=True, help="Save an OpenAI API key for portable agents")
+    connect.epilog = _PROJECT_SETUP
     for name in ("run", "gui"):
         command = actions.add_parser(name, help="Run an agent" if name == "run" else "Open the project canvas and agent editor")
         command.add_argument("target", nargs="?", help="Workspace directory or installed agent name" if name == "gui" else "Installed name or definition directory")
@@ -111,6 +161,7 @@ def parser():
     from .canvas_cli import register as register_canvas
 
     register_canvas(actions)
+
     from .extensions_cli import register as register_extensions
 
     register_extensions(actions)
@@ -131,11 +182,12 @@ def show_settings(settings):
     print(f"\nModel (next run)       {settings['model']}")
     print(f"Maximum steps          {settings['max_steps']}")
     print(f"Library category       {settings['category']}")
+    print(f"Desktop control        {'may ask to use it' if settings['desktop_access'] else 'off'}")
     print("\nTools and approvals (next run)")
     if not settings["tools"]:
         print("  No registered tools")
     for name, tool in settings["tools"].items():
-        print(f"  {name}  {'enabled' if tool.get('enabled', True) else 'disabled'}  {tool.get('approval', 'ask')}  {tool['entry']}")
+        print(f"  {name}  {'enabled' if tool.get('enabled', True) else 'disabled'}  {tool.get('approval', 'ask')}  {tool.get('entry') or tool['agent']}")
     print("\nInstructions (next run)\n" + settings["instructions"])
 
 
@@ -149,8 +201,8 @@ def interactive_settings(settings):
     if model:
         changes["model"] = model
     if limit:
-        if not limit.isascii() or not limit.isdecimal() or len(limit) > 2:
-            raise ArvexError("Enter a maximum step count from 1 to 32.")
+        if not limit.isascii() or not limit.isdecimal() or len(limit) > 3:
+            raise ArvexError(f"Enter a maximum step count from {MIN_STEPS} to {MAX_STEPS}.")
         changes["max_steps"] = validate_steps(int(limit))
     if instructions:
         changes["instructions"] = Path(instructions).expanduser().read_text(encoding="utf-8")
@@ -173,6 +225,7 @@ def configure(args):
     agent = load_agent(args.target)
     current = agent.settings()
     changes = {key: value for key, value in (("model", args.model), ("max_steps", args.max_steps), ("category", args.category),
+               ("desktop_access", args.desktop_access),
                ("instructions", args.instruction_file.read_text(encoding="utf-8") if args.instruction_file else args.instruction))
                if value is not None}
     if args.tools:
@@ -222,7 +275,7 @@ def _live_command(command, control):
     if fields[:1] == [":status"] and len(fields) == 1:
         print(json.dumps(control.snapshot()), file=sys.stderr)
     elif (len(fields) in (2, 3) and fields[0] == ":steps" and fields[1].isascii() and fields[1].isdecimal()
-          and len(fields[1]) <= 2 and fields[2:] in ([], ["save"])):
+          and len(fields[1]) <= 3 and fields[2:] in ([], ["save"])):
         control.change_limit(int(fields[1]), save=len(fields) == 3)
         print(f"Step limit queued for the next boundary ({'saved for future runs' if len(fields) == 3 else 'this run only'}).", file=sys.stderr)
     elif len(fields) == 2 and fields[0] == ":approve" and fields[1] in ("yes", "no"):
@@ -300,6 +353,11 @@ def run_command(args):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if _project_command(argv):
+        from arvex_server.cli import main as project_main
+
+        return project_main(argv)
     args = parser().parse_args(argv)
     try:
         if args.command == "agent" and args.agent_command == "create":
@@ -307,8 +365,18 @@ def main(argv=None):
             if not name:
                 raise ArvexError("Provide --name or enter an agent name in an interactive terminal.")
             instructions = args.instruction_file.read_text(encoding="utf-8") if args.instruction_file else args.instruction
-            optional = {key: value for key, value in (("model", args.model), ("max_steps", args.max_steps)) if value is not None}
-            print(create_agent(name, instructions=STARTER if instructions is None else instructions, category=args.category, **optional))
+            optional = {key: value for key, value in (("model", args.model), ("max_steps", args.max_steps), ("template", args.template)) if value is not None}
+            print(create_agent(name, instructions=instructions, category=args.category, **optional))
+            if args.template and sys.stderr.isatty():
+                example = next(item["example"] for item in catalog() if item["id"] == args.template)
+                print(f"Try: arvex run --workspace DIRECTORY -m {shlex.quote(example)}", file=sys.stderr)
+        elif args.command == "agent" and args.agent_command == "templates":
+            if args.json:
+                print(json.dumps(catalog(), indent=2, ensure_ascii=False))
+            else:
+                for item in catalog():
+                    print(f"{item['id']:<10} {item['summary']}")
+                print("\nStart with: arvex agent create --template NAME --name my-agent")
         elif args.command == "agent" and args.agent_command == "install":
             kind, name, release = install_agent(upgrade=args.upgrade, replace=args.replace)
             print(f"Installed {kind} {name} {release}")
@@ -365,7 +433,7 @@ def main(argv=None):
             from .workflow_runtime import _provider
 
             agent = resolve_agent(args.agent)
-            provider = _provider(agent, False, None)
+            provider = _provider(agent, False, None, Path.cwd())
             step = provider.step("Return a final answer with the text ready.",
                                  [{"role": "user", "content": "Run the connection check."}], None)
             if step.get("status") != "final":

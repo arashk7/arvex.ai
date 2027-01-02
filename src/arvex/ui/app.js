@@ -46,6 +46,7 @@ function settingsView(next) {
   byId("category").value = next.category;
   byId("turn-timeout").value = next.timeout_seconds;
   byId("remember").checked = next.persistent_memory;
+  byId("desktop-access").checked = next.desktop_access;
   renderTools(next.tools);
   renderStudio(next);
   renderEvaluations(next.evaluations, (evaluation) => startRun({ evaluation }));
@@ -99,7 +100,8 @@ byId("settings-form").addEventListener("submit", async (event) => {
     if (!section || section === "tools") changes.tools = toolChanges();
     const drafts = {
       instructions: { instructions: byId("instructions").value },
-      configuration: { model: byId("model").value.trim(), category: byId("category").value.trim(), persistent_memory: byId("remember").checked },
+      configuration: { model: byId("model").value.trim(), category: byId("category").value.trim(), persistent_memory: byId("remember").checked,
+        desktop_access: byId("desktop-access").checked },
       harness: { max_steps: byId("max-steps").valueAsNumber, timeout_seconds: byId("turn-timeout").valueAsNumber },
       context: { context_layout: studioChanges().context_layout },
       evaluation: { evaluations: studioChanges().evaluations },

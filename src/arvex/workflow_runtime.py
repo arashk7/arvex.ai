@@ -23,6 +23,7 @@ from arvex_server.structured import parse_json
 
 from . import workflow_definition as definition
 from .runtime import _redact, run_agent, state_directory
+from .tool_sandbox import open_sandbox
 
 MODEL_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["value", "done", "tool", "arguments"],
                 "properties": {"value": {"type": "string"}, "done": {"type": "boolean"},
@@ -180,16 +181,16 @@ def _context(frame, token, node_input=None, output=None):
             "input": token["input"] if node_input is None else node_input, "output": output or {}}
 
 
-def _provider(agent, demo, model):
+def _provider(agent, demo, model, workspace=None):
     if hasattr(agent, "_provider"):
         return agent._provider(demo, model_override=model) if model else agent._provider(demo)
     from .runtime import _provider as single_provider
 
     override = replace(agent, data={**agent.data, "model": model}) if model else agent
-    return single_provider(override, demo)[0]
+    return single_provider(override, demo, workspace)[0]
 
 
-def _model(agent, message, config, demo, seconds):
+def _model(agent, message, config, demo, seconds, workspace=None):
     allowed = config.get("tools", [])
     if demo:
         if allowed and not message.startswith("Observation:"):
@@ -202,7 +203,7 @@ def _model(agent, message, config, demo, seconds):
                     "as a string in arguments. Only choose from these tools: " + json.dumps(allowed))
     used = len(instructions) + len(json.dumps(MODEL_SCHEMA, ensure_ascii=False)) + len(message)
     update(stage="Thinking", node="Model", context={"selected_characters": used, "limit_characters": None, "included_messages": 1})
-    provider = _provider(agent, False, config.get("model"))
+    provider = _provider(agent, False, config.get("model"), workspace)
     if hasattr(provider, "request_timeout"):
         provider.request_timeout = min(provider.request_timeout, seconds)
     result = provider.step(
@@ -237,7 +238,15 @@ def _tool(agent, workspace, name, arguments, timeout, demo):
         raise ArvexError(f"Tool {name} is unavailable or disabled.")
     if tool.approval != "allow":
         raise ArvexError(f"Tool {name} needs an allowed policy in the agent settings.")
-    result = tool.invoke(tool.arguments(arguments), workspace, timeout=timeout)
+    arguments = tool.arguments(arguments)
+    # Workflow runs have nobody to ask, so a policy that needs network approval refuses the tool.
+    if sandbox := open_sandbox(workspace):
+        try:
+            result = sandbox.invoke(tool, arguments, timeout=timeout)
+        finally:
+            sandbox.close()
+    else:
+        result = tool.invoke(arguments, workspace, timeout=timeout)
     if result["status"] != "ok":
         raise ArvexError(result["error"])
     return result.get("result")
@@ -379,7 +388,7 @@ class Execution:
                 token["sub"] = _frame(self.documents[name], values)
             return self.advance(name, token["sub"], key + "/")
         if kind == "Model":
-            return _model(self.agent, values["message"], config, demo, seconds)
+            return _model(self.agent, values["message"], config, demo, seconds, self.workspace)
         if kind == "Tool":
             return {"value": _tool(self.agent, self.workspace, config["name"], values["arguments"], seconds, demo)}
         if kind == "Agent":

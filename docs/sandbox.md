@@ -110,6 +110,12 @@ package search paths, preventing imports from the project or its `sitecustomize`
 No executable worker file is left in the writable project. The terminal's
 bounded process-group runner is also reused for argv-only Docker CLI control.
 
+Portable agents and workflow tools follow the policy of the project they work
+in: when a run's folder or one of its parents has an enabled `sandbox.json`, their
+registered Python functions run in the same kind of copy. They never fall back to
+the host. Desktop control is separate. It acts on your real desktop, so a sandbox
+does not limit it.
+
 ## Configuration
 
 Each agent has an **Internet access** switch in its Configuration tab, saved as
@@ -176,7 +182,7 @@ which defaults to `false`):
 | `cpus` | 0.1–16 cores, enforced by cgroups. |
 | `memory_mb` | 64–16384 MiB. Swap allowance equals the memory limit, disabling additional swap. |
 | `pids` | 16–1024 container tasks. Open file descriptors are separately capped at 256 per process. |
-| `timeout` | 0.1–120 seconds per tool execution. A timed-out command causes the whole container to be removed, stopping detached descendants too. |
+| `timeout` | 0.1–120 seconds per tool execution. A timed-out command is stopped with everything it started, and the copy stays available. If a descendant cannot be stopped, the whole container is removed. |
 | `session_seconds` | 1–3600 seconds total container lifetime; default 1800. Docker PID 1 exits at this deadline, including after a client crash. |
 | `workspace_mb` | 16–4096 MiB tmpfs limit for a writable copy; must be below `memory_mb`. `/tmp` has a separate 32 MiB noexec tmpfs, charged to the same container memory budget. |
 | `project_mb` | 1–1024 MiB maximum copied source data; must not exceed `workspace_mb`. |
@@ -254,24 +260,36 @@ Arvex checkpoints supported changes into private local review bundles:
 arvex sandbox list
 arvex sandbox diff SESSION_ID
 arvex sandbox apply SESSION_ID
+arvex sandbox discard SESSION_ID
 
 # For the remote client's directory:
 arvex-clt sandbox list
 arvex-clt sandbox diff SESSION_ID
 arvex-clt sandbox apply SESSION_ID
+arvex-clt sandbox discard SESSION_ID
 ```
+
+The workbench lists the same change sets for a project, with **Apply to project** and
+**Discard**.
+
+Unapplied changes continue into the next sandbox, so an agent finds the files it
+wrote in an earlier turn or run. A newer change set replaces the ones it
+contains. If you edited the same file in the project meanwhile, your version
+wins in the new copy, and the earlier change set stays saved for you to review.
+Discarding a change set stops it from continuing and leaves the project as it is.
 
 Application is a local user action with no model or HTTP tool route. It validates
 the bundle, current policy, paths, SHA-256 content hashes and source conflicts
 before writing, then asks approval for each host operation. Host writes reuse
 `FileManager`'s symlink and hard-link protections. It is not a multi-file
 transaction: denial or an error during application can leave earlier approved
-files applied. New directories are approved separately. Empty directories,
-executable-bit changes, binary files and text over the existing 12,000-byte
-file-tool limit are not automatically applied; review those outputs separately.
+files applied. New directories are approved separately. Binary files and long
+text files up to 16 MiB each are saved and applied too. Links, empty
+directories and files over that limit are not applied.
 
 Audit logs are `.arvex-sandbox/logs/SESSION_ID.jsonl`; review bundles are
-`.arvex-sandbox/changes/SESSION_ID.json`. State directories use mode 0700 and
+`.arvex-sandbox/changes/SESSION_ID.json`, with binary and long files saved
+beside them. State directories use mode 0700 and
 files use 0600. Logs record authorization hashes, operation names, duration,
 exit codes, failures and lifecycle events, without command bodies, file contents
 or raw Docker diagnostics. Review bundles intentionally contain proposed source
@@ -314,7 +332,7 @@ server-internet-only turns do not create one. Worker code is cached in memory,
 Docker uses CLI argv rather than a shell/SDK, and there is no image build,
 dependency installation, file synchronization or stats polling in the normal
 tool loop. Review checkpoints hash the copy once per mutating turn, export
-only changed small text, and cap responses/bundles at 4 MB. Use narrow `include`
+only changed files, and cap bundles at 4 MB, apart from binary and long files. Use narrow `include`
 paths, exclude dependency/build directories and choose an image with dependencies
 preinstalled to reduce copy, startup and checkpoint work.
 

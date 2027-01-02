@@ -46,11 +46,11 @@ from .attachments import ATTACHMENT_LIMIT, AttachmentInput, decode_attachments
 from .channels.catalog import CHANNELS, agent_disabled_channels, channel_options, project_channels, require_channel
 from .configuration import configuration
 from .project_config import (available_models, project_configuration, provider_root, update_project_configuration,
-                             sandbox_configuration, update_sandbox_configuration)
+                             review_sandbox_changes, sandbox_changes, sandbox_configuration, update_sandbox_configuration)
 from .connections import ConnectionManager
 from .skills import available_skills, project_skill, project_skill_files, save_skill, skill_catalog, skill_metadata
 from .tools.plugins import internet_access
-from .settings import ArvexError, read_json, write_json
+from .settings import ArvexError, DEFAULT_MODEL, read_json, write_json
 from .remote import RemoteTurn, TurnConflict
 from .workflow import MAX_SUBAGENTS, WorkflowStore, project_subagents
 from .execution import execution_report, project_token_usage, recent_runs
@@ -441,6 +441,7 @@ class AgentUpdate(BaseModel):
     file_access: Literal["none", "read", "write"] | None = None
     approval_mode: Literal["ask", "always"] | None = None
     internet_access: bool | None = None
+    desktop_access: bool | None = None
     active_channel: Literal["terminal", "telegram"] | None = None
     disabled_channels: list[str] | None = Field(default=None, max_length=len(CHANNELS))
     tools: list[Literal["filesystem", "terminal"]] | None = None
@@ -1245,6 +1246,14 @@ def create_app(project, token, instance, *, demo=False, on_shutdown=None, client
     @app.patch("/v1/sandbox")
     def edit_sandbox(body: dict[str, Any]):
         return update_sandbox_configuration(project, body)
+
+    @app.get("/v1/sandbox/changes")
+    def list_sandbox_changes():
+        return {"changes": sandbox_changes(project)}
+
+    @app.post("/v1/sandbox/changes/{session}/{action}")
+    def decide_sandbox_changes(session: str, action: Literal["apply", "discard"]):
+        return review_sandbox_changes(project, session, action)
 
     @app.get("/v1/connections")
     def saved_connections():

@@ -1,3 +1,5 @@
 {
-    "vexcod.demo": true
+    "vexcod.demo": false,
+    "vexcod.modelTier": "",
+    "vexcod.model": ""
 }

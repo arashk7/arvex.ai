@@ -1,0 +1,22 @@
+{
+  "title": "Research",
+  "summary": "Collects evidence from files and web pages and cites every claim.",
+  "category": "Research",
+  "max_steps": 40,
+  "timeout_seconds": 1200,
+  "tools": [
+    "list_files",
+    "read_file",
+    "search_text",
+    "fetch_url",
+    "write_file"
+  ],
+  "example": "Compare the options described in the notes folder and cite where each fact comes from.",
+  "evaluations": [
+    {
+      "name": "Names its sources",
+      "message": "In one sentence, what must each claim in your report have? Use the word source.",
+      "contains": "source"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "title": "Planner",
+  "summary": "Manages a calendar, finds free time, and prevents clashes.",
+  "category": "Planning",
+  "max_steps": 30,
+  "timeout_seconds": 900,
+  "tools": [
+    "today",
+    "list_events",
+    "find_free_time",
+    "add_event",
+    "remove_event",
+    "export_calendar",
+    "list_tasks",
+    "add_task",
+    "complete_task"
+  ],
+  "example": "Find an hour for a design review on Thursday and add it.",
+  "evaluations": [
+    {
+      "name": "Avoids clashes",
+      "message": "In one sentence, what do you check before adding an event? Use the word calendar.",
+      "contains": "calendar"
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 {
   "schema_version": 1,
-  "name": "Vexcod VS Code extension"
+  "name": "Vexcod VS Code extension",
+  "agents": {}
 }

@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from .agent_templates import ORDER
 from .canvas import Canvas
 
 
@@ -17,7 +18,11 @@ def register(actions):
     place = commands.add_parser("place", help="Add an agent from the library to the canvas")
     place.add_argument("source", help="Definition reference, such as local:vexcod or installed:reviewer")
     place.add_argument("--project", help="Project canvas ID or unique name")
-    for command in (project, place):
+    create = commands.add_parser("create", help="Create an agent in this workspace and add it to the canvas")
+    create.add_argument("name")
+    create.add_argument("--template", choices=ORDER, help="Agent type to start from (see arvex agent templates)")
+    create.add_argument("--project", help="Project canvas ID or unique name")
+    for command in (project, place, create):
         command.add_argument("--x", type=int, default=28)
         command.add_argument("--y", type=int, default=29)
     connect = commands.add_parser("connect", help="Add a project connection to an agent node")
@@ -36,6 +41,9 @@ def run(args):
         result = canvas.state()
     elif action == "project":
         result = canvas.create({"kind": "project", "name": args.name, "existing": args.existing, "x": args.x, "y": args.y})
+    elif action == "create":
+        result = canvas.create({"kind": "agent", "name": args.name, "template": args.template, "project": args.project,
+                                "x": args.x, "y": args.y})
     elif action == "place":
         _, definition = canvas.resolve(args.source)
         result = canvas.create({"kind": "agent", "source": args.source, "agent_id": definition["agent_id"],

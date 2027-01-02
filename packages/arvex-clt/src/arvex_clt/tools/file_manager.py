@@ -364,7 +364,7 @@ class FileManager:
         return result
 
     def _create(self, directory, name, content, *, replace=False, mode=0o600, limit=_TEXT_LIMIT, expected=None):
-        data = content.encode("utf-8")
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
         if len(data) > limit:
             raise ArvexError(f"File content exceeds the {limit:,}-byte limit.")
         if not {os.link, os.unlink}.issubset(os.supports_dir_fd):

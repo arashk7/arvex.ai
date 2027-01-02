@@ -204,3 +204,21 @@ class ProjectConfigurationTests(unittest.TestCase):
             update_configuration(self.agent, mcp_servers={})
             with self.assertRaisesRegex(ArvexError, "unavailable"):
                 tools.call_mcp("external/echo", '{"text":"revoked"}')
+
+
+class ExistingFolderTests(unittest.TestCase):
+    def test_existing_canvas_folder_opens_in_the_project_editor_before_it_has_settings(self):
+        from tempfile import TemporaryDirectory
+        from arvex.canvas import Canvas
+        from arvex.workspace_commands import project_details
+
+        with TemporaryDirectory() as temporary:
+            workspace = Path(temporary).resolve()
+            folder = workspace / "repo"
+            folder.mkdir()
+            Canvas(workspace).create({"kind": "project", "name": "repo", "existing": True, "x": 28, "y": 29})
+            details = project_details(folder)
+            self.assertEqual(details["name"], "repo")
+            self.assertEqual(list(folder.iterdir()), [])
+            saved = project_details(folder, {**details, "name": "My repo"})
+            self.assertEqual((saved["name"], project_details(folder)["name"]), ("My repo", "My repo"))

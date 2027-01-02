@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
+from shutil import rmtree
 from threading import RLock
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ from filelock import FileLock
 from arvex_server.project_directory import (
     create_project_folder, project_folder, project_name, project_settings, save_project_settings, valid_position, list_projects,
 )
-from arvex_server.registry import ID, Registry, STARTER, private_directory, registry_path, regular, valid_name
+from arvex_server.registry import ID, Registry, private_directory, registry_path, regular, valid_name
 from arvex_server.settings import ArvexError, DEFAULT_MODEL, write_json
 from arvex_server.structured import parse_json
 
@@ -373,14 +374,12 @@ class Canvas:
         if folder.exists() or folder.is_symlink():
             raise ArvexError(f"The folder {relative} already exists. Choose a different name or use its library entry.")
         model = payload.get("model", DEFAULT_MODEL)
-        category = payload.get("category", "General")
-        instructions = payload.get("instructions", STARTER)
         folder.mkdir(mode=0o700)
         try:
-            create_agent(name, folder, instructions, model=model, category=category)
+            create_agent(name, folder, payload.get("instructions"), model=model, category=payload.get("category"),
+                         template=payload.get("template"))
         except (ArvexError, OSError, UnicodeError):
-            (folder / ".arvex-scaffold.lock").unlink(missing_ok=True)
-            folder.rmdir()
+            rmtree(folder)  # This call created the folder, so it holds only the unfinished definition.
             raise
         _, item = self.resolve("local:" + relative)
         node.update(name=name, source=item["source"], agent_id=item["agent_id"])

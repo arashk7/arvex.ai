@@ -1,6 +1,9 @@
 import { byId, request, text } from "/api.js";
 
 const toggle = byId("terminal-toggle");
+// The project workbench around an embedded editor already shows the Terminal for both.
+const embedded = window.parent !== window;
+toggle.hidden = embedded;
 const panel = document.createElement("section");
 panel.id = "terminal-panel";
 panel.className = "terminal-panel";
@@ -94,4 +97,4 @@ close.addEventListener("click", () => show(false, { focus: true }));
 panel.addEventListener("keydown", (event) => {
   if (event.key === "Escape") show(false, { focus: true });
 });
-if (sessionStorage.getItem(preference) === "1") show(true);
+if (!embedded && sessionStorage.getItem(preference) === "1") show(true);

@@ -12,6 +12,11 @@ from .model_context import ContextLimitError
 from .structured import FILE_STEP_SCHEMA, STEP_SCHEMA, parse_json, validate_step
 
 
+# Structured steps carry whole file edits, and reasoning models also spend this budget on thinking.
+MAX_OUTPUT_TOKENS = 16_000
+REQUEST_TIMEOUT = 180
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -23,7 +28,7 @@ class OpenAIProvider:
         self.provider = "chatgpt" if chatgpt else "openai"
         self._token = token
         self._chatgpt = chatgpt
-        self.request_timeout = 45
+        self.request_timeout = REQUEST_TIMEOUT
 
     def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         self.last_usage = {}
@@ -48,7 +53,7 @@ class OpenAIProvider:
         if self._chatgpt:
             payload["stream"] = True
         else:
-            payload["max_output_tokens"] = 1000
+            payload["max_output_tokens"] = MAX_OUTPUT_TOKENS
         try:
             request = Request("https://api.openai.com/v1/responses", data=json.dumps(payload).encode(),
                               headers={"Content-Type": "application/json",

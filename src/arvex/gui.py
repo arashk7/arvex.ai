@@ -306,14 +306,21 @@ class Workbench:
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, agent=None, *, directory=None, workspace=None, demo=False, port=0, frame_parent=None):
+    def __init__(self, agent=None, *, directory=None, workspace=None, demo=False, port=0, frame_parent=None, terminal=None):
         self.token = token_urlsafe(32)
         self.frame_parent = frame_parent
-        self.workbench = Workbench(agent, directory, workspace, demo, terminal=TerminalLog(secrets=(self.token,)))
+        # Pages embedded in the project workbench write to its Terminal, so there is one log to read.
+        shared = terminal is not None
+        if shared:
+            terminal.secrets += (self.token,)
+        else:
+            terminal = TerminalLog(secrets=(self.token,))
+        self.workbench = Workbench(agent, directory, workspace, demo, terminal=terminal)
         self.workflow_app = _workflow_app(self.workbench)
         super().__init__(("127.0.0.1", port), Handler)
         self.origin = f"http://127.0.0.1:{self.server_port}"
-        terminal = self.workbench.terminal
+        if shared:
+            return
         target = agent.name if agent is not None else self.workbench.canvas.directory
         terminal.command("arvex", "gui", target, *(("--demo",) if demo else ()))
         terminal.write(f"Workbench listening on {self.origin}.")
@@ -341,7 +348,7 @@ class Handler(BaseHTTPRequestHandler):
         ancestors = "'self'" if embedded else "'none'"
         if embedded and self.server.frame_parent:
             ancestors += " " + self.server.frame_parent
-        self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'self'; style-src {style}; connect-src 'self'; frame-src 'self'; frame-ancestors {ancestors}; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'self'; style-src {style}; connect-src 'self'; img-src 'self' data:; frame-src 'self'; frame-ancestors {ancestors}; base-uri 'none'; form-action 'none'")
         self.end_headers()
         try:
             self.wfile.write(body)

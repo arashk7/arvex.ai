@@ -3,6 +3,7 @@ import { Background, Controls, Handle, Position, ReactFlow, ReactFlowProvider, u
 import { Code2, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { WorkflowNodeEditor } from "./workflow-node-editor";
 import { SchemaFields } from "./node-fields";
+import { useInitialFit } from "./use-initial-fit";
 
 const transfer = "application/x-arvex-loop-node";
 const clamp = value => Math.max(0, Math.min(1600, Math.round(value)));
@@ -27,6 +28,7 @@ const nodeTypes = { loop: LoopNode };
 
 function LoopDesigner({ loaded, save, refresh, edit, busy }) {
   const flow = useReactFlow();
+  useInitialFit();
   const { catalog, nodes: scripts } = loaded;
   const [graph, setGraph] = useState(loaded.graph);
   const [selected, setSelected] = useState(null);
@@ -115,7 +117,7 @@ function LoopDesigner({ loaded, save, refresh, edit, busy }) {
       <aside className="wf-palette" aria-label="Loop node palette">
         <header className="wf-palette-heading"><h2>Node palette</h2><button className="icon-button" type="button" aria-label="Refresh loop node library" onClick={() => refresh().catch(failure => setError(failure.message))}><RefreshCw size={14} /></button></header>
         <button className="astudio-primary wf-new-node" onClick={() => edit("")}><Plus size={14} /> New Python node</button>
-        <input aria-label="Search loop nodes" type="search" value={search} onChange={event => setSearch(event.target.value)} />
+        <input aria-label="Search loop nodes" placeholder="Search nodes" type="search" value={search} onChange={event => setSearch(event.target.value)} />
         {loaded.diagnostics.map(item => <p role="status" key={item}>{item}</p>)}
         {[["Local nodes", "local"], ["Installed nodes", "installed"], ["Built-in nodes", undefined]].map(([label, family]) => {
           const entries = items.filter(([, item]) => item.wnode === family);

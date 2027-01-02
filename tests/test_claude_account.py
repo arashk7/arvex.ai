@@ -45,9 +45,30 @@ class ClaudeAccountTests(unittest.TestCase):
         with patch.object(account, "distribution", return_value=sdk), patch.object(account, "which") as path:
             self.assertEqual(account.cli_path(), str(native))
             path.assert_not_called()
-        with patch.object(account, "distribution", side_effect=PackageNotFoundError), patch.object(account, "which", return_value=None):
+        with patch.object(account, "distribution", side_effect=PackageNotFoundError), patch.object(account, "which", return_value=None), \
+                patch.object(account.Path, "home", return_value=self.root):
             with self.assertRaisesRegex(ArvexError, "uv sync --extra claude-account"):
                 account.cli_path()
+
+    @unittest.skipIf(os.name == "nt", "uses POSIX file modes")
+    def test_the_newest_editor_extension_supplies_the_cli_when_nothing_else_does(self):
+        def extension(version, mode=0o700, editor=".vscode"):
+            program = self.root / editor / "extensions" / f"anthropic.claude-code-{version}-linux-x64/resources/native-binary/claude"
+            program.parent.mkdir(parents=True)
+            program.write_text("fixture")
+            program.chmod(mode)
+            return program
+        extension("2.1.9")
+        newest = extension("2.1.10", editor=".cursor")
+        extension("2.1.11", mode=0o600)  # Not a program.
+        linked = extension("2.1.12")
+        linked.unlink()
+        linked.symlink_to(newest)
+        with patch.object(account, "distribution", side_effect=PackageNotFoundError), patch.object(account.Path, "home", return_value=self.root):
+            with patch.object(account, "which", return_value=None):
+                self.assertEqual(account.cli_path(), str(newest))
+            with patch.object(account, "which", return_value="/usr/bin/true"):
+                self.assertNotEqual(account.cli_path(), str(newest))
 
     def test_environment_cannot_inherit_api_credentials_or_provider_overrides(self):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "SECRET", "ANTHROPIC_AUTH_TOKEN": "SECRET",

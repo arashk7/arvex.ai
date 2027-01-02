@@ -151,7 +151,7 @@ class DockerBackend:
                         for item in sorted(Path(snapshot).iterdir()):
                             output.add(item, arcname=item.name, recursive=True)
                     archive.seek(0)
-                    reply = self._json(self._exec(worker_script(), "import", str(config.project_mb * 1024 * 1024)),
+                    reply = self._json(self._exec(worker_script(), "import", str(config.workspace_mb * 1024 * 1024)),
                                        stdin=archive, timeout=config.timeout)
                     if reply.get("ok") is not True:
                         raise ArvexError("Could not initialize the isolated sandbox workspace.")
@@ -167,10 +167,13 @@ class DockerBackend:
     def execute(self, request):
         if not self.started or self.closed:
             raise ArvexError("Sandbox is not running.")
+        timeout = min(request.get("timeout") or self.config.timeout, self.config.timeout)
         try:
-            reply = self._json(self._exec(worker_script()), data=json.dumps({**request, "timeout": self.config.timeout}).encode(),
-                               timeout=self.config.timeout + 2,
-                               limit=4_000_000 if request["operation"] in ("snapshot", "show_image") else 128000)
+            reply = self._json(self._exec(worker_script()), data=json.dumps({**request, "timeout": timeout}).encode(),
+                               # The worker may need a moment to stop what a timed-out command left running.
+                               timeout=(self.config.timeout if request["operation"] in ("snapshot", "export") else timeout) + 5,
+                               limit={"snapshot": 4_000_000, "show_image": 4_000_000, "export": 24_000_000}.get(
+                                   request["operation"], 128000))
         except BaseException:
             self.terminate()
             raise
@@ -180,8 +183,8 @@ class DockerBackend:
         if not reply["ok"]:
             raise ArvexError(str(reply.get("error", "Sandbox tool failed."))[:12000])
         result = reply.get("result")
-        if isinstance(result, dict) and result.get("timed_out"):
-            self.terminate()  # Kill every descendant, including processes that escaped the shell's process group.
+        if isinstance(result, dict) and result.get("timed_out") and result.pop("stopped", False) is not True:
+            self.terminate()  # The worker could not stop every descendant, so remove the whole container.
         return result
 
     def status(self):

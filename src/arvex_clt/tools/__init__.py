@@ -25,6 +25,7 @@ class LocalTools:
         self.sandbox_policy_directory = sandbox_policy_directory or self.directory
         self.sandbox = None
         self.lock = RLock()
+        self.recheck = False
 
     def sandbox_policy(self):
         from ..sandbox import SandboxConfig, load_config
@@ -42,8 +43,10 @@ class LocalTools:
                 raise ArvexError("internet_access must be a boolean.")
             if not internet_access:
                 config = replace(config, network="none")
+        # A new turn sees files the user edited or applied in the meantime, as host tools would.
+        recheck, self.recheck = self.recheck, False
         if self.sandbox is not None and (config != self.sandbox.config or self.sandbox.manager.closed
-                                         or self.sandbox.manager.expired()):
+                                         or self.sandbox.manager.expiring() or recheck and self.sandbox.manager.stale()):
             self.sandbox.close()
             self.sandbox = None
         if config.enabled and self.sandbox is None:
@@ -102,6 +105,7 @@ class LocalTools:
         with self.lock:
             if self.sandbox is not None:
                 self.sandbox.checkpoint()
+                self.recheck = True
 
     def close(self):
         with self.lock:

@@ -2,6 +2,9 @@
 
 ## 0.13.0
 
+- Start from eight ready-made agent types: coding, research, data, writing, planner, assistant, support, and manager. Choose one under **New agent**, or use `arvex agent create --template TYPE` or `arvex canvas create NAME --template TYPE`.
+- Agents see the request they made next to each tool result, so they can quote a query or command and avoid repeating it.
+- The workflow and loop editors show their **Save** and **New node** buttons for portable agents and open with the whole graph in view. New agents no longer overlap on the canvas.
 - Drag an agent’s handle onto one or more projects in the main graph. Dropping a project agent onto the same project again reuses its instance. Manage portable agent connections from the canvas or CLI.
 - Discover other agents on the graph, delegate a question or task, and receive the reply. Launch multiple independent workers from the same agent definition. New project agents enable delegation by default.
 - Select an agent to open Chat, Properties, and Profiler in the collapsible sidebar. Agent authors choose which settings appear in Properties. Pin context usage, activity, CPU, or worker memory readings to the agent card.
@@ -11,14 +14,23 @@
 - Use **Arvexer** for VS Code to code with the Vexcod agent. The Linux x64 extension bundles Python and Arvex and creates its own virtual environment on first activation. [Installation and usage](test_projects/vexcod/README.md)
 - Choose a model and approval mode beside the Arvexer chat composer. Attach files or selections, preview diffs, approve commands, and undo individual edits. Track context usage and active subagents, delegate a read-only code review, and resume work from a `PROJECT_STATE.md` checkpoint.
 
-- Restore the 0.12.0 project workbench and Agent Studio as the default GUI. Open the schema 2 canvas with `arvex gui --compact`.
+- Open the project workbench, Agent Studio, and portable agents together with `arvex gui`.
 
 - Create and install definitions with `arvex agent create` and `arvex agent install`. Open a canvas with `arvex gui`.
 - Register and run developer-provided Python functions with validated arguments, approvals, and private run traces.
 - Edit only the step limit during a run. Scope changes to the current run or save them for later runs.
 - Use schema version 2 for new definitions and preserve the local registry, conversation memory, and knowledge retrieval.
 - Save canvas projects and agent placements in `arvex.json` only after a workspace change. Open the full Agent Editor from an agent’s actions.
-- Release Arvex under Apache-2.0. Retire the older workbench, remote client, delegation, channels, and plugin platform.
+- Release Arvex under Apache-2.0.
+- Reach project agents from the `arvex` command again: `agents`, `history`, `channel`, `sandbox`, `create`, `approvals`, account sign-in through `setup`, and the client API with `arvex --server`.
+- Use a saved ChatGPT, Claude Console, or Claude account connection for portable agent runs. A project's connection takes precedence over the user's.
+- Let an agent ask to use your Linux desktop through Vexpilot, a separate project, by enabling **Desktop control** in its settings.
+- Sandboxed agents keep their unapplied files from one run to the next, keep their work after a command times out, and return binary and long files. Portable agents and workflow tools follow the project's sandbox too. Drop a change set with `arvex sandbox discard`.
+- The workbench has one terminal, shared by every page that shows it.
+- Use the Claude Code program inside your VS Code extension for a Claude account when no other is installed.
+- Set `timeout_seconds` on a tool for builds and tests of up to 10 minutes. Stopping a run also stops the commands its tools started.
+- Allow up to 100 steps and 30 minutes per turn, 40,000 characters of tool arguments, and 16,000 output tokens per step. Time spent reviewing an approval no longer uses up the turn.
+- Report token usage and subagent tool calls in the run trace.
 
 ## 0.12.0
 

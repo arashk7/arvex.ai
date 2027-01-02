@@ -71,6 +71,69 @@ def copy_project(permissions, destination):
     return baseline
 
 
+def fingerprint(permissions):
+    """Notice project edits made after a copy without reading file contents again."""
+    rows = []
+    for directory, folders, names in os.walk(permissions.project, followlinks=False):
+        parent = Path(directory).relative_to(permissions.project)
+        folders[:] = [name for name in folders if permissions.traverse((parent / name).as_posix())]
+        for name in names:
+            path = (parent / name).as_posix()
+            if permissions.exposed(path):
+                try:
+                    info = os.lstat(os.path.join(directory, name))
+                except OSError:
+                    continue
+                rows.append((path, info.st_size, info.st_mtime_ns, info.st_mode))
+        if len(rows) > permissions.config.max_files:
+            break
+    return sha256(repr(sorted(rows)).encode()).hexdigest()
+
+
+def carry_changes(permissions, snapshot, baseline, bundles):
+    """Continue earlier unapplied work in a new copy.
+
+    ``baseline`` keeps the project's own digests, so the next review still compares with the
+    project. A file the user edited since then wins over the sandbox's older version.
+    Returns the IDs that this copy now contains completely, and the paths left behind.
+    """
+    from .review import change_data
+
+    complete, conflicts, opened = [], [], set()
+    for bundle in bundles:
+        clean = True
+        for change in bundle["changes"]:
+            path, before, after = change["path"], change.get("before"), change.get("after")
+            present = baseline.get(path)
+            if present == after and "executable" not in change:
+                continue
+            if change.get("unsupported") or not permissions.exposed(path) or present not in (before, after):
+                conflicts.append(path)
+                clean = False
+                continue
+            target = snapshot / path
+            try:
+                data = change_data(permissions.project, change)
+                for parent in reversed(target.relative_to(snapshot).parents):
+                    folder = snapshot / parent
+                    folder.mkdir(mode=0o700, exist_ok=True)
+                    folder.chmod(0o700)
+                    opened.add(folder)
+                mode = target.stat().st_mode & 0o111 if target.exists() else 0
+                target.unlink(missing_ok=True)
+                if data is not None:
+                    target.write_bytes(data)
+                    target.chmod(0o444 | (0o111 if change.get("executable", bool(mode)) else 0))
+            except (ArvexError, OSError):
+                conflicts.append(path)
+                clean = False
+        if clean:
+            complete.append(bundle["id"])
+    for folder in opened:
+        folder.chmod(0o555)
+    return complete, conflicts
+
+
 def writable_cleanup(function, path, error):
     """Temporary snapshots have read-only directories; restore owner access to remove them."""
     os.chmod(Path(path).parent, 0o700)

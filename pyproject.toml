@@ -22,6 +22,10 @@ dependencies = [
     "sqlite-vec>=0.1.9,<0.2",
 ]
 
+[project.optional-dependencies]
+# Official SDK wheels bundle Claude Code, used for Claude account sign-in.
+claude-account = ["claude-agent-sdk>=0.2.191,<0.3"]
+
 [project.scripts]
 arvex = "arvex.cli:main"
 

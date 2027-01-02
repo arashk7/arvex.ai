@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 import json
+import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener
@@ -49,6 +50,38 @@ def update_sandbox_configuration(project, changes):
             raise ArvexError("Sandbox configuration must be below 64 KB.")
         write_private(root / "sandbox.json", asdict(config))
     return asdict(config)
+
+
+def sandbox_changes(project):
+    """Change sets of sandboxed agents that the user has not applied yet."""
+    from arvex_clt.sandbox.review import describe_changes, saved_bundles
+    from .project_directory import work_directory
+
+    directory = work_directory(project)
+    if not (directory / ".arvex-sandbox").is_dir():
+        return []
+    return [{"id": bundle["id"], "state": bundle["state"], "files": describe_changes(directory, bundle)}
+            for bundle in reversed(saved_bundles(directory))
+            if not bundle["client"] and bundle.get("state") in ("pending", "replaced") and bundle["changes"]][:20]
+
+
+def review_sandbox_changes(project, session, action):
+    """The signed-in workbench user reviewed the listed files, so one decision covers this change set."""
+    from arvex_clt.sandbox.review import apply_bundle, discard_bundle, read_bundle, skipped_changes
+    from .project_directory import work_directory
+
+    if re.fullmatch(r"[a-f0-9]{32}", session) is None:
+        raise ArvexError("Choose a saved sandbox change set.")
+    directory = work_directory(project)
+    try:
+        if action == "discard":
+            discard_bundle(directory, session)
+            return {"applied": [], "skipped": []}
+        skipped = skipped_changes(read_bundle(directory, session))
+        return {"applied": apply_bundle(directory, session, confirm=lambda request: True,
+                                        policy_directory=sandbox_policy_root(project)), "skipped": skipped}
+    except FileNotFoundError:
+        raise ArvexError("This sandbox change set is no longer available.") from None
 
 
 def project_configuration(project):

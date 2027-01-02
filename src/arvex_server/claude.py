@@ -16,7 +16,7 @@ from filelock import FileLock, Timeout
 
 from arvex_clt.tools.file_manager import _open_directory
 from .attachments import claude_images
-from .provider import NoRedirect, STEP_SCHEMA, _json_response
+from .provider import MAX_OUTPUT_TOKENS, REQUEST_TIMEOUT, NoRedirect, STEP_SCHEMA, _json_response
 from .settings import ArvexError
 from .execution import usage_counts
 from .structured import parse_json, validate_step
@@ -233,7 +233,7 @@ class ClaudeProvider:
         self.model = model
         self.provider = "claude"
         self._profile = profile
-        self.request_timeout = 45
+        self.request_timeout = REQUEST_TIMEOUT
 
     def step(self, instructions, messages, draft, *, schema=STEP_SCHEMA):
         self.last_usage = {}
@@ -249,7 +249,7 @@ class ClaudeProvider:
         ]
         payload = {
             "model": self.model,
-            "max_tokens": 2000,
+            "max_tokens": MAX_OUTPUT_TOKENS,
             "system": instructions,
             "messages": messages,
             "output_config": {"format": {"type": "json_schema", "schema": schema}},

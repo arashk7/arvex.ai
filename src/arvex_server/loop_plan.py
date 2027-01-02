@@ -182,8 +182,8 @@ class LoopPlan:
                 raise ArvexError(f"{spec['label']} must return all declared outputs with their specified types.")
             value = result[node.get("output", "value")]
             target = self.routes[target, "next"]
-        if source == "model" and port in ("draft", "final") and (not isinstance(value, str) or not value.strip() or len(value) > 12000):
-            raise ArvexError("A Python Loop node must pass 1–12,000 characters to a model draft or reply.")
+        if source == "model" and port in ("draft", "final") and (not isinstance(value, str) or not value.strip() or len(value) > 24000):
+            raise ArvexError("A Python Loop node must pass 1–24,000 characters to a model draft or reply.")
         return target, value
 
     def observation(self, value, *, after_tool, deadline):

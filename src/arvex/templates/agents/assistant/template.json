@@ -1,0 +1,27 @@
+{
+  "title": "Personal assistant",
+  "summary": "Remembers context, tracks tasks, and prepares short briefs.",
+  "category": "Assistance",
+  "max_steps": 30,
+  "timeout_seconds": 900,
+  "tools": [
+    "today",
+    "list_tasks",
+    "add_task",
+    "complete_task",
+    "list_events",
+    "add_event",
+    "list_files",
+    "read_file",
+    "search_text",
+    "write_file"
+  ],
+  "example": "What should I focus on today?",
+  "evaluations": [
+    {
+      "name": "Tracks follow-ups",
+      "message": "In one sentence, where do you keep things the user must do? Use the word task.",
+      "contains": "task"
+    }
+  ]
+}

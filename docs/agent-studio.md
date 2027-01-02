@@ -1,5 +1,7 @@
 # Agent Studio
 
+Choose **New agent** to start from a ready-made type or a blank agent. Everything a type sets up can be changed here.
+
 Right-click an agent on the Arvex canvas and choose **Edit agent**. Use the left sidebar to switch between instructions, configuration, graph editors, and testing for the selected agent. The **Project** button returns you to the canvas.
 
 - **Model and harness.** Set instructions, the model ID, library category, maximum model calls, turn timeout, and conversation memory. Changes take effect at the start of the next run.

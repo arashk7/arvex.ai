@@ -1,0 +1,23 @@
+{
+  "title": "Coding",
+  "summary": "Reads a project, edits files, and runs its tests.",
+  "category": "Coding",
+  "max_steps": 60,
+  "timeout_seconds": 1800,
+  "tools": [
+    "list_files",
+    "read_file",
+    "search_text",
+    "write_file",
+    "replace_text",
+    "run_command"
+  ],
+  "example": "Find the failing test, fix the cause, and run the tests again.",
+  "evaluations": [
+    {
+      "name": "Explains its checks",
+      "message": "In one sentence, what do you do after changing code? Use the word test.",
+      "contains": "test"
+    }
+  ]
+}

@@ -110,6 +110,8 @@ def main(argv=None):
     config.add_argument("--approval-mode", choices=("ask", "always"), help="Approve protected operations per call or always")
     config.add_argument("--internet", dest="internet_access", action=argparse.BooleanOptionalAction, default=None,
                         help="Allow or disable internet tools and sandbox networking for this agent")
+    config.add_argument("--desktop", dest="desktop_access", action=argparse.BooleanOptionalAction, default=None,
+                        help="Let this agent ask to use your desktop through Vexpilot during a chat")
     config.add_argument("--tools", nargs="*", choices=("filesystem", "terminal"),
                         help="Enable these local plugins; no names disables all. Terminal follows the local sandbox policy")
     config.add_argument("--skills", nargs="*", help="Enable local skill names; pass no names to disable all")
@@ -125,7 +127,7 @@ def main(argv=None):
     gui = commands.add_parser("gui", help="Open the project workbench in a browser")
     gui.add_argument("target", nargs="?", help="Installed agent name or path to a project or agent directory")
     gui.add_argument("--demo", action="store_true", help="Use the offline demo model in the local workbench")
-    gui.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Local port (default: a free port)")
+    add_service_options(gui, 9000, inherit=True)
     gui.add_argument("--no-browser", action="store_true", help="Print the address without opening the browser")
     register_commands(commands)
     sandbox = register_sandbox_commands(commands)
@@ -153,9 +155,11 @@ def main(argv=None):
             raise ArvexError("Run this command from the project directory containing the agent folders.")
         if args.command == "sandbox":
             from .project_config import sandbox_policy_root
+            from .project_directory import work_directory
 
             project = platform_cli.resolve_target(args.sandbox_target).project if args.sandbox_target else Path.cwd()
-            run_sandbox(args, project=project, policy_directory=sandbox_policy_root(project))
+            # Agents keep change sets beside the files they work on, which a project may place elsewhere.
+            run_sandbox(args, project=work_directory(project), policy_directory=sandbox_policy_root(project))
         elif args.command == "setup":
             from .registry import private_directory, registry_path
 

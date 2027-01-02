@@ -38,6 +38,7 @@ def configuration(agent):
             "active_channel": data.get("active_channel", "terminal"),
             "available_channels": channel_options(project_channels(agent.project)), "disabled_channels": disabled_channels(data),
             "internet_access": internet_access(data),
+            "desktop_access": data.get("desktop_access") is True,
             "planning_enabled": data.get("planning_enabled", False),
             "subagents_enabled": data.get("subagents_enabled", True),
             "subagent_access": data.get("subagent_access", "read"),
@@ -54,7 +55,7 @@ def configuration(agent):
 
 def update_configuration(agent, **changes):
     """Validate settings together, save atomically, and return a freshly loaded agent."""
-    allowed = {"public_properties", "name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "skills", "active_channel", "disabled_channels", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"}
+    allowed = {"public_properties", "name", "model", "model_source", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "desktop_access", "skills", "active_channel", "disabled_channels", "config_dir", "tools", "mcp_servers", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "context_limit", "max_model_calls"}
     if changes.keys() - allowed:
         raise ArvexError("Unknown agent setting: " + ", ".join(sorted(changes.keys() - allowed)))
     if "public_properties" in changes:
@@ -112,7 +113,7 @@ def update_configuration(agent, **changes):
                     raise ArvexError(f"{key} must be a nonempty string.")
             validate_file_access(data.get("file_access", "none"))
             validate_approval_mode(data.get("approval_mode", "ask"))
-            for flag in ("planning_enabled", "subagents_enabled", "internet_access"):
+            for flag in ("planning_enabled", "subagents_enabled", "internet_access", "desktop_access"):
                 if flag in changes and not isinstance(changes[flag], bool):
                     raise ArvexError(flag + " must be a boolean.")
             if "subagent_access" in changes:
@@ -193,7 +194,7 @@ def update_configuration(agent, **changes):
 
 def configure_command(agent, args):
     changes = {key: getattr(args, key) for key in
-               ("model", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents")
+               ("model", "model_tier", "instructions", "file_access", "approval_mode", "internet_access", "desktop_access", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents")
                if getattr(args, key, None) is not None}
     if args.rename is not None:
         changes["name"] = args.rename
@@ -202,7 +203,7 @@ def configure_command(agent, args):
     if args.show or args.json or changes or not sys.stdin.isatty():
         print(json.dumps(configuration(agent), ensure_ascii=False, indent=2))
         return
-    fields = ["name", "model_tier", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "internet_access"]
+    fields = ["name", "model_tier", "model", "instructions", "file_access", "approval_mode", "skills", "active_channel", "config_dir", "tools", "planning_enabled", "subagents_enabled", "subagent_access", "max_subagents", "internet_access", "desktop_access"]
     while True:
         data = configuration(agent)
         print(f"\nConfiguration for {agent.name} ({agent.path})")
@@ -224,13 +225,14 @@ def configure_command(agent, args):
                 "file_access": "none/read/write; controls filesystem tools",
                 "approval_mode": "ask/always; hazardous terminal commands always require approval",
                 "internet_access": "true/false; enable internet tools and request sandbox networking within local policy",
+                "desktop_access": "true/false; let the agent ask to use your desktop through Vexpilot during a chat",
                 "skills": "comma-separated local skill names; empty disables all",
                 "tools": "comma-separated filesystem, terminal; empty disables all; terminal runs host commands",
                 "active_channel": "terminal/telegram"}.get(choice, "Enter to keep current")
         value = input(f"New {choice} ({hint}): ")
         if choice in ("skills", "tools"):
             value = [name.strip() for name in value.split(",") if name.strip()]
-        elif choice in ("planning_enabled", "subagents_enabled", "internet_access") and value.lower() in ("true", "false"):
+        elif choice in ("planning_enabled", "subagents_enabled", "internet_access", "desktop_access") and value.lower() in ("true", "false"):
             value = value.lower() == "true"
         elif choice == "max_subagents" and value.isdigit():
             value = int(value)

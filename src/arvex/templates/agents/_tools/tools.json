@@ -1,0 +1,445 @@
+{
+  "list_files": {
+    "entry": "tools/files.py:list_files",
+    "description": "List workspace files, optionally in one folder or matching a pattern such as *.md.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "directory": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "pattern": {
+          "type": "string",
+          "maxLength": 400
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  "read_file": {
+    "entry": "tools/files.py:read_file",
+    "description": "Read part of a text file and its sha256. Use start_line and line_count to page through a long file.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 400,
+          "minLength": 1
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "line_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "search_text": {
+    "entry": "tools/files.py:search_text",
+    "description": "Find text in workspace files. Returns paths and line numbers.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "maxLength": 400,
+          "minLength": 1
+        },
+        "directory": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "pattern": {
+          "type": "string",
+          "maxLength": 400
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "write_file": {
+    "entry": "tools/files.py:write_file",
+    "description": "Create a file, or rewrite an existing one by passing its current sha256 as base.",
+    "approval": "ask",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 400,
+          "minLength": 1
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 36000
+        },
+        "base": {
+          "type": "string",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "replace_text": {
+    "entry": "tools/files.py:replace_text",
+    "description": "Replace one exact excerpt in a file. Pass the file's current sha256 as base.",
+    "approval": "ask",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 400,
+          "minLength": 1
+        },
+        "base": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 64
+        },
+        "old": {
+          "type": "string",
+          "maxLength": 18000,
+          "minLength": 1
+        },
+        "new": {
+          "type": "string",
+          "maxLength": 18000
+        }
+      },
+      "required": [
+        "path",
+        "base",
+        "old",
+        "new"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "run_command": {
+    "entry": "tools/commands.py:run_command",
+    "description": "Run one shell command in the workspace and return its exit code and output.",
+    "approval": "ask",
+    "timeout_seconds": 600,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "maxLength": 4000,
+          "minLength": 1
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "fetch_url": {
+    "entry": "tools/web.py:fetch_url",
+    "description": "Fetch one public web page as text.",
+    "approval": "ask",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "maxLength": 2000,
+          "minLength": 8
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "profile_data": {
+    "entry": "tools/data.py:profile_data",
+    "description": "Describe a CSV, TSV, or JSON table: row count, columns, types, missing values, and ranges.",
+    "approval": "allow",
+    "timeout_seconds": 60,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 400,
+          "minLength": 1
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "query_data": {
+    "entry": "tools/data.py:query_data",
+    "description": "Run one read-only SQLite SELECT over a CSV, TSV, or JSON file. The table is named data.",
+    "approval": "allow",
+    "timeout_seconds": 60,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "maxLength": 400,
+          "minLength": 1
+        },
+        "sql": {
+          "type": "string",
+          "maxLength": 4000,
+          "minLength": 1
+        }
+      },
+      "required": [
+        "path",
+        "sql"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "today": {
+    "entry": "tools/planner.py:today",
+    "description": "Get the current local date, time, and weekday.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  "list_events": {
+    "entry": "tools/planner.py:list_events",
+    "description": "List calendar events between two local times.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "string",
+          "maxLength": 16,
+          "minLength": 10
+        },
+        "end": {
+          "type": "string",
+          "maxLength": 16,
+          "minLength": 10
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "add_event": {
+    "entry": "tools/planner.py:add_event",
+    "description": "Add a calendar event. It is refused when it overlaps another one unless allow_overlap is true.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "maxLength": 200,
+          "minLength": 1
+        },
+        "start": {
+          "type": "string",
+          "maxLength": 16,
+          "minLength": 10
+        },
+        "end": {
+          "type": "string",
+          "maxLength": 16,
+          "minLength": 10
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "allow_overlap": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "title",
+        "start",
+        "end"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "remove_event": {
+    "entry": "tools/planner.py:remove_event",
+    "description": "Remove one calendar event by id.",
+    "approval": "ask",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "find_free_time": {
+    "entry": "tools/planner.py:find_free_time",
+    "description": "Find free weekday slots of at least the given minutes within working hours.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "start": {
+          "type": "string",
+          "maxLength": 16,
+          "minLength": 10
+        },
+        "end": {
+          "type": "string",
+          "maxLength": 16,
+          "minLength": 10
+        },
+        "minutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440
+        },
+        "day_start": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^[0-2][0-9]:[0-5][0-9]$"
+        },
+        "day_end": {
+          "type": "string",
+          "maxLength": 5,
+          "pattern": "^[0-2][0-9]:[0-5][0-9]$"
+        }
+      },
+      "required": [
+        "start",
+        "end",
+        "minutes"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "export_calendar": {
+    "entry": "tools/planner.py:export_calendar",
+    "description": "Write calendar.ics for a calendar app to import.",
+    "approval": "ask",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  "list_tasks": {
+    "entry": "tools/planner.py:list_tasks",
+    "description": "List open tasks, or all tasks with include_done.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "include_done": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  "add_task": {
+    "entry": "tools/planner.py:add_task",
+    "description": "Add a task with an optional due date and owner.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "maxLength": 300,
+          "minLength": 1
+        },
+        "due": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "owner": {
+          "type": "string",
+          "maxLength": 80
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "complete_task": {
+    "entry": "tools/planner.py:complete_task",
+    "description": "Mark one task as done by id.",
+    "approval": "allow",
+    "timeout_seconds": 30,
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

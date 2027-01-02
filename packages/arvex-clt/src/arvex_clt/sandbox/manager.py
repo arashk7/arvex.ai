@@ -1,6 +1,7 @@
 """Lazy session lifecycle, isolated copies, bounded audit logs and cleanup."""
 
 import atexit
+from base64 import b64decode
 from hashlib import sha256
 import json
 import os
@@ -16,8 +17,10 @@ from uuid import uuid4
 from ..errors import ArvexError
 from ..tools.file_manager import _open_directory
 from .backend import DockerBackend
-from .review import state_directory, write_private
-from .workspace import copy_project, writable_cleanup
+from .permissions import PRIVATE_PARTS
+from .review import (OUTPUT_LIMIT, discard_bundle, pending_bundles, read_bundle, state_directory, write_blob,
+                     write_private)
+from .workspace import carry_changes, copy_project, fingerprint, writable_cleanup
 
 
 BACKENDS = {"docker": DockerBackend}
@@ -73,7 +76,10 @@ class SandboxManager:
         self.id = uuid4().hex
         self.lock = RLock()
         self.temporary = None
-        self.baseline = {}
+        self.baseline, self.executables = {}, set()
+        self.fingerprint = None
+        self.carried, self.conflicts = [], []
+        self.change_count = 0
         self.started, self.closed, self.dirty = False, False, False
         self.access = None
         self.events = 0
@@ -118,7 +124,12 @@ class SandboxManager:
             if access == "none":
                 snapshot.mkdir(mode=0o555)
             else:
+                self.fingerprint = fingerprint(self.permissions)
                 self.baseline = copy_project(self.permissions, snapshot)
+                self.executables = {path for path in self.baseline if (snapshot / path).stat().st_mode & 0o100}
+                pending = pending_bundles(self.permissions.project, client=self.client)
+                complete, self.conflicts = carry_changes(self.permissions, snapshot, self.baseline, pending)
+                self.carried = [(bundle["id"], bundle["id"] in complete) for bundle in pending]
             self.log("create", backend=self.config.backend, access=access, network=self.config.network,
                      files=len(self.baseline), cpus=self.config.cpus, memory_mb=self.config.memory_mb)
             self.backend.start(snapshot, root, access == "write")
@@ -132,10 +143,40 @@ class SandboxManager:
     def expired(self):
         return self.started_at is not None and time.monotonic() >= self.started_at + self.config.session_seconds
 
+    def expiring(self):
+        """Renew before the lifetime limit so finished work is saved instead of lost with the container."""
+        margin = min(self.config.timeout + 15, self.config.session_seconds / 2)
+        return self.started_at is not None and time.monotonic() >= self.started_at + self.config.session_seconds - margin
+
+    def stale(self):
+        """Whether the project was edited, or changes were applied to it, since this copy was made."""
+        return self.fingerprint is not None and fingerprint(self.permissions) != self.fingerprint
+
+    def _export(self, changes):
+        """Save complete binary and large outputs for review."""
+        wanted = [row for row in changes if row.get("unsupported") and not row.get("link") and row["size"] <= OUTPUT_LIMIT]
+        while wanted:
+            batch, size = [], 0
+            while wanted and (not batch or size + wanted[0]["size"] <= OUTPUT_LIMIT):
+                size += wanted[0]["size"]
+                batch.append(wanted.pop(0))
+            reply = self.backend.execute({"operation": "export", "paths": [row["path"] for row in batch], "limit": OUTPUT_LIMIT})
+            for row in batch:
+                entry = reply.get(row["path"]) if isinstance(reply, dict) else None
+                try:
+                    data = b64decode(entry["data"], validate=True)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if len(data) <= OUTPUT_LIMIT and sha256(data).hexdigest() == row["after"]:
+                    write_blob(self.permissions.project, data)
+                    del row["unsupported"]
+                    row["blob"] = True
+
     def changes(self):
         if not self.started or self.closed or self.access != "write":
             return []
-        current = self.backend.execute({"operation": "snapshot", "baseline": self.baseline})
+        current = self.backend.execute({"operation": "snapshot", "baseline": self.baseline,
+                                        "names": sorted(PRIVATE_PARTS), "prefixes": list(self.config.exclude)})
         if not isinstance(current, dict) or len(current) > self.config.max_files:
             raise ArvexError("Invalid sandbox workspace snapshot.")
         changes = []
@@ -147,11 +188,20 @@ class SandboxManager:
             after = entry.get("sha256") if isinstance(entry, dict) else None
             if entry is not None and (not isinstance(after, str) or re.fullmatch(r"[a-f0-9]{64}", after) is None):
                 raise ArvexError("Invalid sandbox snapshot digest.")
-            if before == after:
+            executable = entry.get("executable") if entry is not None else None
+            mode_changed = isinstance(executable, bool) and executable is not (path in self.executables)
+            if before == after and not mode_changed:
                 continue
             row = {"path": path, "before": before, "after": after}
+            if mode_changed:
+                row["executable"] = executable
             if entry is not None:
-                if not isinstance(entry, dict) or entry.get("unsupported") or "content" not in entry:
+                size = entry.get("size", 0)
+                if type(size) is int and size >= 0:
+                    row["size"] = size
+                if entry.get("link") is True:
+                    row["link"] = True
+                if entry.get("unsupported") or "content" not in entry:
                     row["unsupported"] = True
                 else:
                     content = entry["content"]
@@ -159,6 +209,7 @@ class SandboxManager:
                         raise ArvexError("Invalid sandbox file content or digest.")
                     row["content"] = content
             changes.append(row)
+        self._export(changes)
         return changes
 
     def checkpoint(self):
@@ -167,9 +218,27 @@ class SandboxManager:
                 return
             changes = self.changes()
             write_private(self.bundle_path, {"version": 1, "id": self.id, "project": str(self.permissions.project),
-                                           "client": self.client, "file_access": self.access, "changes": changes})
+                                           "client": self.client, "file_access": self.access, "changes": changes,
+                                           "state": "pending"})
+            self._replace_carried()
+            self.change_count = len(changes)
             self.log("checkpoint", changes=len(changes))
             self.dirty = False
+
+    def _replace_carried(self):
+        """This change set now contains the earlier ones, so review shows one result instead of a chain."""
+        for identifier, complete in self.carried:
+            if identifier == self.id:
+                continue
+            try:
+                if complete:
+                    discard_bundle(self.permissions.project, identifier)
+                else:  # Part of it conflicts with a later project edit. Keep it for the user, but stop repeating it.
+                    path = state_directory(self.permissions.project, "changes") / (identifier + ".json")
+                    write_private(path, {**read_bundle(self.permissions.project, identifier), "state": "replaced"})
+            except (ArvexError, OSError, ValueError):
+                continue
+        self.carried = []
 
     def status(self):
         with self.lock:

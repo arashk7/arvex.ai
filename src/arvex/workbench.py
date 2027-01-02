@@ -16,6 +16,7 @@ from starlette.responses import JSONResponse
 from arvex_server.project_directory import list_projects, project_folder, project_settings, workspace_project_nodes
 from arvex_server.server import bind_listener, create_app
 from arvex_server.settings import ArvexError
+from .agent_templates import catalog
 from .canvas import Canvas, connected_projects
 from .transcript import TerminalLog
 
@@ -41,7 +42,7 @@ def workspace_app(directory, token, *, demo, origin=None, source=None, workspace
         nonlocal editor
         async with lock:
             if editor is None:
-                editor = LocalServer(directory=directory, workspace=default_workspace, demo=demo, frame_parent=origin)
+                editor = LocalServer(directory=directory, workspace=default_workspace, demo=demo, frame_parent=origin, terminal=terminal)
                 Thread(target=editor.serve_forever, daemon=True).start()
                 resources.callback(editor.server_close)
                 resources.callback(editor.shutdown)
@@ -141,12 +142,18 @@ def workspace_app(directory, token, *, demo, origin=None, source=None, workspace
                         return await JSONResponse(result)(scope, receive, send)
                 if route == "linked-library" and not action and method == "GET":
                     return await JSONResponse(canvas.catalog())(scope, receive, send)
+                if route == "linked-templates" and not action and method == "GET":
+                    return await JSONResponse({"templates": catalog()})(scope, receive, send)
                 if route == "linked-placements" and not action and method == "POST":
                     body = await request.json()
-                    _, definition = canvas.resolve(body["source"])
-                    result = canvas.create({"kind": "agent", "source": definition["source"], "agent_id": definition["agent_id"],
-                                            "project": body.get("project"), "x": 28, "y": 29,
-                                            "constellation_position": body["position"]})
+                    if "template" in body:
+                        definition = {"name": body["name"], "template": body["template"]}
+                    else:
+                        _, item = canvas.resolve(body["source"])
+                        definition = {"source": item["source"], "agent_id": item["agent_id"]}
+                    result = canvas.create({"kind": "agent", **definition, "project": body.get("project"), "x": 28, "y": 29,
+                                            # Without a position the canvas lays the agent out in free space.
+                                            **({"constellation_position": body["position"]} if body.get("position") else {})})
                     return await JSONResponse(result, status_code=201)(scope, receive, send)
                 identifier, _, subpath = action.partition("/")
                 node = next((item for item in nodes if item["id"] == identifier and item["kind"] == "agent"), None)
@@ -252,7 +259,10 @@ def serve(directory, *, demo, port, open_browser, source=None, workspace=None):
         app = workspace_app(directory, token, demo=demo, origin=origin, source=source, workspace=workspace)
         config = uvicorn.Config(app, log_level="warning", lifespan="on")
         server = WorkbenchServer(config)
-        server.run(sockets=[listener])
+        try:
+            server.run(sockets=[listener])
+        except KeyboardInterrupt:
+            pass  # Ctrl+C is the documented way to stop the workbench.
         if not server.started:
             raise ArvexError("The workbench could not start.")
     return 0

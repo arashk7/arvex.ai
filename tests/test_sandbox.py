@@ -1,5 +1,6 @@
 """Security boundaries run without Docker; opt-in runtime tests require rootless Docker."""
 
+from base64 import b64encode
 from contextlib import closing, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -25,7 +26,7 @@ from arvex_clt.errors import ArvexError
 from arvex_clt.sandbox import SandboxConfig, ToolExecutor, PermissionManager, ToolRouter, load_config
 from arvex_clt.sandbox.backend import DockerBackend, keeper_script, worker_script
 from arvex_clt.sandbox.manager import cleanup_stale
-from arvex_clt.sandbox.review import apply_bundle, read_bundle, state_directory, write_private
+from arvex_clt.sandbox.review import apply_bundle, read_bundle, saved_bundles, state_directory, write_blob, write_private
 from arvex_clt.sandbox.workspace import copy_project, writable_cleanup
 from arvex_clt.tools import LocalTools
 from arvex_clt.tools.file_manager import FileManager
@@ -60,13 +61,15 @@ class FakeBackend:
             for path in self.workspace.rglob("*"):
                 if path.is_file():
                     data = path.read_bytes()
-                    entry = {"sha256": sha256(data).hexdigest()}
+                    entry = {"sha256": sha256(data).hexdigest(), "size": len(data)}
                     try:
                         entry["content"] = data.decode("utf-8")
                     except UnicodeError:
                         entry["unsupported"] = True
                     entries[path.relative_to(self.workspace).as_posix()] = entry
             return entries
+        if request["operation"] == "export":
+            return {path: {"data": b64encode((self.workspace / path).read_bytes()).decode()} for path in request["paths"]}
         if request["operation"] == "execute":
             return {"output": "fixture: command was isolated", "exit_code": 0, "timed_out": False, "truncated": False}
         return FileManager(self.workspace, request["file_access"], config_dir=self.workspace / ".arvex",
@@ -392,9 +395,15 @@ class SandboxTests(SandboxFixture):
         self.assertTrue(executor.manager.closed)
         self.assertFalse(Path(executor.manager.temporary.name).exists())
         timed = self.executor()
-        timed.manager.backend.execute = Mock(return_value={"output": "", "exit_code": -9, "timed_out": True, "truncated": False})
+
+        def unstoppable(request):
+            timed.manager.backend.closed = True  # The backend removes a container it cannot clean.
+            return {"output": "", "exit_code": -9, "timed_out": True, "truncated": False}
+        timed.manager.dirty = True
+        timed.manager.backend.execute = unstoppable
         result = timed.execute("execute", ".", "sleep 10")
         self.assertTrue(result["result"]["timed_out"])
+        self.assertIn("were lost", result["result"]["output"])
         self.assertTrue(timed.manager.closed)
         self.assertTrue(timed.manager.backend.closed)
 
@@ -405,6 +414,84 @@ class SandboxTests(SandboxFixture):
             with self.subTest(operation=operation):
                 self.assertFalse(executor.execute(operation, path, content)["ok"])
         self.assertEqual(executor.manager.backend.starts, 0)
+
+    def test_a_timeout_keeps_the_workspace_when_every_process_stopped(self):
+        executor = self.executor()
+        executor.execute("create", "work.txt", "kept")
+        execute = executor.manager.backend.execute
+        executor.manager.backend.execute = lambda request: (
+            {"output": "", "exit_code": -9, "timed_out": True, "truncated": False}
+            if request["operation"] == "execute" else execute(request))
+        self.assertTrue(executor.execute("execute", ".", "sleep 99")["result"]["timed_out"])
+        self.assertFalse(executor.manager.closed)
+        self.assertEqual(executor.execute("read", "work.txt")["result"], "kept")
+
+    def test_unapplied_work_continues_into_the_next_session_as_one_change_set(self):
+        self.policy()
+        first = self.executor()
+        first.execute("create", "work.txt", "one")
+        first.execute("edit", "notes.txt", "changed")
+        first.close()
+        second = self.executor()
+        self.assertEqual(second.execute("read", "work.txt")["result"], "one")
+        self.assertEqual(second.execute("read", "notes.txt")["result"], "changed")
+        second.execute("edit", "work.txt", "two")
+        second.close()
+        # The newer set contains the older one and still compares with the project.
+        self.assertEqual([bundle["id"] for bundle in saved_bundles(self.project)], [second.manager.id])
+        self.assertEqual(sorted(apply_bundle(self.project, second.manager.id, confirm=self.approve)), ["notes.txt", "work.txt"])
+        self.assertEqual((self.project / "work.txt").read_text(), "two")
+        # Applied or later reverted work must not come back.
+        (self.project / "work.txt").unlink()
+        third = self.executor()
+        self.assertFalse(third.execute("read", "work.txt")["ok"])
+
+    def test_a_later_project_edit_wins_over_carried_work(self):
+        first = self.executor()
+        first.execute("edit", "notes.txt", "sandbox version")
+        first.execute("create", "other.txt", "kept")
+        first.close()
+        (self.project / "notes.txt").write_text("user version")
+        second = self.executor()
+        self.assertEqual(second.execute("read", "notes.txt")["result"], "user version")
+        self.assertEqual(second.execute("read", "other.txt")["result"], "kept")
+        second.execute("create", "third.txt", "x")
+        second.close()
+        states = {bundle["id"]: bundle["state"] for bundle in saved_bundles(self.project)}
+        self.assertEqual(states, {first.manager.id: "replaced", second.manager.id: "pending"})
+
+    def test_project_edits_between_turns_reach_a_long_session(self):
+        self.policy(client=True)
+        with patch.dict("arvex_clt.sandbox.manager.BACKENDS", {"docker": FakeBackend}), LocalTools(self.project) as tools:
+            tools.execute("create", "work.txt", "mine")
+            tools.checkpoint()
+            (self.project / "notes.txt").write_text("edited by the user")
+            self.assertEqual(tools.execute("read", "notes.txt"), "edited by the user")
+            self.assertEqual(tools.execute("read", "work.txt"), "mine")
+
+    def test_binary_large_and_executable_outputs_are_saved_and_applied(self):
+        self.policy()
+        for name in ("tool.sh", "same.sh"):
+            (self.project / name).write_text("#!/bin/sh\n")
+        data = bytes(range(256)) * 200
+        digest = write_blob(self.project, data)
+        same = sha256(b"#!/bin/sh\n").hexdigest()
+        session = "a" * 32
+        write_private(state_directory(self.project, "changes") / (session + ".json"), {
+            "version": 1, "id": session, "project": str(self.project), "client": False, "file_access": "write", "state": "pending",
+            "changes": [{"path": "out/plot.bin", "before": None, "after": digest, "blob": True, "size": len(data)},
+                        {"path": "tool.sh", "before": same, "after": same, "content": "#!/bin/sh\n", "executable": True},
+                        {"path": "env/link", "before": None, "after": "b" * 64, "unsupported": True, "link": True}]})
+        self.assertEqual(apply_bundle(self.project, session, confirm=self.approve), ["out/plot.bin", "tool.sh"])
+        self.assertEqual((self.project / "out" / "plot.bin").read_bytes(), data)
+        self.assertTrue((self.project / "tool.sh").stat().st_mode & 0o100)
+        self.assertFalse((self.project / "env").exists())
+        # A second apply has nothing left to do, and tampered output is refused.
+        self.assertEqual(apply_bundle(self.project, session, confirm=self.approve), [])
+        (self.project / "out" / "plot.bin").unlink()
+        (state_directory(self.project, "blobs") / digest).write_bytes(b"tampered")
+        with self.assertRaisesRegex(ArvexError, "digest"):
+            apply_bundle(self.project, session, confirm=self.approve)
 
     def test_expired_copy_cleanup_never_follows_links_or_removes_active_sessions(self):
         executor = self.executor()
@@ -713,6 +800,24 @@ class WorkerTests(SandboxFixture):
                              "scope": {"access": "read", "paths": [{"path": "notes.txt", "kind": "file"}]}})
         self.assertFalse(reply["ok"])
 
+    def test_snapshot_reports_links_and_skips_excluded_folders(self):
+        (self.project / "link").symlink_to("/etc/passwd")
+        (self.project / "folder").symlink_to("/etc", target_is_directory=True)
+        for name in (".venv", ".git"):
+            (self.project / name).mkdir()
+            (self.project / name / "inside").symlink_to("/etc/passwd")
+        reply = self.worker({"operation": "snapshot", "baseline": {}, "names": [".git"], "prefixes": [".venv"]})
+        self.assertTrue(reply["ok"], reply)
+        self.assertEqual(set(reply["result"]), {"notes.txt", "link", "folder"})
+        self.assertTrue(reply["result"]["link"]["link"] and reply["result"]["folder"]["link"])
+        self.assertNotIn("root:", json.dumps(reply))
+
+    def test_the_worker_never_signals_other_processes_outside_its_container(self):
+        with patch("os.kill") as kill:
+            from arvex_clt.sandbox.worker import stop_processes
+            self.assertFalse(stop_processes())
+        kill.assert_not_called()
+
     def test_worker_rechecks_links_scope_and_archive_traversal(self):
         (self.root / "outside").write_text("HOST SECRET")
         (self.project / "link").symlink_to(self.root / "outside")
@@ -737,7 +842,8 @@ class WorkerTests(SandboxFixture):
         self.assertTrue(reply["ok"])
         self.assertNotIn("content", reply["result"]["notes.txt"])
         self.assertEqual(reply["result"]["large.bin"]["sha256"], sha256(data).hexdigest())
-        self.assertTrue(reply["result"]["large.bin"]["unsupported"])
+        self.assertNotIn("content", reply["result"]["large.bin"])
+        self.assertEqual(reply["result"]["large.bin"]["size"], 20000)
 
     def test_workspace_import_preserves_code_but_strips_special_mode_bits(self):
         stream = io.BytesIO()
@@ -753,9 +859,98 @@ class WorkerTests(SandboxFixture):
         self.assertEqual((root / "src" / "run.py").stat().st_mode & 0o6000, 0)
 
 
+class PortableAgentSandboxTests(SandboxFixture):
+    """Registered Python tools follow the workspace policy, and refuse to run on the host when it cannot be met."""
+
+    SOURCE = ('def run(workspace, name):\n    print("log line")\n    (workspace / name).write_text("made")\n'
+              '    return {"workspace": str(workspace), "files": sorted(p.name for p in workspace.iterdir())}\n')
+
+    def agent(self, name="maker"):
+        from arvex import create_agent as create_portable, load_agent, update_settings
+        environment = patch.dict(os.environ, {"ARVEX_REGISTRY": str(self.root / "registry")})
+        environment.start()
+        self.addCleanup(environment.stop)
+        source = self.root / name
+        source.mkdir()
+        create_portable(name, source, "Use the tool.")
+        (source / "tools").mkdir(exist_ok=True)
+        (source / "tools" / "make.py").write_text(self.SOURCE)
+        update_settings(load_agent(source), {"tools": {"make": {
+            "entry": "tools/make.py:run", "description": "Make a file.", "approval": "allow", "parameters": {
+                "type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": False}}}})
+        return load_agent(source)
+
+    def run_tool(self, agent, workspace, name="new.txt"):
+        from arvex import run_agent
+        events, instructions = [], []
+
+        class Model:
+            def step(self, text, messages, draft, *, schema):
+                instructions.append(text)
+                if messages[-1]["content"].startswith("Tool result"):
+                    return {"status": "final", "text": "Done.", "path": "", "content": ""}
+                return {"status": "tool", "text": "", "path": "make", "content": json.dumps({"name": name})}
+        result = run_agent(agent, "Make it", workspace=workspace, provider=Model(), on_event=events.append)
+        self.assertEqual(result.status, "completed", result.reason)
+        return next(event for event in events if event["type"] == "tool_result"), events, instructions[0]
+
+    def test_an_enabled_policy_never_falls_back_to_the_host(self):
+        self.policy(image="arvex.invalid/missing:1")
+        nested = self.project / "nested"
+        nested.mkdir()
+        agent = self.agent()
+        for workspace in (self.project, nested):
+            result, _, _ = self.run_tool(agent, workspace)
+            self.assertEqual(result["status"], "tool_error")
+            self.assertFalse((workspace / "new.txt").exists())
+
+    def test_a_disabled_policy_keeps_host_tools(self):
+        path = self.policy()
+        path.write_text(json.dumps({"enabled": False}))
+        result, events, _ = self.run_tool(self.agent(), self.project)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual((self.project / "new.txt").read_text(), "made")
+        self.assertFalse([event for event in events if event["type"] == "sandbox_changes"])
+
+
 @unittest.skipUnless(os.environ.get("ARVEX_SANDBOX_DOCKER_TESTS") == "1",
                      "Set ARVEX_SANDBOX_DOCKER_TESTS=1 with rootless Docker/cgroup v2 and a provisioned Python image")
-class LiveDockerTests(SandboxFixture):
+class LiveDockerTests(PortableAgentSandboxTests):
+    def test_a_timeout_stops_every_process_and_keeps_files(self):
+        with ToolExecutor(self.project, replace(self.config, timeout=2), confirm=self.approve) as executor:
+            executor.execute("create", "work.txt", "kept")
+            result = executor.execute("execute", ".", "setsid sh -c 'sleep 5; touch escaped' & sleep 60")
+            self.assertTrue(result["result"]["timed_out"])
+            self.assertEqual(executor.execute("read", "work.txt")["result"], "kept")
+            listing = executor.execute("execute", ".", "cat /proc/[0-9]*/cmdline | tr '\\0' ' ' | grep -c 'touch [e]scaped'")
+            self.assertEqual(listing["result"]["output"].strip(), "0")
+
+    def test_a_virtual_environment_and_binary_output_survive_the_turn(self):
+        self.policy()
+        with ToolExecutor(self.project, self.config, confirm=self.approve) as executor:
+            executor.execute("execute", ".", "python3 -m venv --without-pip env; head -c 30000 /dev/urandom > data.bin; "
+                             "printf '#!/bin/sh\\n' > go.sh; chmod +x go.sh")
+        with ToolExecutor(self.project, self.config, confirm=self.approve) as executor:
+            self.assertIn("30000", executor.execute("execute", ".", "wc -c data.bin; ls -l go.sh")["result"]["output"])
+        applied = apply_bundle(self.project, saved_bundles(self.project)[-1]["id"], confirm=self.approve)
+        self.assertIn("data.bin", applied)
+        self.assertTrue((self.project / "go.sh").stat().st_mode & 0o100)
+
+    def test_portable_agent_tools_match_the_host_and_continue(self):
+        self.policy()
+        agent = self.agent()
+        result, events, instructions = self.run_tool(agent, self.project)
+        self.assertEqual(result["result"], {"workspace": "/workspace", "files": ["new.txt", "notes.txt"]})
+        self.assertIn("log line", next(event["text"] for event in events if event["type"] == "tool_output"))
+        self.assertIn("isolated copy", instructions)
+        self.assertFalse((self.project / "new.txt").exists())
+        self.assertEqual(next(event["changes"] for event in events if event["type"] == "sandbox_changes"), 1)
+        result, _, _ = self.run_tool(agent, self.project, "second.txt")
+        self.assertEqual(result["result"]["files"], ["new.txt", "notes.txt", "second.txt"])
+        from arvex.workflow_runtime import _tool
+        self.assertEqual(_tool(agent, self.project, "make", {"name": "third.txt"}, 20, False)["workspace"], "/workspace")
+        self.assertFalse((self.project / "third.txt").exists())
+
     def test_real_runtime_credentials_network_privilege_and_host_boundaries(self):
         (self.project / ".env").write_text("CREDENTIAL=secret")
         config = replace(self.config, image=os.environ.get("ARVEX_SANDBOX_IMAGE", "python:3.12-slim"))
